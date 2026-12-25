@@ -233,7 +233,13 @@ impl Board {
     ) -> Result<T> {
         let spec = parameter.spec;
         let requested = value.encode(&*self.driver);
-        if matches!(requested, Raw::Float(number) if !number.is_finite()) {
+        let valid = match &requested {
+            Raw::Float(number) => number.is_finite(),
+            // The vendor library takes C strings. The names of parameters are constants.
+            Raw::Text(text) => !text.contains('\0'),
+            Raw::Int(_) | Raw::Bool(_) | Raw::Word(_) => true,
+        };
+        if !valid {
             return Err(Error::InvalidValue {
                 channel: channel.camera.dma,
                 parameter: spec.name,
@@ -607,6 +613,21 @@ mod tests {
                 })
             ));
         }
+        assert_eq!(sim.take_steps(), []);
+    }
+
+    #[test]
+    fn a_text_with_a_zero_byte_never_reaches_the_camera() {
+        let (sim, board) = board();
+        sim.take_steps();
+        assert_eq!(
+            board.write(2, TRIGGER_MODE, "On\0Off"),
+            Err(Error::InvalidValue {
+                channel: 2,
+                parameter: "TriggerMode",
+                value: Value::Text("On\0Off".into()),
+            })
+        );
         assert_eq!(sim.take_steps(), []);
     }
 

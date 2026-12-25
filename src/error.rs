@@ -78,7 +78,8 @@ pub enum Error {
         parameter: &'static str,
         value: Value,
     },
-    /// The value is not a finite number.
+    /// The value is not a finite number, or a text that contains a zero byte. Nothing
+    /// was sent to the device.
     InvalidValue {
         channel: u32,
         parameter: &'static str,
