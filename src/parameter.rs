@@ -95,8 +95,10 @@ pub struct Tolerance {
 
 impl Tolerance {
     pub fn accepts(&self, requested: f64, actual: f64) -> bool {
+        let difference = (requested - actual).abs();
         let relative = self.relative * requested.abs().max(actual.abs());
-        (requested - actual).abs() <= relative.max(self.absolute)
+        // The relative bound of an infinite number is infinite too.
+        difference.is_finite() && difference <= relative.max(self.absolute)
     }
 }
 
@@ -679,5 +681,26 @@ symbolic!(BitAlignment, [Self::Left]);
 impl fmt::Display for BitAlignment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_infinite_difference_is_never_within_the_tolerance() {
+        let tolerance = GAIN.tolerance().unwrap();
+        assert!(tolerance.accepts(5., 5.));
+        for (requested, actual) in [
+            (5., f64::INFINITY),
+            (f64::INFINITY, 5.),
+            (f64::NEG_INFINITY, f64::INFINITY),
+        ] {
+            assert!(
+                !tolerance.accepts(requested, actual),
+                "{requested} {actual}"
+            );
+        }
     }
 }
