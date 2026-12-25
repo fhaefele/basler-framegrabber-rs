@@ -14,6 +14,7 @@ const GRABBER: usize = 1;
 const CONTROL: usize = 2;
 const FIRST_CAMERA: usize = 16;
 const FIRST_RING: usize = 1024;
+const TRANSFER_NOT_ACTIVE: i32 = -3010;
 pub const ERROR_TEXT: &str = "simulated failure";
 
 pub struct Simulated {
@@ -514,8 +515,13 @@ impl Driver for Simulated {
     unsafe fn free_grabber(&self, _: Grabber) -> Call<()> {
         // The handle is gone even if the vendor reports a problem.
         let mut state = self.state();
-        let closed = !state.control;
-        state.require(closed, Operation::FreeGrabber, "camera control is open");
+        for (rule, violation) in [
+            (!state.control, "camera control is open"),
+            (state.rings.is_empty(), "buffers are still allocated"),
+            (state.registered == 0, "an event callback is registered"),
+        ] {
+            state.require(rule, Operation::FreeGrabber, violation);
+        }
         state.grabber = false;
         state.rings.clear();
         drop(state);
@@ -531,7 +537,11 @@ impl Driver for Simulated {
         Ok(CameraControl::new(address(CONTROL)))
     }
     unsafe fn free_camera_control(&self, _: CameraControl) {
-        self.state().control = false;
+        let mut state = self.state();
+        let disconnected = state.cameras.iter().all(|camera| !camera.connected);
+        let operation = Operation::DisconnectCamera;
+        state.require(disconnected, operation, "camera control freed before");
+        state.control = false;
     }
     fn scan_ports(&self, _: &CameraControl) -> Call<()> {
         self.grabber_call(Operation::ScanPorts, None, "").map(drop)
@@ -738,8 +748,11 @@ impl Driver for Simulated {
         })
     }
     fn stop_dma(&self, _: &Grabber, channel: u32, buffers: &Buffers) -> Call<()> {
-        self.ring_call(Operation::StopDma, Some(channel), buffers, |ring| {
-            ring.channel = None;
+        let operation = Operation::StopDma;
+        self.ring_call(operation, Some(channel), buffers, |ring| {
+            if ring.channel.take().is_none() {
+                return Err(fault(operation, TRANSFER_NOT_ACTIVE));
+            }
             Ok(())
         })
     }
@@ -829,7 +842,7 @@ impl Driver for Simulated {
     }
 }
 
-/// The steps of one operation kind, for comparing the order of calls.
+/// One line per step, for comparing the order of calls.
 pub fn summary(steps: &[Step]) -> Vec<String> {
     let describe = |step: &Step| {
         let channel = step.channel.map_or(String::new(), |c| format!(" {c}"));
@@ -840,4 +853,39 @@ pub fn summary(steps: &[Step]) -> Vec<String> {
         format!("{}{channel}{detail}", step.operation)
     };
     steps.iter().map(describe).collect()
+}
+
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_running_dma_can_be_stopped() {
+        let sim = Simulated::new(vec![]);
+        let grabber = sim.open_grabber().unwrap();
+        let buffers = sim.allocate_buffers(&grabber, 8, 2).unwrap();
+        let not_active = Err(fault(Operation::StopDma, TRANSFER_NOT_ACTIVE));
+        assert_eq!(sim.stop_dma(&grabber, 1, &buffers), not_active);
+        sim.start_dma(&grabber, 1, &buffers).unwrap();
+        assert_eq!(sim.stop_dma(&grabber, 1, &buffers), Ok(()));
+        assert_eq!(sim.stop_dma(&grabber, 1, &buffers), not_active);
+    }
+
+    #[test]
+    fn freeing_a_grabber_in_use_is_a_violation() {
+        let sim = Simulated::new(vec![]);
+        let grabber = sim.open_grabber().unwrap();
+        let _control = sim.open_camera_control(&grabber).unwrap();
+        sim.allocate_buffers(&grabber, 8, 2).unwrap();
+        sim.register_event(&grabber, 1).unwrap();
+        // SAFETY: The simulated handles point to nothing.
+        unsafe { sim.free_grabber(grabber) }.unwrap();
+        assert_eq!(
+            sim.state().violations,
+            [
+                "free the grabber: camera control is open",
+                "free the grabber: buffers are still allocated",
+                "free the grabber: an event callback is registered",
+            ]
+        );
+    }
 }
