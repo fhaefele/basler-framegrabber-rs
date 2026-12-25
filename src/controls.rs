@@ -364,7 +364,7 @@ mod tests {
     use crate::Operation;
     use crate::driver::simulated::{Simulated, camera, fault, summary};
     use crate::parameter::*;
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, Barrier, mpsc};
     use std::time::Duration;
 
     /// One camera on channel 2 and connector 3.
@@ -372,6 +372,20 @@ mod tests {
         let sim = Simulated::new(vec![camera("cam-x", 2, 3)]);
         let board = Board::open_with(sim.clone(), None, &[]).unwrap();
         (sim, board)
+    }
+
+    /// Makes a call on another thread, so that a call that waits for a lock of this
+    /// thread fails the test instead of hanging it.
+    fn without_waiting<T: Send + 'static>(
+        board: &Arc<Board>,
+        call: impl FnOnce(&Board) -> T + Send + 'static,
+    ) -> T {
+        let (sender, result) = mpsc::channel();
+        let board = board.clone();
+        std::thread::spawn(move || sender.send(call(&board)));
+        result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the call must finish without waiting for a lock")
     }
 
     fn stick(sim: &Simulated, name: &str, value: Raw) {
@@ -758,12 +772,13 @@ mod tests {
     #[test]
     fn a_front_output_does_not_wait_for_a_busy_channel() {
         let (_sim, board) = board();
+        let board = Arc::new(board);
         let channel = board.channel(2).unwrap();
         let _control = lock(&channel.control);
         let _stream = lock(&channel.stream);
-        board
-            .write(2, FRONT_OUTPUT_1, FrontOutput::FrontInput1)
-            .unwrap();
+        let output = FrontOutput::FrontInput1;
+        let written = without_waiting(&board, move |board| board.write(2, FRONT_OUTPUT_1, output));
+        assert_eq!(written, Ok(output));
     }
 
     #[test]
@@ -811,12 +826,16 @@ mod tests {
     fn counters_and_inputs_are_readable_while_the_channel_is_busy() {
         let (_sim, board) = board();
         board.enable_missed_events(2).unwrap();
+        let board = Arc::new(board);
         let channel = board.channel(2).unwrap();
         let _control = lock(&channel.control);
         let _stream = lock(&channel.stream);
-        assert_eq!(board.counter(2, Counter::PulsesIn), Ok(Count::Valid(0)));
-        assert_eq!(board.missed_events(2), Ok(0));
-        assert_eq!(board.read(2, FRONT_INPUTS), Ok(0));
+        let count = without_waiting(&board, |board| board.counter(2, Counter::PulsesIn));
+        assert_eq!(count, Ok(Count::Valid(0)));
+        let missed = without_waiting(&board, |board| board.missed_events(2));
+        assert_eq!(missed, Ok(0));
+        let inputs = without_waiting(&board, |board| board.read(2, FRONT_INPUTS));
+        assert_eq!(inputs, Ok(0));
     }
 
     #[test]
