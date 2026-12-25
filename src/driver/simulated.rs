@@ -888,4 +888,19 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn freeing_camera_control_before_disconnecting_is_a_violation() {
+        let sim = Simulated::new(vec![camera("cam-x", 2, 3)]);
+        let grabber = sim.open_grabber().unwrap();
+        let control = sim.open_camera_control(&grabber).unwrap();
+        let handle = sim.camera(&control, 0).unwrap();
+        sim.connect_camera(&handle).unwrap();
+        // SAFETY: The simulated handles point to nothing.
+        unsafe { sim.free_camera_control(control) };
+        assert_eq!(
+            sim.state().violations,
+            ["disconnect the camera: camera control freed before"]
+        );
+    }
 }
