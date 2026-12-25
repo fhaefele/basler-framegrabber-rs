@@ -1,0 +1,12 @@
+[workspace]
+members = ["sys"]
+resolver = "3"
+
+[package]
+name = "basler-framegrabber"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+basler-framegrabber-sys = { path = "sys" }

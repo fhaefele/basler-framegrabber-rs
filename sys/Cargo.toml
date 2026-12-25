@@ -1,0 +1,10 @@
+[package]
+name = "basler-framegrabber-sys"
+version = "0.1.0"
+edition = "2024"
+publish = false
+links = "fglib5"
+build = "build.rs"
+
+[build-dependencies]
+bindgen = "0.72"
