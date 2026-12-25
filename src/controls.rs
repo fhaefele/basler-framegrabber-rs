@@ -57,6 +57,8 @@ impl Board {
     ///
     /// While a channel acquires, only its trigger state and the front outputs can be
     /// written.
+    ///
+    /// The value is converted first, so the conversion may use the board.
     pub fn write<T: Setting>(
         &self,
         channel: u32,
@@ -64,10 +66,11 @@ impl Board {
         value: impl Into<T>,
     ) -> Result<T> {
         let channel = self.channel(channel)?;
+        let value = value.into();
         if let Some(output) = parameter.spec.source.front_output() {
             let mut used = lock(&self.front_outputs);
             used[output] = true;
-            return self.store(channel, parameter, value.into());
+            return self.store(channel, parameter, value);
         }
         let mut control = lock(&channel.control);
         if !parameter.spec.live && lock(&channel.stream).is_some() {
@@ -75,7 +78,6 @@ impl Board {
                 channel: channel.camera.dma,
             });
         }
-        let value = value.into();
         let is_trigger = matches!(
             parameter.spec.source,
             Source::AppletWord(Applet::TriggerState)
@@ -364,6 +366,7 @@ mod tests {
     use crate::Operation;
     use crate::driver::simulated::{Simulated, camera, fault, summary};
     use crate::parameter::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, Barrier, mpsc};
     use std::time::Duration;
 
@@ -797,6 +800,51 @@ mod tests {
         let output = FrontOutput::FrontInput1;
         let written = without_waiting(&board, move |board| board.write(2, FRONT_OUTPUT_1, output));
         assert_eq!(written, Ok(output));
+    }
+
+    #[test]
+    fn converting_a_value_may_use_the_board() {
+        struct CurrentGain<'a>(&'a Board);
+        impl From<CurrentGain<'_>> for f64 {
+            fn from(CurrentGain(board): CurrentGain) -> Self {
+                board.read(2, GAIN).unwrap()
+            }
+        }
+        struct AfterOtherOutput<'a>(&'a Board);
+        impl From<AfterOtherOutput<'_>> for FrontOutput {
+            fn from(AfterOtherOutput(board): AfterOtherOutput) -> Self {
+                board.write(2, FRONT_OUTPUT_0, Self::Ground).unwrap()
+            }
+        }
+        let (_sim, board) = board();
+        let board = Arc::new(board);
+        let gain = without_waiting(&board, |board| board.write(2, GAIN, CurrentGain(board)));
+        assert_eq!(gain, Ok(0.));
+        let output = without_waiting(&board, |board| {
+            board.write(2, FRONT_OUTPUT_1, AfterOtherOutput(board))
+        });
+        assert_eq!(output, Ok(FrontOutput::Ground));
+    }
+
+    #[test]
+    fn an_output_stays_untouched_if_the_conversion_panics() {
+        struct Broken;
+        impl From<Broken> for FrontOutput {
+            fn from(_: Broken) -> Self {
+                panic!("no value")
+            }
+        }
+        let (sim, board) = board();
+        let write = AssertUnwindSafe(|| board.write(2, FRONT_OUTPUT_1, Broken));
+        assert!(catch_unwind(write).is_err());
+        sim.take_steps();
+        board.close().unwrap();
+        let steps = sim.take_steps();
+        assert!(
+            steps
+                .iter()
+                .all(|step| step.operation != Operation::WriteParameter)
+        );
     }
 
     #[test]
