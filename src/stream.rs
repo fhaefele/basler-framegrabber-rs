@@ -1,7 +1,9 @@
 use crate::board::{Board, Channel, lock};
 use crate::driver::{Buffers, ImageField, Status};
 use crate::error::{Error, Result};
-use crate::parameter::{self, BitAlignment, BufferFormat, LinkFormat, PixelFormat, TriggerState};
+use crate::parameter::{
+    self, BitAlignment, BufferFormat, LinkFormat, PixelFormat, Reading, TriggerState,
+};
 
 /// Acquisition on one channel, from the allocation of its buffers until they are free.
 pub(crate) struct Stream {
@@ -79,7 +81,16 @@ impl Board {
         }
         let width = self.load(channel, parameter::WIDTH)?;
         let height = self.load(channel, parameter::HEIGHT)?;
-        let format = self.load(channel, parameter::PIXEL_FORMAT)?;
+        let format = match self.load(channel, parameter::PIXEL_FORMAT)? {
+            Reading::Known(format) => format,
+            Reading::Unlisted(value) => {
+                return Err(Error::UnexpectedValue {
+                    channel: dma,
+                    parameter: parameter::PIXEL_FORMAT.name(),
+                    value,
+                });
+            }
+        };
         let layout = Layout::new(width, height, format, buffers).ok_or(Error::InvalidLayout {
             channel: dma,
             width,
@@ -407,6 +418,25 @@ mod tests {
         );
         board.close().unwrap();
         sim.assert_released();
+    }
+
+    #[test]
+    fn a_pixel_format_that_dma_cannot_deliver_is_refused_before_a_start() {
+        let (sim, board) = board();
+        let left_behind = Raw::Text("Mono12p".into());
+        sim.state()
+            .stuck
+            .insert((1, "PixelFormat".into()), left_behind);
+        sim.take_steps();
+        assert_eq!(
+            board.start(1, BUFFERS),
+            Err(Error::UnexpectedValue {
+                channel: 1,
+                parameter: "PixelFormat",
+                value: Value::Text("Mono12p".into()),
+            })
+        );
+        assert_eq!(sim.take_steps(), []);
     }
 
     #[test]

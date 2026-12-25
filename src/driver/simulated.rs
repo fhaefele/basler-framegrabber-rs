@@ -211,14 +211,46 @@ impl Simulated {
                 enabled: 0,
             }),
         };
-        let stopped = simulated.code(Symbol::TriggerState(TriggerState::SyncStop));
-        for channel in 0..4 {
-            simulated
-                .state()
-                .words
-                .insert((channel, Applet::TriggerState), stopped);
-        }
+        simulated.power_on();
         Arc::new(simulated)
+    }
+
+    /// Sets the registers to the defaults in the vendor's manual. Three of them are codes
+    /// that this crate does not name.
+    fn power_on(&self) {
+        let named = [
+            (
+                Applet::TriggerState,
+                Symbol::TriggerState(TriggerState::SyncStop),
+            ),
+            (
+                Applet::AreaTriggerMode,
+                Symbol::AreaTriggerMode(AreaTriggerMode::Generator),
+            ),
+            (
+                Applet::StatisticsSource,
+                Symbol::StatisticsSource(StatisticsSource::PulseGenerator0),
+            ),
+            (
+                Applet::OverflowEvents,
+                Symbol::OverflowEvents(OverflowEvents::IncompleteLost),
+            ),
+        ]
+        .map(|(parameter, symbol)| (parameter, self.code(symbol)));
+        let mut state = self.state();
+        for channel in 0..4 {
+            let words = named.map(|(parameter, code)| ((channel, parameter), code));
+            state.words.extend(words);
+            state.words.insert((channel, Applet::LinkTriggerSource), 0);
+            state.reals.extend([
+                ((channel, Applet::TriggerOutputFrequency), 8.),
+                ((channel, Applet::PulseGeneratorWidth), 4.),
+            ]);
+        }
+        state.words.extend([
+            ((0, Applet::FrontOutput0), 60),
+            ((0, Applet::FrontOutput1), 64),
+        ]);
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {

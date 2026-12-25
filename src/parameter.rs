@@ -210,8 +210,12 @@ mod sealed {
     use super::*;
 
     pub trait Setting: Sized {
+        /// What reading a parameter of this type returns.
+        type Reading;
         fn encode(&self, driver: &dyn Driver) -> Raw;
         fn decode(raw: &Raw, driver: &dyn Driver) -> Option<Self>;
+        /// `None` if the raw value has no meaning at all for this type.
+        fn reading(raw: &Raw, driver: &dyn Driver) -> Option<Self::Reading>;
         fn value(&self) -> Value;
     }
     pub trait Number: Setting + Copy + PartialOrd {
@@ -221,8 +225,47 @@ mod sealed {
 pub(crate) use sealed::Setting as Codec;
 
 /// A type that a [`Parameter`] can have.
+///
+/// Reading a parameter returns `T::Reading`. This is [`Reading<T>`] for the enumerations
+/// in this module and `T` itself for numbers, booleans and text.
 pub trait Setting: sealed::Setting {}
 impl<T: sealed::Setting> Setting for T {}
+
+/// The current value of an enumeration.
+///
+/// The devices know more values than this crate can write, and a board starts with some
+/// of them, for example a front output on a signal that is not in [`FrontOutput`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reading<T> {
+    Known(T),
+    /// The vendor's code in the applet, or the name in the camera.
+    Unlisted(Value),
+}
+
+impl<T> Reading<T> {
+    pub fn known(self) -> Option<T> {
+        match self {
+            Self::Known(value) => Some(value),
+            Self::Unlisted(_) => None,
+        }
+    }
+}
+
+/// An unlisted value differs from every known one.
+impl<T: PartialEq> PartialEq<T> for Reading<T> {
+    fn eq(&self, other: &T) -> bool {
+        matches!(self, Self::Known(value) if value == other)
+    }
+}
+
+impl<T: fmt::Display> fmt::Display for Reading<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Known(value) => value.fmt(f),
+            Self::Unlisted(value) => value.fmt(f),
+        }
+    }
+}
 
 /// A numeric type with [`Limits`].
 pub trait Number: sealed::Number {}
@@ -237,18 +280,22 @@ pub struct Limits<T> {
     pub increment: Option<T>,
 }
 
+impl Raw {
+    /// Without knowing the type of the parameter.
+    fn value(&self) -> Value {
+        match self {
+            Self::Int(v) => Value::Int(*v),
+            Self::Float(v) => Value::Float(*v),
+            Self::Bool(v) => Value::Bool(*v),
+            Self::Text(v) => Value::Text(v.clone()),
+            Self::Word(v) => Value::Int((*v).into()),
+        }
+    }
+}
+
 /// What `raw` means as a value of type `T`, or the bare code if it means nothing.
 pub(crate) fn describe<T: Codec>(raw: &Raw, driver: &dyn Driver) -> Value {
-    T::decode(raw, driver).map_or_else(
-        || match raw {
-            Raw::Int(v) => Value::Int(*v),
-            Raw::Float(v) => Value::Float(*v),
-            Raw::Bool(v) => Value::Bool(*v),
-            Raw::Text(v) => Value::Text(v.clone()),
-            Raw::Word(v) => Value::Text(format!("code {v}")),
-        },
-        |value| value.value(),
-    )
+    T::decode(raw, driver).map_or_else(|| raw.value(), |value| value.value())
 }
 
 impl Spec {
@@ -264,6 +311,10 @@ impl Spec {
 }
 
 impl sealed::Setting for i64 {
+    type Reading = Self;
+    fn reading(raw: &Raw, driver: &dyn Driver) -> Option<Self> {
+        Self::decode(raw, driver)
+    }
     fn encode(&self, _: &dyn Driver) -> Raw {
         Raw::Int(*self)
     }
@@ -281,6 +332,10 @@ impl sealed::Number for i64 {
     const ZERO: Self = 0;
 }
 impl sealed::Setting for f64 {
+    type Reading = Self;
+    fn reading(raw: &Raw, driver: &dyn Driver) -> Option<Self> {
+        Self::decode(raw, driver)
+    }
     fn encode(&self, _: &dyn Driver) -> Raw {
         Raw::Float(*self)
     }
@@ -298,6 +353,10 @@ impl sealed::Number for f64 {
     const ZERO: Self = 0.;
 }
 impl sealed::Setting for u32 {
+    type Reading = Self;
+    fn reading(raw: &Raw, driver: &dyn Driver) -> Option<Self> {
+        Self::decode(raw, driver)
+    }
     fn encode(&self, _: &dyn Driver) -> Raw {
         Raw::Word(*self)
     }
@@ -313,6 +372,10 @@ impl sealed::Setting for u32 {
 }
 /// A boolean on the camera, a yes or no code in the applet.
 impl sealed::Setting for bool {
+    type Reading = Self;
+    fn reading(raw: &Raw, driver: &dyn Driver) -> Option<Self> {
+        Self::decode(raw, driver)
+    }
     fn encode(&self, _: &dyn Driver) -> Raw {
         Raw::Bool(*self)
     }
@@ -330,6 +393,10 @@ impl sealed::Setting for bool {
     }
 }
 impl sealed::Setting for String {
+    type Reading = Self;
+    fn reading(raw: &Raw, driver: &dyn Driver) -> Option<Self> {
+        Self::decode(raw, driver)
+    }
     fn encode(&self, _: &dyn Driver) -> Raw {
         Raw::Text(self.clone())
     }
@@ -377,6 +444,13 @@ impl fmt::Display for PixelFormat {
     }
 }
 impl sealed::Setting for PixelFormat {
+    type Reading = Reading<Self>;
+    fn reading(raw: &Raw, driver: &dyn Driver) -> Option<Reading<Self>> {
+        Some(
+            Self::decode(raw, driver)
+                .map_or_else(|| Reading::Unlisted(raw.value()), Reading::Known),
+        )
+    }
     fn encode(&self, _: &dyn Driver) -> Raw {
         Raw::Text(self.name().into())
     }
@@ -393,6 +467,13 @@ impl sealed::Setting for PixelFormat {
 macro_rules! symbolic {
     ($type:ident, $all:expr) => {
         impl sealed::Setting for $type {
+            type Reading = Reading<Self>;
+            fn reading(raw: &Raw, driver: &dyn Driver) -> Option<Reading<Self>> {
+                Some(
+                    Self::decode(raw, driver)
+                        .map_or_else(|| Reading::Unlisted(raw.value()), Reading::Known),
+                )
+            }
             fn encode(&self, driver: &dyn Driver) -> Raw {
                 Raw::Word(driver.code(Symbol::$type(*self)))
             }

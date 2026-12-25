@@ -27,7 +27,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Err("configure CxpTrigger0 and FrameStart first".into());
         }
         let pixels = b.read(ch, WIDTH)? * b.read(ch, HEIGHT)?;
-        let format = b.read(ch, PIXEL_FORMAT)?;
+        let format = b.read(ch, PIXEL_FORMAT)?.known();
+        let format = format.ok_or("configure Mono8, Mono10 or Mono12 first")?;
         images.push(vec![0u8; pixels as usize * format.bytes()]);
         original.push(b.read(ch, TRIGGER_MODE)?);
         b.write(ch, TRIGGER_STATE, TriggerState::SyncStop)?;

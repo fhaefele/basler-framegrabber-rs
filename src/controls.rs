@@ -34,7 +34,13 @@ impl Source {
 }
 
 impl Board {
-    pub fn read<T: Setting, A>(&self, channel: u32, parameter: Parameter<T, A>) -> Result<T> {
+    /// Reads a setting. An enumeration can have a value that this crate cannot write,
+    /// see [`Reading`](parameter::Reading).
+    pub fn read<T: Setting, A>(
+        &self,
+        channel: u32,
+        parameter: Parameter<T, A>,
+    ) -> Result<T::Reading> {
         let channel = self.channel(channel)?;
         let _serialized = parameter
             .spec
@@ -211,10 +217,10 @@ impl Board {
         &self,
         channel: &Channel,
         parameter: Parameter<T, A>,
-    ) -> Result<T> {
+    ) -> Result<T::Reading> {
         let spec = parameter.spec;
         let raw = self.load_raw(channel, &spec)?;
-        T::decode(&raw, &*self.driver)
+        T::reading(&raw, &*self.driver)
             .ok_or_else(|| unexpected::<T>(channel, &spec, &raw, &*self.driver))
     }
 
@@ -388,7 +394,10 @@ mod tests {
         for generator in [Generator::A, Generator::D] {
             let source = LinkTriggerSource(generator);
             assert_eq!(board.write(2, LINK_TRIGGER_SOURCE, source), Ok(source));
-            assert_eq!(board.read(2, LINK_TRIGGER_SOURCE), Ok(source));
+            assert_eq!(
+                board.read(2, LINK_TRIGGER_SOURCE),
+                Ok(Reading::Known(source))
+            );
         }
         assert_eq!(board.read(2, WIDTH), Ok(2448));
         board.close().unwrap();
@@ -459,7 +468,7 @@ mod tests {
             readback(
                 "CxpLinkTrigger0Source",
                 text("CamBPulseGenerator0RisingEdge"),
-                text("code 7")
+                Value::Int(7)
             )
         );
     }
@@ -514,29 +523,95 @@ mod tests {
     }
 
     #[test]
-    fn unknown_codes_and_formats_are_not_guessed() {
+    fn a_freshly_powered_board_can_be_read_and_used() {
         let (sim, board) = board();
-        stick(&sim, "TriggerState", Raw::Word(9));
-        stick(&sim, "PixelFormat", Raw::Text("BayerRG8".into()));
-        stick(&sim, "MissingFrameResponse", Raw::Word(2));
-        for (error, parameter, value) in [
-            (board.read(2, TRIGGER_STATE).err(), "TriggerState", "code 9"),
-            (board.read(2, PIXEL_FORMAT).err(), "PixelFormat", "BayerRG8"),
-            (
-                board.read(2, MISSING_CAMERA_FRAME_RESPONSE).err(),
-                "MissingCameraFrameResponse",
-                "code 2",
-            ),
-        ] {
-            assert_eq!(
-                error,
-                Some(Error::UnexpectedValue {
-                    channel: 2,
-                    parameter,
-                    value: Value::Text(value.into()),
-                })
+        assert_eq!(
+            board.read(2, TRIGGER_STATE),
+            Ok(Reading::Known(TriggerState::SyncStop))
+        );
+        assert_eq!(
+            board.read(2, AREA_TRIGGER_MODE),
+            Ok(Reading::Known(AreaTriggerMode::Generator))
+        );
+        assert_eq!(
+            board.read(2, TRIGGER_OUT_STATISTICS_SOURCE),
+            Ok(Reading::Known(StatisticsSource::PulseGenerator0))
+        );
+        assert_eq!(
+            board.read(2, OVERFLOW_EVENT_SELECT),
+            Ok(Reading::Known(OverflowEvents::IncompleteLost))
+        );
+        assert_eq!(
+            board.read(2, LINK_TRIGGER_SOURCE),
+            Ok(Reading::Unlisted(Value::Int(0)))
+        );
+        assert_eq!(
+            board.read(2, FRONT_OUTPUT_0),
+            Ok(Reading::Unlisted(Value::Int(60)))
+        );
+        assert_eq!(
+            board.read(2, FRONT_OUTPUT_1),
+            Ok(Reading::Unlisted(Value::Int(64)))
+        );
+        board
+            .write(2, FRONT_OUTPUT_1, FrontOutput::FrontInput1)
+            .unwrap();
+        board.close().unwrap();
+        sim.assert_released();
+        let ground = sim.code(Symbol::FrontOutput(FrontOutput::Ground));
+        let state = sim.state();
+        assert_eq!(state.words[&(0, Applet::FrontOutput0)], 60);
+        assert_eq!(state.words[&(0, Applet::FrontOutput1)], ground);
+    }
+
+    #[test]
+    fn an_unlisted_value_is_reported_for_every_enumeration() {
+        let (sim, board) = board();
+        fn unlisted<T: Setting<Reading = Reading<T>>>(
+            sim: &Simulated,
+            board: &Board,
+            parameter: Parameter<T>,
+            register: &str,
+        ) {
+            stick(sim, register, Raw::Word(9));
+            let reading = board.read(2, parameter);
+            assert!(
+                matches!(reading, Ok(Reading::Unlisted(Value::Int(9)))),
+                "{register}"
             );
         }
+        unlisted(&sim, &board, TRIGGER_STATE, "TriggerState");
+        unlisted(&sim, &board, AREA_TRIGGER_MODE, "AreaTriggerMode");
+        unlisted(&sim, &board, LINK_TRIGGER_SOURCE, "LinkTriggerSource");
+        unlisted(
+            &sim,
+            &board,
+            TRIGGER_OUT_STATISTICS_SOURCE,
+            "StatisticsSource",
+        );
+        unlisted(&sim, &board, OVERFLOW_EVENT_SELECT, "OverflowEvents");
+        unlisted(&sim, &board, FRONT_OUTPUT_0, "FrontOutput0");
+        unlisted(&sim, &board, FRONT_OUTPUT_1, "FrontOutput1");
+
+        stick(&sim, "PixelFormat", Raw::Text("Mono12p".into()));
+        assert_eq!(
+            board.read(2, PIXEL_FORMAT),
+            Ok(Reading::Unlisted(Value::Text("Mono12p".into())))
+        );
+    }
+
+    #[test]
+    fn a_flag_is_either_yes_or_no() {
+        let (sim, board) = board();
+        stick(&sim, "MissingFrameResponse", Raw::Word(2));
+        assert_eq!(
+            board.read(2, MISSING_CAMERA_FRAME_RESPONSE),
+            Err(Error::UnexpectedValue {
+                channel: 2,
+                parameter: "MissingCameraFrameResponse",
+                value: Value::Int(2),
+            })
+        );
     }
 
     #[test]

@@ -3,14 +3,18 @@ use basler_framegrabber::parameter::*;
 use basler_framegrabber::{Board, Counter, Result};
 use std::fmt::Debug;
 
-fn show<T: Setting + Debug, A>(board: &Board, channel: u32, parameter: Parameter<T, A>) {
+fn show<T: Setting<Reading: Debug>, A>(board: &Board, channel: u32, parameter: Parameter<T, A>) {
     match board.read(channel, parameter) {
         Ok(value) => println!("{}: {value:?}", parameter.name()),
         Err(error) => println!("{}: {error}", parameter.name()),
     }
 }
 
-fn show_range<T: Number + Debug, A>(board: &Board, channel: u32, parameter: Parameter<T, A>) {
+fn show_range<T: Number<Reading: Debug> + Debug, A>(
+    board: &Board,
+    channel: u32,
+    parameter: Parameter<T, A>,
+) {
     show(board, channel, parameter);
     match board.limits(channel, parameter) {
         Ok(limits) => println!("  {limits:?}"),
@@ -44,6 +48,7 @@ fn main() -> Result<()> {
         show(&board, channel, AREA_TRIGGER_MODE);
         show(&board, channel, LINK_TRIGGER_SOURCE);
         show(&board, channel, FRONT_INPUTS);
+        show(&board, channel, FRONT_OUTPUT_0);
         show(&board, channel, FRONT_OUTPUT_1);
         show(&board, channel, MISSING_CAMERA_FRAME_RESPONSE);
         show(&board, channel, SENSOR_READOUT_TIME);
