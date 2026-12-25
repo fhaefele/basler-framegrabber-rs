@@ -102,7 +102,10 @@ mod generate {
         }
         let compiler = env::var("CC").unwrap_or_else(|_| "cc".into());
         println!("cargo:rerun-if-env-changed=CC");
-        let directory = Command::new(&compiler)
+        // CC may hold arguments or a wrapper, as in `ccache gcc -m64`.
+        let mut words = compiler.split_whitespace();
+        let directory = Command::new(words.next().unwrap_or("cc"))
+            .args(words)
             .arg("-print-file-name=include")
             .output()
             .ok()
