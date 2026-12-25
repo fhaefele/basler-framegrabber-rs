@@ -622,10 +622,12 @@ mod tests {
     #[test]
     fn counters_and_inputs_are_readable_while_the_channel_is_busy() {
         let (_sim, board) = board();
+        board.enable_missed_events(2).unwrap();
         let channel = board.channel(2).unwrap();
         let _control = lock(&channel.control);
         let _stream = lock(&channel.stream);
         assert_eq!(board.counter(2, Counter::PulsesIn), Ok(Count::Valid(0)));
+        assert_eq!(board.missed_events(2), Ok(0));
         assert_eq!(board.read(2, FRONT_INPUTS), Ok(0));
     }
 

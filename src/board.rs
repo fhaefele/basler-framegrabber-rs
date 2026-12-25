@@ -5,6 +5,7 @@ use crate::error::{Error, Result};
 use crate::parameter::{self, FrontOutput, TriggerState};
 use crate::stream::Stream;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Channels, connectors and therefore cameras of a board.
@@ -30,6 +31,9 @@ pub(crate) struct Channel {
     pub handle: CameraHandle,
     pub control: Mutex<Control>,
     pub stream: Mutex<Option<Stream>>,
+    /// The event for missing camera responses while it is being counted, or 0.
+    /// Changed only under `control`.
+    pub counted_event: AtomicU64,
 }
 
 /// What this board changed on a channel and has to undo.
@@ -39,8 +43,9 @@ pub(crate) struct Control {
     pub triggers: bool,
     /// Front outputs 0 and 1 may carry a signal.
     pub outputs: [bool; 2],
-    /// The event for missing camera responses, or 0.
-    pub missed_event: u64,
+    /// The event for missing camera responses while the driver may still have its
+    /// callback, or 0. Tells what to remove, not whether counting works.
+    pub registered_event: u64,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -163,6 +168,7 @@ impl Board {
                     handle,
                     control: Mutex::default(),
                     stream: Mutex::default(),
+                    counted_event: AtomicU64::new(0),
                 });
             }
         }

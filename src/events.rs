@@ -1,14 +1,16 @@
 use crate::board::{Board, Channel, lock};
 use crate::error::{Error, Result};
+use std::sync::atomic::Ordering;
 
 impl Board {
     /// Counts from now on, from 0, how often the channel's generator sent a pulse that
-    /// no frame answered. Does nothing if counting is on already.
+    /// no frame answered. Does nothing if counting is on already. After an error
+    /// nothing is counted, and calling this again starts anew.
     pub fn enable_missed_events(&self, channel: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let dma = channel.camera.dma;
         let mut control = lock(&channel.control);
-        if control.missed_event != 0 {
+        if channel.counted_event.load(Ordering::Relaxed) != 0 {
             return Ok(());
         }
         let event = self.driver.event_mask(
@@ -22,24 +24,24 @@ impl Board {
         self.driver
             .register_event(self.grabber(), event)
             .map_err(|fault| fault.on(dma))?;
+        control.registered_event = event;
         if let Err(fault) = self.driver.enable_event(self.grabber(), event) {
             let removed = self.driver.remove_event(self.grabber(), event);
-            if removed.is_err() {
-                // Try again when the board is released.
-                control.missed_event = event;
+            if removed.is_ok() {
+                control.registered_event = 0;
             }
             let failures = removed.err().map(|fault| fault.on(dma));
             return Err(fault.on(dma).with_failures(failures.into_iter().collect()));
         }
-        control.missed_event = event;
+        channel.counted_event.store(event, Ordering::Release);
         Ok(())
     }
 
     /// Unanswered pulses since [`Board::enable_missed_events`]. Counted in software
-    /// with 64 bits.
+    /// with 64 bits. Never waits for another thread.
     pub fn missed_events(&self, channel: u32) -> Result<u64> {
         let channel = self.channel(channel)?;
-        match lock(&channel.control).missed_event {
+        match channel.counted_event.load(Ordering::Acquire) {
             0 => Err(Error::MissedEventsUnavailable {
                 channel: channel.camera.dma,
             }),
@@ -49,10 +51,11 @@ impl Board {
 
     pub(crate) fn disable_missed_events(&self, channel: &Channel) -> Vec<Error> {
         let mut control = lock(&channel.control);
-        let event = control.missed_event;
+        let event = control.registered_event;
         if event == 0 {
             return vec![];
         }
+        channel.counted_event.store(0, Ordering::Release);
         let failures: Vec<_> = [
             self.driver.disable_event(self.grabber(), event),
             self.driver.remove_event(self.grabber(), event),
@@ -61,7 +64,7 @@ impl Board {
         .filter_map(|result| result.err().map(|fault| fault.on(channel.camera.dma)))
         .collect();
         if failures.is_empty() {
-            control.missed_event = 0;
+            control.registered_event = 0;
         }
         failures
     }
@@ -71,7 +74,7 @@ impl Board {
 mod tests {
     use super::*;
     use crate::Operation;
-    use crate::driver::simulated::{Simulated, camera, fault};
+    use crate::driver::simulated::{Simulated, camera, fault, summary};
     use std::sync::Arc;
 
     fn board() -> (Arc<Simulated>, Board) {
@@ -80,8 +83,9 @@ mod tests {
         (sim, board)
     }
 
+    /// The event that is registered with the driver, or 0.
     fn event(board: &Board, channel: u32) -> u64 {
-        lock(&board.channel(channel).unwrap().control).missed_event
+        lock(&board.channel(channel).unwrap().control).registered_event
     }
 
     #[test]
@@ -119,7 +123,7 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_registration_is_undone_or_retried_at_release() {
+    fn a_partial_registration_is_undone_and_can_be_repeated() {
         let (sim, board) = board();
         let enable = Error::Driver {
             channel: Some(1),
@@ -141,6 +145,29 @@ mod tests {
                 failures: vec![remove],
             })
         );
+        let unavailable = Err(Error::MissedEventsUnavailable { channel: 1 });
+        assert_eq!(board.missed_events(1), unavailable);
+        sim.heal();
+        assert_eq!(board.missed_events(1), unavailable);
+        sim.take_steps();
+        board.enable_missed_events(1).unwrap();
+        assert_eq!(
+            summary(&sim.take_steps()),
+            ["register an event", "enable an event"]
+        );
+        sim.raise(event(&board, 1));
+        assert_eq!(board.missed_events(1), Ok(1));
+
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn a_callback_that_was_never_enabled_is_removed_at_release() {
+        let (sim, board) = board();
+        sim.fail(Operation::EnableEvent, None, -5);
+        sim.fail(Operation::RemoveEvent, None, -6);
+        board.enable_missed_events(1).unwrap_err();
         sim.heal();
         board.close().unwrap();
         sim.assert_released();
