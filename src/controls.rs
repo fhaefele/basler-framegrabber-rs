@@ -108,14 +108,16 @@ impl Board {
             .is_camera()
             .then(|| lock(&channel.control));
         let [min, max, step] = self.load_limits(channel, &parameter.spec)?;
-        let bound = |raw: Raw| {
-            T::decode(&raw, &*self.driver)
-                .ok_or_else(|| unexpected::<T>(channel, &parameter.spec, &raw, &*self.driver))
-        };
+        let unexpected = |raw| unexpected::<T>(channel, &parameter.spec, raw, &*self.driver);
+        let bound = |raw| T::decode(raw, &*self.driver).ok_or_else(|| unexpected(raw));
+        let increment = bound(&step)?;
+        if increment < T::ZERO {
+            return Err(unexpected(&step));
+        }
         Ok(Limits {
-            min: bound(min)?,
-            max: bound(max)?,
-            increment: Some(bound(step)?).filter(|step| *step > T::ZERO),
+            min: bound(&min)?,
+            max: bound(&max)?,
+            increment: Some(increment).filter(|step| *step > T::ZERO),
         })
     }
 
@@ -997,6 +999,7 @@ mod tests {
             ("broken", Value::Text("broken".into())),
             ("", Value::Text("".into())),
             ("inf", Value::Float(f64::INFINITY)),
+            ("-0.0032", Value::Float(-0.0032)),
         ] {
             state(Bound::Step, text);
             assert_eq!(
