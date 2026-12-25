@@ -16,6 +16,7 @@ enum Kind {
     Boolean,
     Choice,
     Number(u32),
+    PortField(u32),
     Rate(u32),
     Route(u32, &'static [(&'static str, u32)]),
 }
@@ -85,7 +86,7 @@ fn kind(name: &str) -> Result<Kind> {
         }
         "CxpCameraFrameLostCount" => Number(FG_CXP_CAMERA_FRAME_LOST_COUNT),
         "CxpCameraFrameCorruptCount" => Number(FG_CXP_CAMERA_FRAME_CORRUPT_COUNT),
-        "CxpTriggerAckMissingCount" => Number(FG_CXP_TRIGGER_ACK_MISSING_COUNT),
+        "CxpTriggerAckMissingCount" => PortField(FG_CXP_TRIGGER_ACK_MISSING_COUNT),
         "TriggerExceededPeriodLimits" => Number(FG_TRIGGER_EXCEEDED_PERIOD_LIMITS),
         "MissingCameraFrameResponse" => Number(FG_MISSING_CAMERA_FRAME_RESPONSE),
         _ => return Err(format!("unknown feature {name}")),
@@ -157,6 +158,25 @@ impl Board {
                     Value::Enum(string(v)?)
                 }
                 Number(id) => Value::Int(self.number(ch, id)?.into()),
+                PortField(id) => {
+                    // Quad area applet section 18.6. This is a four-entry
+                    // field indexed by CXP connector, not a scalar per DMA.
+                    let mut field = FieldParameterInt {
+                        value: 0,
+                        index: self.device(ch)?.info.port,
+                    };
+                    check(
+                        Fg_getParameterWithType(
+                            self.fg,
+                            id as i32,
+                            (&mut field as *mut FieldParameterInt).cast(),
+                            0,
+                            FG_PARAM_TYPE_STRUCT_FIELDPARAMINT,
+                        ),
+                        name,
+                    )?;
+                    Value::Int(field.value.into())
+                }
                 Rate(id) => {
                     let mut v = 0.;
                     check(
@@ -327,5 +347,21 @@ impl Board {
             buf.pop();
         }
         Ok(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_acknowledgements_are_a_connector_field() {
+        assert!(matches!(
+            kind("CxpTriggerAckMissingCount").unwrap(),
+            Kind::PortField(FG_CXP_TRIGGER_ACK_MISSING_COUNT)
+        ));
+        assert!(matches!(
+            kind("CxpCameraFrameLostCount").unwrap(),
+            Kind::Number(FG_CXP_CAMERA_FRAME_LOST_COUNT)
+        ));
     }
 }

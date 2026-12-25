@@ -90,7 +90,11 @@ fn main() -> Result<()> {
             b.read(owner, "TriggerOutStatisticsPulseCount")?
         );
         for &ch in &channels {
-            println!("missed events: {}", b.missed_events(ch)?);
+            println!(
+                "DMA {ch} missed events: {}, ACK field: {:?}",
+                b.missed_events(ch)?,
+                b.read(ch, "CxpTriggerAckMissingCount")?
+            );
             if b.ready(ch)? != 0 {
                 return Err("unexpected queued frame".into());
             }

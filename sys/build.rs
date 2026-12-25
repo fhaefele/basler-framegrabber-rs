@@ -52,7 +52,7 @@ fn main() {
             "|FG_IMAGE_NUMBER|FG_LEFT_ALIGNED",
             "|FG_MISSING_CAMERA_FRAME_RESPONSE|FG_MONO16|FG_MONO8",
             "|FG_OVERFLOW_EVENT_INCOMPLETE_LOST|FG_OVERFLOW_EVENT_SELECT|FG_PARAM_TYPE_DOUBLE",
-            "|FG_PARAM_TYPE_UINT32_T|FG_PIXELFORMAT|FG_SYSTEMMONITOR_PACKETBUFFER_OVERFLOW_COUNT",
+            "|FG_PARAM_TYPE_STRUCT_FIELDPARAMINT|FG_PARAM_TYPE_UINT32_T|FG_PIXELFORMAT|FG_SYSTEMMONITOR_PACKETBUFFER_OVERFLOW_COUNT",
             "|FG_TIMESTAMP_LONG|FG_TIMESTAMP_LONG_FREQUENCY|FG_TRANSFER_LEN",
             "|FG_TRIGGERCAMERA_SOURCE_CXP0|FG_TRIGGERIN_STATS_PULSECOUNT|FG_TRIGGEROUT_SELECT_FRONT_GPO_0",
             "|FG_TRIGGEROUT_SELECT_FRONT_GPO_1|FG_TRIGGEROUT_STATS_PULSECOUNT|FG_TRIGGEROUT_STATS_SOURCE",
@@ -64,7 +64,7 @@ fn main() {
             "|SGC_PROPERTY_TYPE_UINT|TS_ACTIVE|TS_ASYNC_STOP",
             "|TS_SYNC_STOP"
         ))
-        .allowlist_type("PixelFormatNamingConvention|OverflowEventSelect|FgProperty|FgParamTypes|Fg_Info_Selector")
+        .allowlist_type("FieldParameterInt|PixelFormatNamingConvention|OverflowEventSelect|FgProperty|FgParamTypes|Fg_Info_Selector")
         .prepend_enum_name(false)
         .generate_comments(false)
         .layout_tests(false)
