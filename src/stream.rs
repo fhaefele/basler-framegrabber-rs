@@ -30,6 +30,11 @@ fn payload(w: i64, h: i64, format: &str) -> Result<(usize, u32, u32, u32)> {
     Ok((bytes as usize, shift, source, output))
 }
 
+fn contiguous(last: u64, number: u64) -> bool {
+    // This is a per-acquisition delivery counter, not a wrapping CXP tag.
+    last.checked_add(1) == Some(number)
+}
+
 impl Board {
     pub fn frequency(&self, ch: u32) -> Result<u64> {
         self.device(ch)?;
@@ -199,7 +204,7 @@ impl Board {
             let bytes = field(FG_TRANSFER_LEN)? as usize;
             let number = field(FG_IMAGE_NUMBER)?;
             let ticks = field(FG_TIMESTAMP_LONG)?;
-            if bytes != s.bytes || ticks == 0 || s.last.checked_add(1) != Some(number) {
+            if bytes != s.bytes || ticks == 0 || !contiguous(s.last, number) {
                 return Err(format!(
                     "invalid DMA {ch} delivery after {}: {number} ({bytes} bytes, tick {ticks})",
                     s.last
@@ -245,6 +250,14 @@ fn unpack(src: &[u8], dst: &mut [u8], shift: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reject_gaps_repeats_resets_and_wrap_within_a_stream() {
+        assert!(contiguous(0, 1));
+        assert!(contiguous(u32::MAX.into(), u32::MAX as u64 + 1));
+        for (prev, next) in [(0, 0), (3, 5), (3, 3), (3, 1), (u64::MAX, 0)] {
+            assert!(!contiguous(prev, next));
+        }
+    }
     #[test]
     fn layout() {
         assert_eq!(payload(4, 3, "Mono8").unwrap().0, 12);

@@ -97,14 +97,27 @@ fn main() -> Result<()> {
         }
         if std::env::var_os("STALL_TEST").is_some() {
             b.write(owner, "TriggerState", Enum("Active".into()))?;
-            sleep(Duration::from_millis(300));
-            b.write(owner, "TriggerState", Enum("SyncStop".into()))?;
-            for &ch in &channels {
-                let lost = b.lost(ch)?;
-                println!("stall channel {ch} lost {lost}");
-                if lost == 0 || b.ready(ch).is_ok() {
-                    return Err("undetected overflow".into());
+            // Continue consuming the owner's stream while leaving the other
+            // ten-slot ring entirely full. Loss must be attributed locally.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut consumed = 0;
+            while consumed < 18 {
+                if b.try_copy(owner, &mut images[0])?.is_some() {
+                    consumed += 1;
+                } else if Instant::now() >= deadline {
+                    return Err("unblocked channel stalled".into());
+                } else {
+                    sleep(Duration::from_micros(100));
                 }
+            }
+            b.write(owner, "TriggerState", Enum("SyncStop".into()))?;
+            sleep(Duration::from_millis(40));
+            let other = channels[1];
+            let healthy = b.lost(owner)?;
+            let stalled = b.lost(other)?;
+            println!("continued DMA {owner} lost {healthy}, stalled DMA {other} lost {stalled}");
+            if healthy != 0 || stalled == 0 || b.ready(other).is_ok() {
+                return Err("channel loss was not isolated".into());
             }
         }
         Ok(())
