@@ -1,16 +1,18 @@
 //! Run on an idle, preconfigured two-camera rig. Pass both serials explicitly.
 //! Uses the internal generator and disables both front outputs.
-use basler_framegrabber::{Board, Result, Value::*};
+use basler_framegrabber::parameter::*;
+use basler_framegrabber::{Board, Counter};
+use std::error::Error;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-fn main() -> Result<()> {
+fn main() -> Result<(), Box<dyn Error>> {
     let t = Instant::now();
     let mut ids: Vec<_> = std::env::args().skip(1).collect();
     if ids.len() != 2 || ids[0] == ids[1] {
         return Err("pass two different camera serial numbers".into());
     }
     ids.sort();
-    let mut b = Board::open(None, &ids)?;
+    let b = Board::open(None, &ids)?;
     let channels: Vec<_> = ids
         .iter()
         .map(|id| b.cameras().find(|c| &c.serial == id).unwrap().dma)
@@ -19,53 +21,41 @@ fn main() -> Result<()> {
     let mut images = vec![];
     let mut original = vec![];
     for &ch in &channels {
-        if b.read(ch, "TriggerSource")? != Enum("CxpTrigger0".into())
-            || b.read(ch, "TriggerSelector")? != Enum("FrameStart".into())
+        if b.read(ch, TRIGGER_SOURCE)? != "CxpTrigger0"
+            || b.read(ch, TRIGGER_SELECTOR)? != "FrameStart"
         {
             return Err("configure CxpTrigger0 and FrameStart first".into());
         }
-        let (Int(w), Int(h), Enum(fmt)) = (
-            b.read(ch, "Width")?,
-            b.read(ch, "Height")?,
-            b.read(ch, "PixelFormat")?,
-        ) else {
-            unreachable!()
-        };
-        images.push(vec![
-            0u8;
-            (w * h) as usize * if fmt == "Mono8" { 1 } else { 2 }
-        ]);
-        original.push(b.read(ch, "TriggerMode")?);
-        b.write(ch, "TriggerState", Enum("SyncStop".into()))?;
+        let pixels = b.read(ch, WIDTH)? * b.read(ch, HEIGHT)?;
+        let format = b.read(ch, PIXEL_FORMAT)?.known();
+        let format = format.ok_or("configure Mono8, Mono10 or Mono12 first")?;
+        images.push(vec![0u8; pixels as usize * format.bytes()]);
+        original.push(b.read(ch, TRIGGER_MODE)?);
+        b.write(ch, TRIGGER_STATE, TriggerState::SyncStop)?;
     }
-    let run = (|| -> Result<()> {
-        for key in ["TriggerOutSelectFrontGPO0", "TriggerOutSelectFrontGPO1"] {
-            b.write(owner, key, Enum("GND".into()))?
+    let run = (|| -> Result<(), Box<dyn Error>> {
+        for output in [FRONT_OUTPUT_0, FRONT_OUTPUT_1] {
+            b.write(owner, output, FrontOutput::Ground)?;
         }
+        let generator = Generator::of_channel(owner).ok_or("no generator")?;
         for &ch in &channels {
-            for (key, value) in [
-                ("TriggerMode", Enum("On".into())),
-                ("AreaTriggerMode", Enum("Generator".into())),
-                ("TriggerOutputFrequency", Float(60.)),
-                ("TriggerPulseFormGenerator0Width", Float(4.)),
-                (
-                    "CxpLinkTrigger0Source",
-                    Enum(format!(
-                        "Cam{}PulseGenerator0RisingEdge",
-                        char::from(b'A' + owner as u8)
-                    )),
-                ),
-                ("TriggerOutStatisticsSource", Enum("PulseGenerator0".into())),
-                ("OverflowEventSelect", Enum("IncompleteLost".into())),
-            ] {
-                b.write(ch, key, value).map_err(|e| format!("{key}: {e}"))?;
-            }
+            b.write(ch, TRIGGER_MODE, "On")?;
+            b.write(ch, AREA_TRIGGER_MODE, AreaTriggerMode::Generator)?;
+            b.write(ch, TRIGGER_OUTPUT_FREQUENCY, 60.)?;
+            b.write(ch, PULSE_GENERATOR_WIDTH, 4.)?;
+            b.write(ch, LINK_TRIGGER_SOURCE, LinkTriggerSource(generator))?;
+            b.write(
+                ch,
+                TRIGGER_OUT_STATISTICS_SOURCE,
+                StatisticsSource::PulseGenerator0,
+            )?;
+            b.write(ch, OVERFLOW_EVENT_SELECT, OverflowEvents::IncompleteLost)?;
             b.enable_missed_events(ch)?;
             b.start(ch, 10)?;
         }
-        let before = b.read(owner, "TriggerOutStatisticsPulseCount")?;
+        let before = b.counter(owner, Counter::PulsesOut)?;
         println!("acquisition {:?}, baseline {before:?}", t.elapsed());
-        b.write(owner, "TriggerState", Enum("Active".into()))?;
+        b.write(owner, TRIGGER_STATE, TriggerState::Active)?;
         for i in 1..=120 {
             let deadline = Instant::now() + Duration::from_secs(2);
             for (&ch, buf) in channels.iter().zip(&mut images) {
@@ -77,30 +67,27 @@ fn main() -> Result<()> {
                         break;
                     }
                     if Instant::now() >= deadline {
-                        return Err(format!("timeout on channel {ch}"));
+                        return Err(format!("timeout on channel {ch}").into());
                     }
                     sleep(Duration::from_micros(100));
                 }
             }
         }
-        b.write(owner, "TriggerState", Enum("SyncStop".into()))?;
+        b.write(owner, TRIGGER_STATE, TriggerState::SyncStop)?;
         sleep(Duration::from_millis(40));
-        println!(
-            "final pulses {:?}",
-            b.read(owner, "TriggerOutStatisticsPulseCount")?
-        );
+        println!("final pulses {:?}", b.counter(owner, Counter::PulsesOut)?);
         for &ch in &channels {
             println!(
-                "DMA {ch} missed events: {}, ACK field: {:?}",
+                "DMA {ch} missed events: {}, missing acknowledgements: {:?}",
                 b.missed_events(ch)?,
-                b.read(ch, "CxpTriggerAckMissingCount")?
+                b.counter(ch, Counter::TriggerAcksMissing)?
             );
             if b.ready(ch)? != 0 {
                 return Err("unexpected queued frame".into());
             }
         }
         if std::env::var_os("STALL_TEST").is_some() {
-            b.write(owner, "TriggerState", Enum("Active".into()))?;
+            b.write(owner, TRIGGER_STATE, TriggerState::Active)?;
             // Continue consuming the owner's stream while leaving the other
             // ten-slot ring entirely full. Loss must be attributed locally.
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -114,7 +101,7 @@ fn main() -> Result<()> {
                     sleep(Duration::from_micros(100));
                 }
             }
-            b.write(owner, "TriggerState", Enum("SyncStop".into()))?;
+            b.write(owner, TRIGGER_STATE, TriggerState::SyncStop)?;
             sleep(Duration::from_millis(40));
             let other = channels[1];
             let healthy = b.lost(owner)?;
@@ -126,11 +113,28 @@ fn main() -> Result<()> {
         }
         Ok(())
     })();
+    // Print what fails here, so that it cannot hide why the run ended.
+    let mut clean = true;
+    let mut finish = |step: &str, result: basler_framegrabber::Result<()>| {
+        if let Err(error) = result {
+            eprintln!("{step}: {error}");
+            clean = false;
+        }
+    };
     for (&ch, mode) in channels.iter().zip(original) {
-        b.write(ch, "TriggerState", Enum("SyncStop".into()))?;
-        b.stop(ch)?;
-        b.write(ch, "TriggerMode", mode)?;
+        let stopped = b.write(ch, TRIGGER_STATE, TriggerState::SyncStop);
+        finish("stop triggers", stopped.map(drop));
+        finish("stop acquisition", b.stop(ch));
+        finish(
+            "restore trigger mode",
+            b.write(ch, TRIGGER_MODE, mode).map(drop),
+        );
     }
-    b.close()?;
-    run
+    finish("close", b.close());
+    run?;
+    if clean {
+        Ok(())
+    } else {
+        Err("cleanup failed".into())
+    }
 }

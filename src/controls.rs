@@ -1,367 +1,1062 @@
-use super::*;
-use std::ffi::CString;
+use crate::board::{Board, Channel, lock};
+use crate::driver::{Applet, Bound, Driver, Symbol};
+use crate::error::{Error, Result, Value};
+use crate::parameter::{
+    self, Codec, Limits, Number, Parameter, Raw, ReadWrite, Setting, Source, Spec, TriggerState,
+    describe,
+};
+use crate::{Count, Counter};
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Value {
-    Int(i64),
-    Float(f64),
-    Bool(bool),
-    Enum(String),
-}
-pub type Limits = (f64, f64, Option<f64>);
+const MAX_XML_BYTES: usize = 16 * 1024 * 1024;
 
-enum Kind {
-    Integer,
-    Real,
-    Boolean,
-    Choice,
-    Number(u32),
-    PortField(u32),
-    Rate(u32),
-    Route(u32, &'static [(&'static str, u32)]),
-}
-const PULSES: &[(&str, u32)] = &[
-    ("CamAPulseGenerator0RisingEdge", CAM_A_PULSEGEN0),
-    ("CamBPulseGenerator0RisingEdge", CAM_B_PULSEGEN0),
-    ("CamCPulseGenerator0RisingEdge", CAM_C_PULSEGEN0),
-    ("CamDPulseGenerator0RisingEdge", CAM_D_PULSEGEN0),
+/// SDK 5.11 fills both bounds of these continuous features and then reports this
+/// code, because they have no step.
+const NO_STEP: i32 = -1999;
+const CONTINUOUS: [&str; 3] = [
+    parameter::GAIN.name(),
+    parameter::GAMMA.name(),
+    parameter::BLACK_LEVEL.name(),
 ];
-const OUTPUTS: &[(&str, u32)] = &[
-    ("GND", GND),
-    ("BypassFrontGPI0", BYPASS_FRONT_GPI_0),
-    ("BypassFrontGPI1", BYPASS_FRONT_GPI_1),
-    ("NotBypassFrontGPI1", NOT_BYPASS_FRONT_GPI_1),
-    ("CamAPulseGenerator0", CAM_A_PULSEGEN0),
-    ("CamBPulseGenerator0", CAM_B_PULSEGEN0),
-    ("CamCPulseGenerator0", CAM_C_PULSEGEN0),
-    ("CamDPulseGenerator0", CAM_D_PULSEGEN0),
-];
-fn kind(name: &str) -> Result<Kind> {
-    use Kind::*;
-    Ok(match name {
-        "Width" | "Height" | "WidthMax" | "HeightMax" | "SensorWidth" | "SensorHeight"
-        | "OffsetX" | "OffsetY" | "PayloadSize" => Integer,
-        "ExposureTime"
-        | "Gain"
-        | "Gamma"
-        | "BlackLevel"
-        | "SensorReadoutTime"
-        | "BslResultingAcquisitionFrameRate"
-        | "BslResultingTransferFrameRate" => Real,
-        "ReverseX" | "ReverseY" | "AcquisitionFrameRateEnable" => Boolean,
-        "PixelFormat" | "TriggerSelector" | "TriggerMode" | "TriggerSource"
-        | "TriggerActivation" | "ExposureMode" | "ExposureAuto" | "GainAuto" | "TestPattern" => {
-            Choice
+
+impl Source {
+    fn is_camera(self) -> bool {
+        !matches!(self, Self::AppletWord(_) | Self::AppletFloat(_))
+    }
+
+    /// The number of the front output that this parameter switches.
+    fn front_output(self) -> Option<usize> {
+        match self {
+            Self::AppletWord(Applet::FrontOutput0) => Some(0),
+            Self::AppletWord(Applet::FrontOutput1) => Some(1),
+            _ => None,
         }
-        "TriggerState" => Route(
-            FG_TRIGGERSTATE,
-            &[
-                ("SyncStop", TS_SYNC_STOP),
-                ("Active", TS_ACTIVE),
-                ("AsyncStop", TS_ASYNC_STOP),
-            ],
-        ),
-        "AreaTriggerMode" => Route(
-            FG_AREATRIGGERMODE,
-            &[("Generator", ATM_GENERATOR), ("External", ATM_EXTERNAL)],
-        ),
-        "TriggerOutputFrequency" => Rate(FG_TRIGGER_FRAMESPERSECOND),
-        "TriggerPulseFormGenerator0Width" => Rate(FG_TRIGGER_PULSEFORMGEN0_WIDTH),
-        "CxpLinkTrigger0Source" => Route(FG_TRIGGERCAMERA_SOURCE_CXP0, PULSES),
-        "TriggerOutStatisticsSource" => Route(
-            FG_TRIGGEROUT_STATS_SOURCE,
-            &[("PulseGenerator0", PULSEGEN0)],
-        ),
-        "OverflowEventSelect" => Route(
-            FG_OVERFLOW_EVENT_SELECT,
-            &[("IncompleteLost", FG_OVERFLOW_EVENT_INCOMPLETE_LOST)],
-        ),
-        "TriggerOutSelectFrontGPO0" => Route(FG_TRIGGEROUT_SELECT_FRONT_GPO_0, OUTPUTS),
-        "TriggerOutSelectFrontGPO1" => Route(FG_TRIGGEROUT_SELECT_FRONT_GPO_1, OUTPUTS),
-        "FrontGPI" => Number(FG_FRONT_GPI),
-        "TriggerOutStatisticsPulseCount" => Number(FG_TRIGGEROUT_STATS_PULSECOUNT),
-        "TriggerInStatisticsPulseCount" => Number(FG_TRIGGERIN_STATS_PULSECOUNT),
-        "SystemmonitorPacketbufferOverflowCount" => {
-            Number(FG_SYSTEMMONITOR_PACKETBUFFER_OVERFLOW_COUNT)
-        }
-        "CxpCameraFrameLostCount" => Number(FG_CXP_CAMERA_FRAME_LOST_COUNT),
-        "CxpCameraFrameCorruptCount" => Number(FG_CXP_CAMERA_FRAME_CORRUPT_COUNT),
-        "CxpTriggerAckMissingCount" => PortField(FG_CXP_TRIGGER_ACK_MISSING_COUNT),
-        "TriggerExceededPeriodLimits" => Number(FG_TRIGGER_EXCEEDED_PERIOD_LIMITS),
-        "MissingCameraFrameResponse" => Number(FG_MISSING_CAMERA_FRAME_RESPONSE),
-        _ => return Err(format!("unknown feature {name}")),
-    })
+    }
 }
-fn name_c(name: &str) -> Result<CString> {
-    CString::new(name).map_err(|e| e.to_string())
-}
+
 impl Board {
-    fn number(&self, ch: u32, id: u32) -> Result<u32> {
-        let mut v = 0u32;
-        check(
-            unsafe {
-                Fg_getParameterWithType(
-                    self.fg,
-                    id as i32,
-                    (&mut v as *mut u32).cast(),
-                    ch,
-                    FG_PARAM_TYPE_UINT32_T,
-                )
-            },
-            "read numeric parameter",
-        )?;
-        Ok(v)
+    /// Reads a setting. An enumeration can have a value that this crate cannot write,
+    /// see [`Reading`](parameter::Reading).
+    pub fn read<T: Setting, A>(
+        &self,
+        channel: u32,
+        parameter: Parameter<T, A>,
+    ) -> Result<T::Reading> {
+        let channel = self.channel(channel)?;
+        let _serialized = parameter
+            .spec
+            .source
+            .is_camera()
+            .then(|| lock(&channel.control));
+        self.load(channel, parameter)
     }
-    pub(super) fn set_number(&self, ch: u32, id: u32, v: u32) -> Result<()> {
-        check(
-            unsafe {
-                Fg_setParameterWithType(
-                    self.fg,
-                    id as i32,
-                    (&v as *const u32).cast(),
-                    ch,
-                    FG_PARAM_TYPE_UINT32_T,
-                )
-            },
-            "set numeric parameter",
-        )?;
-        if self.number(ch, id)? != v {
-            return Err(format!("parameter {id} rejected {v}"));
+
+    /// Writes a setting, reads it back and returns the value in effect.
+    ///
+    /// A difference is [`Error::Readback`], except for a number within
+    /// [`Parameter::tolerance`].
+    ///
+    /// While a channel acquires, only its trigger state and the front outputs can be
+    /// written.
+    ///
+    /// The value is converted first, so the conversion may use the board.
+    pub fn write<T: Setting>(
+        &self,
+        channel: u32,
+        parameter: Parameter<T, ReadWrite>,
+        value: impl Into<T>,
+    ) -> Result<T> {
+        let channel = self.channel(channel)?;
+        let value = value.into();
+        if let Some(output) = parameter.spec.source.front_output() {
+            let mut used = lock(&self.front_outputs);
+            used[output] = true;
+            return self.store(channel, parameter, value);
         }
-        Ok(())
+        let mut control = lock(&channel.control);
+        if !parameter.spec.live && lock(&channel.stream).is_some() {
+            return Err(Error::Acquiring {
+                channel: channel.camera.dma,
+            });
+        }
+        let is_trigger = matches!(
+            parameter.spec.source,
+            Source::AppletWord(Applet::TriggerState)
+        );
+        let active = Symbol::TriggerState(TriggerState::Active);
+        let activates =
+            is_trigger && value.encode(&*self.driver) == Raw::Word(self.driver.code(active));
+        // Remember what to undo before the write, because a failed write may still
+        // have an effect.
+        control.triggers |= activates;
+        let applied = self.store(channel, parameter, value)?;
+        if is_trigger {
+            control.triggers = activates;
+        }
+        Ok(applied)
     }
-    pub fn read(&self, ch: u32, name: &str) -> Result<Value> {
-        use Kind::*;
-        let h = self.device(ch)?.handle;
-        let key = name_c(name)?;
-        let p = key.as_ptr();
-        unsafe {
-            Ok(match kind(name)? {
-                Integer => {
-                    let mut v = 0;
-                    camera_check(Sgc_getIntegerValue(h, p, &mut v), name)?;
-                    Value::Int(v)
-                }
-                Real => {
-                    let mut v = 0.;
-                    camera_check(Sgc_getFloatValue(h, p, &mut v), name)?;
-                    Value::Float(v)
-                }
-                Boolean => {
-                    let mut v = 0;
-                    camera_check(Sgc_getBooleanValue(h, p, &mut v), name)?;
-                    Value::Bool(v != 0)
-                }
-                Choice => {
-                    let mut v = null();
-                    camera_check(Sgc_getEnumerationValueAsString(h, p, &mut v), name)?;
-                    Value::Enum(string(v)?)
-                }
-                Number(id) => Value::Int(self.number(ch, id)?.into()),
-                PortField(id) => {
-                    // Quad area applet section 18.6. This is a four-entry
-                    // field indexed by CXP connector, not a scalar per DMA.
-                    let mut field = FieldParameterInt {
-                        value: 0,
-                        index: self.device(ch)?.info.port,
-                    };
-                    check(
-                        Fg_getParameterWithType(
-                            self.fg,
-                            id as i32,
-                            (&mut field as *mut FieldParameterInt).cast(),
-                            0,
-                            FG_PARAM_TYPE_STRUCT_FIELDPARAMINT,
-                        ),
-                        name,
-                    )?;
-                    Value::Int(field.value.into())
-                }
-                Rate(id) => {
-                    let mut v = 0.;
-                    check(
-                        Fg_getParameterWithType(
-                            self.fg,
-                            id as i32,
-                            (&mut v as *mut f64).cast(),
-                            ch,
-                            FG_PARAM_TYPE_DOUBLE,
-                        ),
-                        name,
-                    )?;
-                    Value::Float(v)
-                }
-                Route(id, options) => {
-                    let v = self.number(ch, id)?;
-                    Value::Enum(
-                        options
-                            .iter()
-                            .find(|(_, code)| *code == v)
-                            .map(|(s, _)| s.to_string())
-                            .unwrap_or_else(|| format!("unknown({v})")),
-                    )
-                }
+
+    /// The range that a numeric setting accepts at the moment.
+    pub fn limits<T: Number, A>(
+        &self,
+        channel: u32,
+        parameter: Parameter<T, A>,
+    ) -> Result<Limits<T>> {
+        let channel = self.channel(channel)?;
+        let _serialized = parameter
+            .spec
+            .source
+            .is_camera()
+            .then(|| lock(&channel.control));
+        let [min, max, step] = self.load_limits(channel, &parameter.spec)?;
+        let unexpected = |raw| unexpected::<T>(channel, &parameter.spec, raw, &*self.driver);
+        let bound = |raw| T::decode(raw, &*self.driver).ok_or_else(|| unexpected(raw));
+        let increment = bound(&step)?;
+        if increment < T::ZERO {
+            return Err(unexpected(&step));
+        }
+        Ok(Limits {
+            min: bound(&min)?,
+            max: bound(&max)?,
+            increment: Some(increment).filter(|step| *step > T::ZERO),
+        })
+    }
+
+    /// The current reading of a counter. Never waits for another thread.
+    pub fn counter(&self, channel: u32, counter: Counter) -> Result<Count> {
+        let channel = self.channel(channel)?;
+        let parameter = Applet::Counter(counter);
+        let register = match counter {
+            // One entry per connector, whichever channel the camera uses.
+            Counter::TriggerAcksMissing => {
+                self.driver
+                    .field_entry(self.grabber(), parameter, channel.camera.port)
+            }
+            _ => self
+                .driver
+                .word(self.grabber(), channel.camera.dma, parameter),
+        }
+        .map_err(|fault| Error::Unreadable {
+            channel: channel.camera.dma,
+            parameter: counter.name(),
+            fault,
+        })?;
+        counter
+            .decode(register)
+            .ok_or_else(|| Error::UnexpectedValue {
+                channel: channel.camera.dma,
+                parameter: counter.name(),
+                value: Value::Int(register.into()),
             })
-        }
     }
-    pub fn write(&mut self, ch: u32, name: &str, value: Value) -> Result<()> {
-        use Kind::*;
-        let d = self.device(ch)?;
-        if d.stream.is_some()
-            && !matches!(
-                name,
-                "TriggerState" | "TriggerOutSelectFrontGPO0" | "TriggerOutSelectFrontGPO1"
+
+    /// The largest register value that the installed applet states for a counter,
+    /// including an overflow flag. Compare it with [`Counter::width`].
+    pub fn counter_maximum(&self, channel: u32, counter: Counter) -> Result<u32> {
+        let channel = self.channel(channel)?;
+        let text = self
+            .driver
+            .bound(
+                self.grabber(),
+                channel.camera.dma,
+                Applet::Counter(counter),
+                Bound::Max,
             )
-        {
-            return Err("stop acquisition before reconfiguration".into());
-        }
-        let h = d.handle;
-        let key = name_c(name)?;
-        let p = key.as_ptr();
-        unsafe {
-            match (kind(name)?, value) {
-                (Integer, Value::Int(v)) => camera_check(Sgc_setIntegerValue(h, p, v), name),
-                (Real, Value::Float(v)) if v.is_finite() => {
-                    camera_check(Sgc_setFloatValue(h, p, v), name)
-                }
-                (Boolean, Value::Bool(v)) => {
-                    camera_check(Sgc_setBooleanValue(h, p, v.into()), name)
-                }
-                (Choice, Value::Enum(v)) => {
-                    camera_check(Sgc_setEnumerationValue(h, p, name_c(&v)?.as_ptr()), name)
-                }
-                (Rate(id), Value::Float(v)) if v.is_finite() => check(
-                    Fg_setParameterWithType(
-                        self.fg,
-                        id as i32,
-                        (&v as *const f64).cast(),
-                        ch,
-                        FG_PARAM_TYPE_DOUBLE,
-                    ),
-                    name,
-                ),
-                (Route(id, options), Value::Enum(v)) => {
-                    let code = options
-                        .iter()
-                        .find(|(s, _)| *s == v)
-                        .ok_or_else(|| format!("unsupported {name} value {v}"))?
-                        .1;
-                    // Arm cleanup before a write, even if subsequent readback fails.
-                    let d = self.device_mut(ch)?;
-                    match id {
-                        FG_TRIGGERSTATE if code == TS_ACTIVE => d.active = true,
-                        FG_TRIGGEROUT_SELECT_FRONT_GPO_0 => d.routed[0] = true,
-                        FG_TRIGGEROUT_SELECT_FRONT_GPO_1 => d.routed[1] = true,
-                        _ => (),
-                    }
-                    self.set_number(ch, id, code)?;
-                    if id == FG_TRIGGERSTATE {
-                        self.device_mut(ch)?.active = code == TS_ACTIVE;
-                    }
-                    Ok(())
-                }
-                _ => Err(format!("invalid value or read-only feature {name}")),
-            }
+            .map_err(|fault| Error::Unreadable {
+                channel: channel.camera.dma,
+                parameter: counter.name(),
+                fault,
+            })?;
+        text.trim().parse().map_err(|_| Error::UnexpectedValue {
+            channel: channel.camera.dma,
+            parameter: counter.name(),
+            value: Value::Text(text),
+        })
+    }
+
+    /// Ticks per second of the clock behind [`Frame::ticks`](crate::Frame::ticks).
+    pub fn frequency(&self, channel: u32) -> Result<u64> {
+        let dma = self.channel(channel)?.camera.dma;
+        match self.driver.clock_frequency(self.grabber(), dma) {
+            Ok(0) => Err(Error::UnexpectedValue {
+                channel: dma,
+                parameter: "transfer clock frequency",
+                value: Value::Int(0),
+            }),
+            Ok(frequency) => Ok(frequency),
+            Err(fault) => Err(fault.on(dma)),
         }
     }
-    pub fn limits(&self, ch: u32, name: &str) -> Result<Limits> {
-        let h = self.device(ch)?.handle;
-        let key = name_c(name)?;
-        let (min, max, step) = unsafe {
-            match kind(name)? {
-                Kind::Integer => {
-                    let (mut a, mut b, mut c) = (0, 0, 0);
-                    camera_check(
-                        Sgc_getIntegerValueLimits(h, key.as_ptr(), &mut a, &mut b, &mut c),
-                        name,
-                    )?;
-                    (a as f64, b as f64, c as f64)
-                }
-                Kind::Real => {
-                    let (mut a, mut b, mut c) = (f64::NAN, f64::NAN, 0.);
-                    let rc = Sgc_getFloatValueLimits(h, key.as_ptr(), &mut a, &mut b, &mut c);
-                    // In SDK 5.11 these continuous nodes populate both bounds then
-                    // report GetInc() unsupported. Never accept untouched outputs.
-                    if rc == -1999
-                        && matches!(name, "Gain" | "Gamma" | "BlackLevel")
-                        && a.is_finite()
-                        && b.is_finite()
-                        && a <= b
-                    {
-                        (a, b, 0.)
-                    } else {
-                        camera_check(rc, name)?;
-                        (a, b, c)
-                    }
-                }
-                Kind::Rate(id) => {
-                    let get = |prop| -> Result<f64> {
-                        let mut buf = [0u8; 256];
-                        let mut len = buf.len() as i32;
-                        check(
-                            Fg_getParameterPropertyEx(
-                                self.fg,
-                                id as i32,
-                                prop,
-                                ch as i32,
-                                buf.as_mut_ptr().cast(),
-                                &mut len,
-                            ),
-                            name,
-                        )?;
-                        text(&buf)?
-                            .parse()
-                            .map_err(|_| format!("invalid {name} limits"))
-                    };
-                    (
-                        get(PROP_ID_MIN)?,
-                        get(PROP_ID_MAX)?,
-                        get(PROP_ID_STEP).unwrap_or(0.),
-                    )
-                }
-                _ => return Err(format!("{name} has no numeric range")),
-            }
+
+    /// The feature description of the connected camera.
+    pub fn camera_xml(&self, channel: u32) -> Result<Vec<u8>> {
+        let channel = self.channel(channel)?;
+        let dma = channel.camera.dma;
+        let _serialized = lock(&channel.control);
+        let read = |buffer: Option<&mut [u8]>| {
+            self.driver
+                .camera_xml(&channel.handle, buffer)
+                .map_err(|fault| fault.on(dma))
         };
-        Ok((min, max, (step.is_finite() && step > 0.).then_some(step)))
+        let size = read(None)?;
+        if !(1..=MAX_XML_BYTES).contains(&size) {
+            return Err(Error::UnexpectedValue {
+                channel: dma,
+                parameter: "camera description size",
+                value: Value::Int(size.try_into().unwrap_or(i64::MAX)),
+            });
+        }
+        let mut xml = vec![0; size];
+        let written = read(Some(&mut xml))?;
+        xml.truncate(written);
+        while xml.last() == Some(&0) {
+            xml.pop();
+        }
+        Ok(xml)
+    }
+
+    /// Reads without taking the channel's lock.
+    pub(crate) fn load<T: Setting, A>(
+        &self,
+        channel: &Channel,
+        parameter: Parameter<T, A>,
+    ) -> Result<T::Reading> {
+        let spec = parameter.spec;
+        let raw = self.load_raw(channel, &spec)?;
+        T::reading(&raw, &*self.driver)
+            .ok_or_else(|| unexpected::<T>(channel, &spec, &raw, &*self.driver))
+    }
+
+    /// Writes and verifies without taking the channel's lock or noting what to undo.
+    pub(crate) fn store<T: Setting>(
+        &self,
+        channel: &Channel,
+        parameter: Parameter<T, ReadWrite>,
+        value: T,
+    ) -> Result<T> {
+        let spec = parameter.spec;
+        let requested = value.encode(&*self.driver);
+        let valid = match &requested {
+            Raw::Float(number) => number.is_finite(),
+            // The vendor library takes C strings. The names of parameters are constants.
+            Raw::Text(text) => !text.contains('\0'),
+            Raw::Int(_) | Raw::Bool(_) | Raw::Word(_) => true,
+        };
+        if !valid {
+            return Err(Error::InvalidValue {
+                channel: channel.camera.dma,
+                parameter: spec.name,
+                value: value.value(),
+            });
+        }
+        self.store_raw(channel, &spec, &requested)
+            .map_err(|fault| Error::Rejected {
+                channel: channel.camera.dma,
+                parameter: spec.name,
+                requested: value.value(),
+                fault,
+            })?;
+        let actual = self.load_raw(channel, &spec)?;
+        match T::decode(&actual, &*self.driver) {
+            Some(applied) if spec.accepts(&requested, &actual) => Ok(applied),
+            _ => Err(Error::Readback {
+                channel: channel.camera.dma,
+                parameter: spec.name,
+                requested: value.value(),
+                actual: describe::<T>(&actual, &*self.driver),
+                tolerance: spec.tolerance,
+            }),
+        }
+    }
+
+    fn load_raw(&self, channel: &Channel, spec: &Spec) -> Result<Raw> {
+        let (driver, camera, name) = (&self.driver, &channel.handle, spec.name);
+        let dma = channel.camera.dma;
+        match spec.source {
+            Source::CameraInteger => driver.integer(camera, name).map(Raw::Int),
+            Source::CameraFloat => driver.float(camera, name).map(Raw::Float),
+            Source::CameraBoolean => driver.boolean(camera, name).map(Raw::Bool),
+            Source::CameraEnumeration => driver.enumeration(camera, name).map(Raw::Text),
+            Source::AppletWord(id) => driver.word(self.grabber(), dma, id).map(Raw::Word),
+            Source::AppletFloat(id) => driver.real(self.grabber(), dma, id).map(Raw::Float),
+        }
+        .map_err(|fault| Error::Unreadable {
+            channel: dma,
+            parameter: name,
+            fault,
+        })
+    }
+
+    fn store_raw(&self, channel: &Channel, spec: &Spec, value: &Raw) -> crate::driver::Call<()> {
+        let (driver, camera, name) = (&self.driver, &channel.handle, spec.name);
+        let dma = channel.camera.dma;
+        match (spec.source, value) {
+            (Source::CameraInteger, Raw::Int(v)) => driver.set_integer(camera, name, *v),
+            (Source::CameraFloat, Raw::Float(v)) => driver.set_float(camera, name, *v),
+            (Source::CameraBoolean, Raw::Bool(v)) => driver.set_boolean(camera, name, *v),
+            (Source::CameraEnumeration, Raw::Text(v)) => driver.set_enumeration(camera, name, v),
+            (Source::AppletWord(id), Raw::Word(v)) => driver.set_word(self.grabber(), dma, id, *v),
+            (Source::AppletFloat(id), Raw::Float(v)) => {
+                driver.set_real(self.grabber(), dma, id, *v)
+            }
+            _ => unreachable!("the type of a writable parameter fits its source"),
+        }
+    }
+
+    /// Smallest, largest and step.
+    fn load_limits(&self, channel: &Channel, spec: &Spec) -> Result<[Raw; 3]> {
+        let (driver, camera, name) = (&self.driver, &channel.handle, spec.name);
+        let dma = channel.camera.dma;
+        let unreadable = |fault| Error::Unreadable {
+            channel: dma,
+            parameter: name,
+            fault,
+        };
+        match spec.source {
+            Source::CameraInteger => driver
+                .integer_limits(camera, name)
+                .map(|limits| limits.map(Raw::Int))
+                .map_err(unreadable),
+            Source::CameraFloat => {
+                let (limits, result) = driver.float_limits(camera, name);
+                match result {
+                    Err(fault)
+                        if fault.code != NO_STEP
+                            || !CONTINUOUS.contains(&name)
+                            || !(limits.min.is_finite()
+                                && limits.max.is_finite()
+                                && limits.min <= limits.max) =>
+                    {
+                        Err(unreadable(fault))
+                    }
+                    Err(_) => Ok([limits.min, limits.max, 0.].map(Raw::Float)),
+                    Ok(()) => Ok([limits.min, limits.max, limits.step].map(Raw::Float)),
+                }
+            }
+            Source::AppletFloat(id) => {
+                let bound = |bound| -> Result<Raw> {
+                    let text = driver
+                        .bound(self.grabber(), dma, id, bound)
+                        .map_err(unreadable)?;
+                    text.trim()
+                        .parse()
+                        .map(Raw::Float)
+                        .map_err(|_| Error::UnexpectedValue {
+                            channel: dma,
+                            parameter: name,
+                            value: Value::Text(text),
+                        })
+                };
+                let step = match bound(Bound::Step) {
+                    // The applet does not state a step for every parameter. The vendor
+                    // does not document a code for that, so any code has to count as no
+                    // step. Code 0 stands for an unusable text.
+                    Err(Error::Unreadable { fault, .. }) if fault.code != 0 => Raw::Float(0.),
+                    step => step?,
+                };
+                Ok([bound(Bound::Min)?, bound(Bound::Max)?, step])
+            }
+            Source::CameraBoolean | Source::CameraEnumeration | Source::AppletWord(_) => {
+                unreachable!("only integers and floats are numbers")
+            }
+        }
     }
 }
-impl Board {
-    /// Return the connected camera's live feature description.
-    pub fn camera_xml(&self, ch: u32) -> Result<Vec<u8>> {
-        let handle = self.device(ch)?.handle;
-        let mut size = 0usize;
-        camera_check(
-            unsafe { Sgc_getGenICamXML(handle, null_mut(), &mut size) },
-            "get camera XML length",
-        )?;
-        if !(1..=16 * 1024 * 1024).contains(&size) {
-            return Err(format!("invalid camera XML size {size}"));
-        }
-        let mut buf = vec![0u8; size];
-        camera_check(
-            unsafe { Sgc_getGenICamXML(handle, buf.as_mut_ptr().cast(), &mut size) },
-            "read camera XML",
-        )?;
-        buf.truncate(size);
-        while buf.last() == Some(&0) {
-            buf.pop();
-        }
-        Ok(buf)
+
+fn unexpected<T: Codec>(channel: &Channel, spec: &Spec, raw: &Raw, driver: &dyn Driver) -> Error {
+    Error::UnexpectedValue {
+        channel: channel.camera.dma,
+        parameter: spec.name,
+        value: describe::<T>(raw, driver),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::simulated::{Simulated, camera, fault, summary};
+    use crate::parameter::*;
+    use crate::{Library, Operation};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::time::Duration;
+
+    /// One camera on channel 2 and connector 3.
+    fn board() -> (Arc<Simulated>, Board) {
+        let sim = Simulated::new(vec![camera("cam-x", 2, 3)]);
+        let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+        (sim, board)
+    }
+
+    /// Makes a call on another thread, so that a call that waits for a lock of this
+    /// thread fails the test instead of hanging it.
+    fn without_waiting<T: Send + 'static>(
+        board: &Arc<Board>,
+        call: impl FnOnce(&Board) -> T + Send + 'static,
+    ) -> T {
+        let (sender, result) = mpsc::channel();
+        let board = board.clone();
+        std::thread::spawn(move || sender.send(call(&board)));
+        result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the call must finish without waiting for a lock")
+    }
+
+    fn stick(sim: &Simulated, name: &str, value: Raw) {
+        sim.state().stuck.insert((2, name.into()), value);
+    }
+
     #[test]
-    fn missing_acknowledgements_are_a_connector_field() {
+    fn every_kind_of_setting_is_written_and_read_back() {
+        let (sim, board) = board();
+        assert_eq!(board.write(2, WIDTH, 2448), Ok(2448));
+        assert_eq!(board.write(2, EXPOSURE_TIME, 4000.5), Ok(4000.5));
+        assert_eq!(board.write(2, REVERSE_X, true), Ok(true));
+        assert_eq!(board.write(2, TRIGGER_MODE, "On"), Ok("On".into()));
+        assert_eq!(
+            board.write(2, PIXEL_FORMAT, PixelFormat::Mono12),
+            Ok(PixelFormat::Mono12)
+        );
+        assert_eq!(board.write(2, TRIGGER_OUTPUT_FREQUENCY, 200.), Ok(200.));
+        for generator in [Generator::A, Generator::D] {
+            let source = LinkTriggerSource(generator);
+            assert_eq!(board.write(2, LINK_TRIGGER_SOURCE, source), Ok(source));
+            assert_eq!(
+                board.read(2, LINK_TRIGGER_SOURCE),
+                Ok(Reading::Known(source))
+            );
+        }
+        assert_eq!(board.read(2, WIDTH), Ok(2448));
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn a_different_readback_is_an_error_for_every_kind_of_setting() {
+        let (sim, board) = board();
+        let running = sim.state().code(Symbol::TriggerState(TriggerState::Active));
+        for (name, value) in [
+            ("Width", Raw::Int(2432)),
+            ("ExposureTime", Raw::Float(4000.4)),
+            ("ReverseX", Raw::Bool(false)),
+            ("TriggerMode", Raw::Text("Off".into())),
+            ("PixelFormat", Raw::Text("Mono12p".into())),
+            ("TriggerOutputFrequency", Raw::Float(199.9)),
+            ("TriggerState", Raw::Word(running)),
+            ("LinkTriggerSource", Raw::Word(7)),
+        ] {
+            stick(&sim, name, value);
+        }
+        let text = |text: &str| Value::Text(text.into());
+        let readback = |parameter, requested, actual| {
+            Some(Error::Readback {
+                channel: 2,
+                parameter,
+                requested,
+                actual,
+                tolerance: None,
+            })
+        };
+        assert_eq!(
+            board.write(2, WIDTH, 2448).err(),
+            readback("Width", Value::Int(2448), Value::Int(2432))
+        );
+        assert_eq!(
+            board.write(2, EXPOSURE_TIME, 4000.).err(),
+            Some(Error::Readback {
+                channel: 2,
+                parameter: "ExposureTime",
+                requested: Value::Float(4000.),
+                actual: Value::Float(4000.4),
+                tolerance: EXPOSURE_TIME.tolerance(),
+            })
+        );
+        assert_eq!(
+            board.write(2, REVERSE_X, true).err(),
+            readback("ReverseX", Value::Bool(true), Value::Bool(false))
+        );
+        assert_eq!(
+            board.write(2, TRIGGER_MODE, "On").err(),
+            readback("TriggerMode", text("On"), text("Off"))
+        );
+        assert_eq!(
+            board.write(2, PIXEL_FORMAT, PixelFormat::Mono8).err(),
+            readback("PixelFormat", text("Mono8"), text("Mono12p"))
+        );
+        assert_eq!(
+            board.write(2, TRIGGER_OUTPUT_FREQUENCY, 200.).err(),
+            Some(Error::Readback {
+                channel: 2,
+                parameter: "TriggerOutputFrequency",
+                requested: Value::Float(200.),
+                actual: Value::Float(199.9),
+                tolerance: TRIGGER_OUTPUT_FREQUENCY.tolerance(),
+            })
+        );
+        assert_eq!(
+            board.write(2, TRIGGER_STATE, TriggerState::SyncStop).err(),
+            readback("TriggerState", text("SyncStop"), text("Active"))
+        );
+        assert_eq!(
+            board
+                .write(2, LINK_TRIGGER_SOURCE, LinkTriggerSource(Generator::B))
+                .err(),
+            readback(
+                "CxpLinkTrigger0Source",
+                text("CamBPulseGenerator0RisingEdge"),
+                Value::Int(7)
+            )
+        );
+    }
+
+    #[test]
+    fn a_number_rounded_to_the_next_device_step_is_accepted_and_returned() {
+        let (sim, board) = board();
+        // Requested values and what a device with the named resolution stores.
+        for (requested, stored) in [(1., 1.0016), (5., 5.0016), (4., 4.)] {
+            stick(&sim, "PulseGeneratorWidth", Raw::Float(stored));
+            assert_eq!(board.write(2, PULSE_GENERATOR_WIDTH, requested), Ok(stored));
+        }
+        for (requested, stored) in [(40000.001, 40000.), (40000.0016, 40000.0032)] {
+            stick(&sim, "PulseGeneratorWidth", Raw::Float(stored));
+            assert_eq!(board.write(2, PULSE_GENERATOR_WIDTH, requested), Ok(stored));
+        }
+        // More than the absolute tolerance, but only rounding for a number of this size.
+        let (requested, stored) = (30_000_000., 30_000_000.000_015);
+        stick(&sim, "TriggerOutputFrequency", Raw::Float(stored));
+        assert_eq!(
+            board.write(2, TRIGGER_OUTPUT_FREQUENCY, requested),
+            Ok(stored)
+        );
+        for requested in [0.45, 0.7, 2.2_f64] {
+            let stored = (requested * 65536.).round() / 65536.;
+            assert_ne!(stored, requested);
+            stick(&sim, "Gamma", Raw::Float(stored));
+            assert_eq!(board.write(2, GAMMA, requested), Ok(stored));
+        }
+        stick(&sim, "Gain", Raw::Float(6.000066));
+        assert_eq!(board.write(2, GAIN, 6.), Ok(6.000066));
+    }
+
+    #[test]
+    fn a_number_changed_by_more_than_rounding_is_refused() {
+        let (sim, board) = board();
+        stick(&sim, "PulseGeneratorWidth", Raw::Float(4.0032));
+        assert!(board.write(2, PULSE_GENERATOR_WIDTH, 4.).is_err());
+        stick(&sim, "Gamma", Raw::Float(1. + 1. / 65536.));
+        assert!(board.write(2, GAMMA, 1.).is_err());
+        stick(&sim, "ExposureTime", Raw::Float(4000.));
+        assert!(board.write(2, EXPOSURE_TIME, 4000.4).is_err());
+        // Half a step stays the limit for large numbers.
+        for (requested, stored) in [(40000., 40000.0032), (68000000., 67999999.9968)] {
+            stick(&sim, "PulseGeneratorWidth", Raw::Float(stored));
+            assert!(board.write(2, PULSE_GENERATOR_WIDTH, requested).is_err());
+        }
+        stick(&sim, "ExposureTime", Raw::Float(9_999_999.));
+        assert!(board.write(2, EXPOSURE_TIME, 10_000_000.).is_err());
+        stick(&sim, "BlackLevel", Raw::Float(1.0625));
+        assert!(board.write(2, BLACK_LEVEL, 1.05).is_err());
+    }
+
+    #[test]
+    fn a_readback_error_states_the_tolerance() {
+        let (sim, board) = board();
+        stick(&sim, "Gain", Raw::Float(6.5));
+        let tolerance = Tolerance {
+            absolute: 1e-4,
+            relative: 1e-12,
+        };
+        assert_eq!(GAIN.tolerance(), Some(tolerance));
+        assert_eq!(WIDTH.tolerance(), None);
+        assert_eq!(
+            board.write(2, GAIN, 6.),
+            Err(Error::Readback {
+                channel: 2,
+                parameter: "Gain",
+                requested: Value::Float(6.),
+                actual: Value::Float(6.5),
+                tolerance: Some(tolerance),
+            })
+        );
+    }
+
+    #[test]
+    fn a_refused_value_differs_from_a_failed_readback() {
+        let (sim, board) = board();
+        sim.fail_parameter(Operation::WriteParameter, 2, "Gain", -1009);
+        assert_eq!(
+            board.write(2, GAIN, 99.),
+            Err(Error::Rejected {
+                channel: 2,
+                parameter: "Gain",
+                requested: Value::Float(99.),
+                fault: fault(Operation::WriteParameter, Library::SisoGenicam, -1009),
+            })
+        );
+        sim.heal();
+        sim.fail_parameter(Operation::ReadParameter, 2, "Gain", -1015);
+        assert_eq!(
+            board.write(2, GAIN, 6.),
+            Err(Error::Unreadable {
+                channel: 2,
+                parameter: "Gain",
+                fault: fault(Operation::ReadParameter, Library::SisoGenicam, -1015),
+            })
+        );
+    }
+
+    #[test]
+    fn a_fault_names_the_library_that_was_called() {
+        let (sim, board) = board();
+        let library = |error: Option<Error>| match error {
+            Some(Error::Rejected { fault, .. } | Error::Unreadable { fault, .. }) => fault.library,
+            other => panic!("no fault: {other:?}"),
+        };
+        for operation in [Operation::WriteParameter, Operation::ReadParameter] {
+            sim.fail(operation, 2, -1);
+            let camera = board.write(2, GAIN, 6.).err();
+            assert_eq!(library(camera), Library::SisoGenicam);
+            let applet = board.write(2, TRIGGER_OUTPUT_FREQUENCY, 6.).err();
+            assert_eq!(library(applet), Library::Fglib5);
+            sim.heal();
+        }
+        sim.fail(Operation::ReadLimits, 2, -1);
+        let camera = board.limits(2, WIDTH).err();
+        assert_eq!(library(camera), Library::SisoGenicam);
+        let applet = board.limits(2, TRIGGER_OUTPUT_FREQUENCY).err();
+        assert_eq!(library(applet), Library::Fglib5);
+    }
+
+    #[test]
+    fn a_number_that_is_not_finite_never_reaches_the_camera() {
+        let (sim, board) = board();
+        sim.take_steps();
+        for value in [f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                board.write(2, GAIN, value),
+                Err(Error::InvalidValue {
+                    parameter: "Gain",
+                    ..
+                })
+            ));
+        }
+        assert_eq!(sim.take_steps(), []);
+    }
+
+    #[test]
+    fn a_text_with_a_zero_byte_never_reaches_the_camera() {
+        let (sim, board) = board();
+        sim.take_steps();
+        assert_eq!(
+            board.write(2, TRIGGER_MODE, "On\0Off"),
+            Err(Error::InvalidValue {
+                channel: 2,
+                parameter: "TriggerMode",
+                value: Value::Text("On\0Off".into()),
+            })
+        );
+        assert_eq!(sim.take_steps(), []);
+    }
+
+    #[test]
+    fn a_freshly_powered_board_can_be_read_and_used() {
+        let (sim, board) = board();
+        assert_eq!(
+            board.read(2, TRIGGER_STATE),
+            Ok(Reading::Known(TriggerState::SyncStop))
+        );
+        assert_eq!(
+            board.read(2, AREA_TRIGGER_MODE),
+            Ok(Reading::Known(AreaTriggerMode::Generator))
+        );
+        assert_eq!(
+            board.read(2, TRIGGER_OUT_STATISTICS_SOURCE),
+            Ok(Reading::Known(StatisticsSource::PulseGenerator0))
+        );
+        assert_eq!(
+            board.read(2, OVERFLOW_EVENT_SELECT),
+            Ok(Reading::Known(OverflowEvents::IncompleteLost))
+        );
+        assert_eq!(
+            board.read(2, LINK_TRIGGER_SOURCE),
+            Ok(Reading::Unlisted(Value::Int(0)))
+        );
+        assert_eq!(
+            board.read(2, FRONT_OUTPUT_0),
+            Ok(Reading::Unlisted(Value::Int(60)))
+        );
+        assert_eq!(
+            board.read(2, FRONT_OUTPUT_1),
+            Ok(Reading::Unlisted(Value::Int(64)))
+        );
+        board
+            .write(2, FRONT_OUTPUT_1, FrontOutput::FrontInput1)
+            .unwrap();
+        board.close().unwrap();
+        sim.assert_released();
+        let ground = sim.code(Symbol::FrontOutput(FrontOutput::Ground));
+        let state = sim.state();
+        assert_eq!(state.words[&(0, Applet::FrontOutput0)], 60);
+        assert_eq!(state.words[&(0, Applet::FrontOutput1)], ground);
+    }
+
+    #[test]
+    fn an_unlisted_value_is_reported_for_every_enumeration() {
+        let (sim, board) = board();
+        fn unlisted<T: Setting<Reading = Reading<T>>>(
+            sim: &Simulated,
+            board: &Board,
+            parameter: Parameter<T>,
+            register: &str,
+        ) {
+            stick(sim, register, Raw::Word(9));
+            let reading = board.read(2, parameter);
+            assert!(
+                matches!(reading, Ok(Reading::Unlisted(Value::Int(9)))),
+                "{register}"
+            );
+        }
+        unlisted(&sim, &board, TRIGGER_STATE, "TriggerState");
+        unlisted(&sim, &board, AREA_TRIGGER_MODE, "AreaTriggerMode");
+        unlisted(&sim, &board, LINK_TRIGGER_SOURCE, "LinkTriggerSource");
+        unlisted(
+            &sim,
+            &board,
+            TRIGGER_OUT_STATISTICS_SOURCE,
+            "StatisticsSource",
+        );
+        unlisted(&sim, &board, OVERFLOW_EVENT_SELECT, "OverflowEvents");
+        unlisted(&sim, &board, FRONT_OUTPUT_0, "FrontOutput0");
+        unlisted(&sim, &board, FRONT_OUTPUT_1, "FrontOutput1");
+
+        stick(&sim, "PixelFormat", Raw::Text("Mono12p".into()));
+        assert_eq!(
+            board.read(2, PIXEL_FORMAT),
+            Ok(Reading::Unlisted(Value::Text("Mono12p".into())))
+        );
+    }
+
+    #[test]
+    fn a_flag_is_either_yes_or_no() {
+        let (sim, board) = board();
+        stick(&sim, "MissingFrameResponse", Raw::Word(2));
+        assert_eq!(
+            board.read(2, MISSING_CAMERA_FRAME_RESPONSE),
+            Err(Error::UnexpectedValue {
+                channel: 2,
+                parameter: "MissingCameraFrameResponse",
+                value: Value::Int(2),
+            })
+        );
+    }
+
+    #[test]
+    fn an_absent_camera_feature_carries_the_vendor_code() {
+        let (_sim, board) = board();
+        assert_eq!(
+            board.read(2, ACQUISITION_FRAME_RATE_ENABLE),
+            Err(Error::Unreadable {
+                channel: 2,
+                parameter: "AcquisitionFrameRateEnable",
+                fault: fault(Operation::ReadParameter, Library::SisoGenicam, -1102),
+            })
+        );
+    }
+
+    #[test]
+    fn a_running_channel_accepts_only_trigger_and_output_changes() {
+        let (sim, board) = board();
+        board.start(2, 2).unwrap();
+        sim.take_steps();
+        assert_eq!(
+            board.write(2, GAIN, 1.),
+            Err(Error::Acquiring { channel: 2 })
+        );
+        assert_eq!(sim.take_steps(), []);
+        board
+            .write(2, FRONT_OUTPUT_0, FrontOutput::Generator(Generator::C))
+            .unwrap();
+        board.write(2, TRIGGER_STATE, TriggerState::Active).unwrap();
+        board.stop(2).unwrap();
+        board.write(2, GAIN, 1.).unwrap();
+    }
+
+    #[test]
+    fn a_failed_trigger_start_is_still_undone() {
+        let (sim, board) = board();
+        sim.fail_parameter(Operation::ReadParameter, 2, "TriggerState", -2070);
+        board
+            .write(2, TRIGGER_STATE, TriggerState::Active)
+            .unwrap_err();
+        sim.heal();
+        board.close().unwrap();
+        let state = sim.state();
+        let register = state.words[&(2, Applet::TriggerState)];
+        drop(state);
+        assert_eq!(
+            register,
+            sim.code(Symbol::TriggerState(TriggerState::SyncStop))
+        );
+    }
+
+    #[test]
+    fn an_output_whose_write_or_readback_failed_is_still_grounded() {
+        for failing in [Operation::WriteParameter, Operation::ReadParameter] {
+            let (sim, board) = board();
+            sim.fail_parameter(failing, 2, "FrontOutput1", -2070);
+            board
+                .write(2, FRONT_OUTPUT_1, FrontOutput::FrontInput1)
+                .unwrap_err();
+            sim.heal();
+            sim.take_steps();
+            board.close().unwrap();
+            let grounded = "write a parameter 2: FrontOutput1 FrontOutput(Ground)";
+            let steps = summary(&sim.take_steps());
+            assert!(steps.iter().any(|step| step == grounded), "{failing}");
+            let ground = sim.code(Symbol::FrontOutput(FrontOutput::Ground));
+            assert_eq!(sim.state().words[&(0, Applet::FrontOutput1)], ground);
+        }
+    }
+
+    #[test]
+    fn threads_can_switch_an_output_through_different_channels() {
+        let sim = Simulated::new(vec![camera("cam-x", 2, 3), camera("cam-y", 0, 1)]);
+        let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+        // Leaves time for the other thread between a write and its readback.
+        sim.state().read_delay = Duration::from_micros(300);
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (channel, output) in [(2, FrontOutput::FrontInput1), (0, FrontOutput::Ground)] {
+                let (board, start) = (&board, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..20 {
+                        assert_eq!(board.write(channel, FRONT_OUTPUT_1, output), Ok(output));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_front_output_does_not_wait_for_a_busy_channel() {
+        let (_sim, board) = board();
+        let board = Arc::new(board);
+        let channel = board.channel(2).unwrap();
+        let _control = lock(&channel.control);
+        let _stream = lock(&channel.stream);
+        let output = FrontOutput::FrontInput1;
+        let written = without_waiting(&board, move |board| board.write(2, FRONT_OUTPUT_1, output));
+        assert_eq!(written, Ok(output));
+    }
+
+    #[test]
+    fn converting_a_value_may_use_the_board() {
+        struct CurrentGain<'a>(&'a Board);
+        impl From<CurrentGain<'_>> for f64 {
+            fn from(CurrentGain(board): CurrentGain) -> Self {
+                board.read(2, GAIN).unwrap()
+            }
+        }
+        struct AfterOtherOutput<'a>(&'a Board);
+        impl From<AfterOtherOutput<'_>> for FrontOutput {
+            fn from(AfterOtherOutput(board): AfterOtherOutput) -> Self {
+                board.write(2, FRONT_OUTPUT_0, Self::Ground).unwrap()
+            }
+        }
+        let (_sim, board) = board();
+        let board = Arc::new(board);
+        let gain = without_waiting(&board, |board| board.write(2, GAIN, CurrentGain(board)));
+        assert_eq!(gain, Ok(0.));
+        let output = without_waiting(&board, |board| {
+            board.write(2, FRONT_OUTPUT_1, AfterOtherOutput(board))
+        });
+        assert_eq!(output, Ok(FrontOutput::Ground));
+    }
+
+    #[test]
+    fn an_output_stays_untouched_if_the_conversion_panics() {
+        struct Broken;
+        impl From<Broken> for FrontOutput {
+            fn from(_: Broken) -> Self {
+                panic!("no value")
+            }
+        }
+        let (sim, board) = board();
+        let write = AssertUnwindSafe(|| board.write(2, FRONT_OUTPUT_1, Broken));
+        assert!(catch_unwind(write).is_err());
+        sim.take_steps();
+        board.close().unwrap();
+        let steps = sim.take_steps();
+        assert!(
+            steps
+                .iter()
+                .all(|step| step.operation != Operation::WriteParameter)
+        );
+    }
+
+    #[test]
+    fn missing_acknowledgements_are_counted_per_connector() {
+        let (sim, board) = board();
+        let acks = Applet::Counter(Counter::TriggerAcksMissing);
+        let lost = Applet::Counter(Counter::FramesLost);
+        sim.state().fields.extend([((acks, 2), 5), ((acks, 3), 11)]);
+        sim.state().words.extend([((2, lost), 6), ((3, lost), 12)]);
+        assert_eq!(
+            board.counter(2, Counter::TriggerAcksMissing),
+            Ok(Count::Valid(11))
+        );
+        assert_eq!(board.counter(2, Counter::FramesLost), Ok(Count::Valid(6)));
+        sim.state().fields.insert((acks, 3), 0x1002);
+        assert_eq!(
+            board.counter(2, Counter::TriggerAcksMissing),
+            Ok(Count::Overflowed)
+        );
+    }
+
+    #[test]
+    fn a_counter_wider_than_documented_is_an_error() {
+        let (sim, board) = board();
+        let pulses = Applet::Counter(Counter::PulsesOut);
+        sim.state().words.insert((2, pulses), 65_536);
+        sim.state()
+            .bounds
+            .insert((pulses, Bound::Max), Ok("4294967295".into()));
+        assert_eq!(
+            board.counter(2, Counter::PulsesOut),
+            Err(Error::UnexpectedValue {
+                channel: 2,
+                parameter: "TriggerOutStatisticsPulseCount",
+                value: Value::Int(65_536),
+            })
+        );
+        assert_eq!(
+            board.counter_maximum(2, Counter::PulsesOut),
+            Ok(4_294_967_295)
+        );
+    }
+
+    #[test]
+    fn counters_and_inputs_are_readable_while_the_channel_is_busy() {
+        let (_sim, board) = board();
+        board.enable_missed_events(2).unwrap();
+        let board = Arc::new(board);
+        let channel = board.channel(2).unwrap();
+        let _control = lock(&channel.control);
+        let _stream = lock(&channel.stream);
+        let count = without_waiting(&board, |board| board.counter(2, Counter::PulsesIn));
+        assert_eq!(count, Ok(Count::Valid(0)));
+        let missed = without_waiting(&board, |board| board.missed_events(2));
+        assert_eq!(missed, Ok(0));
+        let inputs = without_waiting(&board, |board| board.read(2, FRONT_INPUTS));
+        assert_eq!(inputs, Ok(0));
+    }
+
+    #[test]
+    fn limits_keep_the_type_of_the_setting() {
+        let (sim, board) = board();
+        let rate = Applet::TriggerOutputFrequency;
+        for (bound, text) in [(Bound::Min, "0.03"), (Bound::Max, "1500.5")] {
+            sim.state().bounds.insert((rate, bound), Ok(text.into()));
+        }
+        assert_eq!(
+            board.limits(2, WIDTH),
+            Ok(Limits {
+                min: 16,
+                max: 2448,
+                increment: Some(16)
+            })
+        );
+        assert_eq!(
+            board.limits(2, TRIGGER_OUTPUT_FREQUENCY),
+            Ok(Limits {
+                min: 0.03,
+                max: 1500.5,
+                increment: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_step_that_is_not_a_number_is_an_error() {
+        let (sim, board) = board();
+        let width = Applet::PulseGeneratorWidth;
+        let state = |bound, text: &str| {
+            let text = Ok(text.into());
+            sim.state().bounds.insert((width, bound), text);
+        };
+        state(Bound::Min, "0.0032");
+        state(Bound::Max, "68000000");
+        let increment = || {
+            let limits = board.limits(2, PULSE_GENERATOR_WIDTH);
+            limits.map(|limits| limits.increment)
+        };
+        assert_eq!(increment(), Ok(None));
+        state(Bound::Step, "0.0032");
+        assert_eq!(increment(), Ok(Some(0.0032)));
+        state(Bound::Step, "0");
+        assert_eq!(increment(), Ok(None));
+        for (text, value) in [
+            ("broken", Value::Text("broken".into())),
+            ("", Value::Text("".into())),
+            ("inf", Value::Float(f64::INFINITY)),
+            ("-0.0032", Value::Float(-0.0032)),
+        ] {
+            state(Bound::Step, text);
+            assert_eq!(
+                increment(),
+                Err(Error::UnexpectedValue {
+                    channel: 2,
+                    parameter: "TriggerPulseFormGenerator0Width",
+                    value,
+                })
+            );
+        }
+        let unusable = fault(Operation::ReadLimits, Library::Fglib5, 0);
+        let step = (width, Bound::Step);
+        sim.state().bounds.insert(step, Err(unusable.clone()));
+        assert_eq!(
+            increment(),
+            Err(Error::Unreadable {
+                channel: 2,
+                parameter: "TriggerPulseFormGenerator0Width",
+                fault: unusable,
+            })
+        );
+    }
+
+    #[test]
+    fn a_continuous_range_is_accepted_only_with_both_bounds() {
+        let (sim, board) = board();
+        sim.fail(Operation::ReadLimits, 2, NO_STEP);
+        assert_eq!(
+            board.limits(2, GAIN),
+            Ok(Limits {
+                min: 0.,
+                max: 36.,
+                increment: None
+            })
+        );
+        assert!(board.limits(2, EXPOSURE_TIME).is_err());
+        sim.state().float_limits.max = f64::NAN;
+        assert!(board.limits(2, GAIN).is_err());
+    }
+
+    #[test]
+    fn the_camera_description_loses_its_padding() {
+        let (sim, board) = board();
+        assert_eq!(board.camera_xml(2).unwrap(), b"<camera/>");
+        sim.state().xml.clear();
         assert!(matches!(
-            kind("CxpTriggerAckMissingCount").unwrap(),
-            Kind::PortField(FG_CXP_TRIGGER_ACK_MISSING_COUNT)
+            board.camera_xml(2),
+            Err(Error::UnexpectedValue { .. })
         ));
-        assert!(matches!(
-            kind("CxpCameraFrameLostCount").unwrap(),
-            Kind::Number(FG_CXP_CAMERA_FRAME_LOST_COUNT)
-        ));
+    }
+
+    #[test]
+    fn a_stopped_transfer_clock_is_an_error() {
+        let (sim, board) = board();
+        assert_eq!(board.frequency(2), Ok(1_000_000_000));
+        sim.state().clock = 0;
+        assert!(board.frequency(2).is_err());
     }
 }

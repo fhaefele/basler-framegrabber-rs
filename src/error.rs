@@ -1,0 +1,462 @@
+use crate::Frame;
+use crate::parameter::Tolerance;
+use std::fmt;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Why a request failed. Match on the variant to decide what to do; the texts are
+/// for people and may change.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Error {
+    /// The crate was built without the `sdk` feature.
+    BuiltWithoutSdk,
+    /// More than four camera serial numbers, or an empty or repeated one.
+    InvalidSelection,
+    /// This process already holds the board.
+    BoardInUse,
+    UnsupportedSdk {
+        version: String,
+    },
+    /// Exactly one board must be installed.
+    BoardCount {
+        found: String,
+    },
+    UnsupportedBoard {
+        model: String,
+    },
+    /// Another board than the requested one, or the board changed while opening.
+    UnexpectedBoard {
+        expected: String,
+        found: String,
+    },
+    UnsupportedApplet {
+        found: String,
+    },
+    /// Required cameras that did not answer. A later open may find them.
+    MissingCameras {
+        missing: Vec<String>,
+        found: Vec<String>,
+    },
+    /// Two cameras share an identity or a channel, or one is outside the board's four.
+    AmbiguousCameras,
+    /// No connected camera uses this DMA channel.
+    UnknownChannel {
+        channel: u32,
+    },
+    /// An SDK call failed that concerns no single parameter.
+    Driver {
+        channel: Option<u32>,
+        fault: Fault,
+    },
+    /// A parameter could not be read.
+    Unreadable {
+        channel: u32,
+        parameter: &'static str,
+        fault: Fault,
+    },
+    /// The camera or the applet refused a value.
+    Rejected {
+        channel: u32,
+        parameter: &'static str,
+        requested: Value,
+        fault: Fault,
+    },
+    /// A write was accepted, but a different value is in effect.
+    Readback {
+        channel: u32,
+        parameter: &'static str,
+        requested: Value,
+        actual: Value,
+        /// The difference that would have been accepted, or `None` if the values had to
+        /// be equal.
+        tolerance: Option<Tolerance>,
+    },
+    /// The SDK reported a value outside the documented set or range.
+    UnexpectedValue {
+        channel: u32,
+        parameter: &'static str,
+        value: Value,
+    },
+    /// The value is not a finite number, or a text that contains a zero byte. Nothing
+    /// was sent to the device.
+    InvalidValue {
+        channel: u32,
+        parameter: &'static str,
+        value: Value,
+    },
+    /// The request needs a stopped channel.
+    Acquiring {
+        channel: u32,
+    },
+    /// The request needs a running channel.
+    NotAcquiring {
+        channel: u32,
+    },
+    /// Triggers must be stopped before a channel starts.
+    TriggersRunning {
+        channel: u32,
+    },
+    /// The image size and buffer count cannot be allocated.
+    InvalidLayout {
+        channel: u32,
+        width: i64,
+        height: i64,
+        buffers: u32,
+    },
+    /// The destination does not have the size of one image.
+    DestinationSize {
+        channel: u32,
+        expected: usize,
+        actual: usize,
+    },
+    /// Images arrived while every buffer was occupied and were discarded.
+    LostImages {
+        channel: u32,
+        count: u64,
+    },
+    /// Image numbers must rise by one from 1 after each start.
+    Discontinuity {
+        channel: u32,
+        previous: u64,
+        actual: u64,
+    },
+    /// An image has another size than the configured layout.
+    TransferSize {
+        channel: u32,
+        number: u64,
+        expected: u64,
+        actual: u64,
+    },
+    /// An image has no transfer timestamp.
+    MissingTimestamp {
+        channel: u32,
+        number: u64,
+    },
+    /// A buffer did not go back to the driver, so the ring has one buffer less.
+    /// `delivery` tells whether the image itself had been copied.
+    BufferNotReturned {
+        channel: u32,
+        delivery: std::result::Result<Frame, Box<Error>>,
+        fault: Fault,
+    },
+    /// [`Board::enable_missed_events`](crate::Board::enable_missed_events) was not
+    /// called, or the applet has no such event.
+    MissedEventsUnavailable {
+        channel: u32,
+    },
+    /// Stopping or releasing failed in these places. `cause` is the error that made
+    /// the cleanup necessary, if there was one.
+    Cleanup {
+        cause: Option<Box<Error>>,
+        failures: Vec<Error>,
+    },
+}
+
+/// A failed SDK call as the vendor library reported it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fault {
+    pub operation: Operation,
+    pub library: Library,
+    /// The vendor's code, or 0 if a call reported success without a usable result.
+    pub code: i32,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Library {
+    /// The grabber, its applet and DMA.
+    Fglib5,
+    /// The cameras.
+    SisoGenicam,
+}
+
+/// A parameter value of any type, for reporting.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Text(String),
+}
+
+macro_rules! operations {
+    ($($name:ident => $text:literal,)*) => {
+        /// What the SDK was asked to do.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
+        pub enum Operation {
+            $($name,)*
+        }
+        impl fmt::Display for Operation {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self {
+                    $(Self::$name => $text,)*
+                })
+            }
+        }
+    };
+}
+operations! {
+    InitializeLibraries => "initialize the libraries",
+    ReadVersion => "read the SDK version",
+    ReadBoardInformation => "read the board information",
+    FindApplet => "find the applet",
+    OpenGrabber => "open the grabber",
+    FreeGrabber => "free the grabber",
+    InitializeCameraControl => "initialize camera control",
+    ScanPorts => "scan the camera ports",
+    CountCameras => "count the cameras",
+    GetCamera => "get a camera",
+    IdentifyCamera => "identify a camera",
+    ConnectCamera => "connect the camera",
+    DisconnectCamera => "disconnect the camera",
+    ReadParameter => "read a parameter",
+    WriteParameter => "write a parameter",
+    ReadLimits => "read parameter limits",
+    ReadCameraXml => "read the camera description",
+    ReadClock => "read the transfer clock frequency",
+    AllocateBuffers => "allocate DMA buffers",
+    FreeBuffers => "free DMA buffers",
+    StartDma => "start DMA",
+    StopDma => "stop DMA",
+    StartCamera => "start the camera",
+    StopCamera => "stop the camera",
+    ReadStatus => "read the DMA status",
+    TakeImage => "take the next image",
+    ReadImageField => "read image metadata",
+    LocateImage => "locate the image",
+    ReturnBuffer => "return a buffer",
+    RegisterEvent => "register an event",
+    RemoveEvent => "remove an event",
+    EnableEvent => "enable an event",
+    DisableEvent => "disable an event",
+}
+
+impl Fault {
+    pub(crate) fn on(self, channel: u32) -> Error {
+        Error::Driver {
+            channel: Some(channel),
+            fault: self,
+        }
+    }
+}
+
+impl From<Fault> for Error {
+    fn from(fault: Fault) -> Self {
+        Self::Driver {
+            channel: None,
+            fault,
+        }
+    }
+}
+
+impl Error {
+    /// Success if nothing failed.
+    pub(crate) fn from_failures(failures: Vec<Self>) -> Result<()> {
+        if failures.is_empty() {
+            return Ok(());
+        }
+        Err(Self::Cleanup {
+            cause: None,
+            failures,
+        })
+    }
+
+    /// `self`, together with what then failed while cleaning up.
+    pub(crate) fn with_failures(self, failures: Vec<Self>) -> Self {
+        if failures.is_empty() {
+            return self;
+        }
+        Self::Cleanup {
+            cause: Some(Box::new(self)),
+            failures,
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+impl std::error::Error for Fault {}
+
+impl fmt::Display for Library {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Fglib5 => "fglib5",
+            Self::SisoGenicam => "siso_genicam",
+        })
+    }
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            operation,
+            library,
+            code,
+            message,
+        } = self;
+        write!(f, "could not {operation} ({library} {code}: {message})")
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Int(v) => write!(f, "{v}"),
+            Self::Float(v) => write!(f, "{v}"),
+            Self::Bool(v) => write!(f, "{v}"),
+            Self::Text(v) => f.write_str(v),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BuiltWithoutSdk => f.write_str("built without the Framegrabber SDK"),
+            Self::InvalidSelection => {
+                f.write_str("select up to four distinct camera serial numbers")
+            }
+            Self::BoardInUse => f.write_str("this process already uses the frame grabber"),
+            Self::UnsupportedSdk { version } => {
+                write!(f, "unsupported Framegrabber SDK {version}, need 5.11")
+            }
+            Self::BoardCount { found } => write!(f, "expected one frame grabber, found {found}"),
+            Self::UnsupportedBoard { model } => write!(f, "unsupported frame grabber {model}"),
+            Self::UnexpectedBoard { expected, found } => {
+                write!(f, "expected frame grabber {expected}, found {found}")
+            }
+            Self::UnsupportedApplet { found } => {
+                write!(f, "expected applet {}, found {found}", crate::APPLET)
+            }
+            Self::MissingCameras { missing, found } => {
+                write!(f, "missing cameras {missing:?}, found {found:?}")
+            }
+            Self::AmbiguousCameras => f.write_str("ambiguous mapping of cameras to channels"),
+            Self::UnknownChannel { channel } => {
+                write!(f, "no connected camera on DMA channel {channel}")
+            }
+            Self::Driver {
+                channel: None,
+                fault,
+            } => write!(f, "{fault}"),
+            Self::Driver {
+                channel: Some(channel),
+                fault,
+            } => write!(f, "DMA channel {channel}: {fault}"),
+            Self::Unreadable {
+                channel,
+                parameter,
+                fault,
+            } => write!(f, "DMA channel {channel}: {parameter}: {fault}"),
+            Self::Rejected {
+                channel,
+                parameter,
+                requested,
+                fault,
+            } => write!(
+                f,
+                "DMA channel {channel}: {parameter} rejected {requested}: {fault}"
+            ),
+            Self::Readback {
+                channel,
+                parameter,
+                requested,
+                actual,
+                tolerance: _,
+            } => write!(
+                f,
+                "DMA channel {channel}: {parameter} requested {requested} but read back {actual}"
+            ),
+            Self::UnexpectedValue {
+                channel,
+                parameter,
+                value,
+            } => write!(
+                f,
+                "DMA channel {channel}: {parameter} has the unexpected value {value}"
+            ),
+            Self::InvalidValue {
+                channel,
+                parameter,
+                value,
+            } => write!(f, "DMA channel {channel}: {parameter} cannot be {value}"),
+            Self::Acquiring { channel } => {
+                write!(f, "DMA channel {channel}: stop acquisition first")
+            }
+            Self::NotAcquiring { channel } => {
+                write!(f, "DMA channel {channel}: acquisition is stopped")
+            }
+            Self::TriggersRunning { channel } => {
+                write!(f, "DMA channel {channel}: stop triggers before starting")
+            }
+            Self::InvalidLayout {
+                channel,
+                width,
+                height,
+                buffers,
+            } => write!(
+                f,
+                "DMA channel {channel}: cannot use {buffers} buffers of {width} x {height} pixels"
+            ),
+            Self::DestinationSize {
+                channel,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "DMA channel {channel}: the destination has {actual} bytes, an image {expected}"
+            ),
+            Self::LostImages { channel, count } => write!(
+                f,
+                "DMA channel {channel}: lost {count} images while all buffers were occupied"
+            ),
+            Self::Discontinuity {
+                channel,
+                previous,
+                actual,
+            } => write!(
+                f,
+                "DMA channel {channel}: image {actual} followed image {previous}"
+            ),
+            Self::TransferSize {
+                channel,
+                number,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "DMA channel {channel}: image {number} has {actual} bytes instead of {expected}"
+            ),
+            Self::MissingTimestamp { channel, number } => {
+                write!(f, "DMA channel {channel}: image {number} has no timestamp")
+            }
+            Self::BufferNotReturned {
+                channel,
+                delivery,
+                fault,
+            } => {
+                write!(f, "DMA channel {channel}: {fault} after ")?;
+                match delivery {
+                    Ok(frame) => write!(f, "copying image {}", frame.number),
+                    Err(error) => write!(f, "a failed delivery: {error}"),
+                }
+            }
+            Self::MissedEventsUnavailable { channel } => write!(
+                f,
+                "DMA channel {channel}: events for missing camera responses are unavailable"
+            ),
+            Self::Cleanup { cause, failures } => {
+                if let Some(cause) = cause {
+                    write!(f, "{cause}; ")?;
+                }
+                f.write_str("cleanup failed: ")?;
+                for (index, failure) in failures.iter().enumerate() {
+                    let separator = if index == 0 { "" } else { "; " };
+                    write!(f, "{separator}{failure}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}

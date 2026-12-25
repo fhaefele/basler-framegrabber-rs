@@ -1,278 +1,765 @@
-use super::*;
+use crate::board::{Board, Channel, lock};
+use crate::driver::{Buffers, ImageField, Status};
+use crate::error::{Error, Result};
+use crate::parameter::{
+    self, BitAlignment, BufferFormat, LinkFormat, PixelFormat, Reading, TriggerState,
+};
 
-pub(super) struct Stream {
-    mem: *mut dma_mem,
-    bytes: usize,
-    shift: u32,
+/// Acquisition on one channel, from the allocation of its buffers until they are free.
+pub(crate) struct Stream {
+    buffers: Buffers,
+    layout: Layout,
+    /// Number of the last delivered image, 0 before the first.
     last: u64,
-    dma_started: bool,
-    camera_started: bool,
+    /// These must be stopped before the buffers can go.
+    dma_running: bool,
+    camera_running: bool,
 }
 
-#[derive(Debug)]
+/// One delivered image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
+    /// Counts the images of this acquisition from 1, with 64 bits.
     pub number: u64,
+    /// When the image was transferred, in ticks of [`Board::frequency`], with 64 bits.
     pub ticks: u64,
     pub bytes: usize,
 }
-fn payload(w: i64, h: i64, format: &str) -> Result<(usize, u32, u32, u32)> {
-    let (bpp, shift, source, output) = match format {
-        "Mono8" => (1, 0, Mono8, FG_MONO8),
-        "Mono10" => (2, 6, Mono10, FG_MONO16),
-        "Mono12" => (2, 4, Mono12, FG_MONO16),
-        _ => return Err(format!("unsupported format {format}")),
-    };
-    let bytes = w
-        .checked_mul(h)
-        .and_then(|v| v.checked_mul(bpp))
-        .filter(|_| w > 0 && h > 0 && w <= u32::MAX as i64 && h <= u32::MAX as i64)
-        .ok_or("invalid image dimensions")?;
-    Ok((bytes as usize, shift, source, output))
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    /// Bytes of one image.
+    bytes: usize,
+    /// Bytes of all buffers.
+    total: usize,
 }
 
-fn contiguous(last: u64, number: u64) -> bool {
-    // This is a per-acquisition delivery counter, not a wrapping CXP tag.
-    last.checked_add(1) == Some(number)
+impl Layout {
+    /// `None` if there is no such image or its buffers have no address space.
+    fn new(width: i64, height: i64, format: PixelFormat, buffers: u32) -> Option<Self> {
+        let width = u32::try_from(width).ok().filter(|width| *width > 0)?;
+        let height = u32::try_from(height).ok().filter(|height| *height > 0)?;
+        let bytes = usize::try_from(width)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?
+            .checked_mul(format.bytes())?;
+        // The driver keeps one buffer in use, so a single one could never be read.
+        let total = usize::try_from(buffers)
+            .ok()
+            .filter(|buffers| *buffers >= 2)?
+            .checked_mul(bytes)
+            .filter(|total| isize::try_from(*total).is_ok())?;
+        Some(Self {
+            width,
+            height,
+            format,
+            bytes,
+            total,
+        })
+    }
 }
 
 impl Board {
-    pub fn frequency(&self, ch: u32) -> Result<u64> {
-        self.device(ch)?;
-        let mut freq = 0u64;
-        check(
-            unsafe {
-                Fg_getParameterEx(
-                    self.fg,
-                    FG_TIMESTAMP_LONG_FREQUENCY as i32,
-                    (&mut freq as *mut u64).cast(),
-                    ch,
-                    null_mut(),
-                    0,
-                )
-            },
-            "timestamp frequency",
-        )?;
-        if freq == 0 {
-            return Err("zero clock frequency".into());
+    /// Starts endless acquisition into `buffers` images of DMA memory.
+    ///
+    /// Triggers must be stopped, on this channel and on the one whose generator the
+    /// camera listens to. After an error call [`Board::stop`], which undoes a partial
+    /// start.
+    pub fn start(&self, channel: u32, buffers: u32) -> Result<()> {
+        let channel = self.channel(channel)?;
+        let dma = channel.camera.dma;
+        let _serialized = lock(&channel.control);
+        let mut stream = lock(&channel.stream);
+        if stream.is_some() {
+            return Err(Error::Acquiring { channel: dma });
         }
-        Ok(freq)
-    }
-    pub fn start(&mut self, ch: u32, count: u32) -> Result<()> {
-        if self.device(ch)?.stream.is_some() || count < 2 {
-            return Err("already running or insufficient buffers".into());
+        if self.load(channel, parameter::TRIGGER_STATE)? != TriggerState::SyncStop {
+            return Err(Error::TriggersRunning { channel: dma });
         }
-        if self.read(ch, "TriggerState")? != Value::Enum("SyncStop".into()) {
-            return Err("stop triggers before starting DMA".into());
-        }
-        let (Value::Int(w), Value::Int(h), Value::Enum(format)) = (
-            self.read(ch, "Width")?,
-            self.read(ch, "Height")?,
-            self.read(ch, "PixelFormat")?,
-        ) else {
-            return Err("invalid camera layout".into());
-        };
-        let (bytes, shift, source, output) = payload(w, h, &format)?;
-        let total = bytes
-            .checked_mul(count as usize)
-            .filter(|n| *n <= isize::MAX as usize)
-            .ok_or("DMA allocation overflow")?;
-        for (id, v) in [
-            (FG_FORMAT, output),
-            (FG_PIXELFORMAT, source),
-            (FG_BITALIGNMENT, FG_LEFT_ALIGNED),
-            (FG_WIDTH, w as u32),
-            (FG_HEIGHT, h as u32),
-        ] {
-            self.set_number(ch, id, v)
-                .map_err(|e| format!("DMA layout parameter {id}: {e}"))?;
-        }
-        let fg = self.fg;
-        let d = self.device_mut(ch)?;
-        unsafe {
-            let mem = Fg_AllocMemEx(fg, total, count.into());
-            if mem.is_null() {
-                return Err("DMA allocation failed".into());
+        let width = self.load(channel, parameter::WIDTH)?;
+        let height = self.load(channel, parameter::HEIGHT)?;
+        let format = match self.load(channel, parameter::PIXEL_FORMAT)? {
+            Reading::Known(format) => format,
+            Reading::Unlisted(value) => {
+                return Err(Error::UnexpectedValue {
+                    channel: dma,
+                    parameter: parameter::PIXEL_FORMAT.name(),
+                    value,
+                });
             }
-            let stream = d.stream.insert(Stream {
-                mem,
-                bytes,
-                shift,
-                last: 0,
-                dma_started: false,
-                camera_started: false,
+        };
+        let layout = Layout::new(width, height, format, buffers).ok_or(Error::InvalidLayout {
+            channel: dma,
+            width,
+            height,
+            buffers,
+        })?;
+        self.configure_buffers(channel, &layout)?;
+
+        let allocated = self
+            .driver
+            .allocate_buffers(self.grabber(), layout.total, buffers)
+            .map_err(|fault| fault.on(dma))?;
+        let stream = stream.insert(Stream {
+            buffers: allocated,
+            layout,
+            last: 0,
+            dma_running: false,
+            camera_running: false,
+        });
+        // The grabber must listen before the camera sends, or it may start in the
+        // middle of an image.
+        self.driver
+            .start_dma(self.grabber(), dma, &stream.buffers)
+            .map_err(|fault| fault.on(dma))?;
+        stream.dma_running = true;
+        // Set before the call, because a camera may run after a failed start.
+        stream.camera_running = true;
+        self.driver
+            .start_camera(&channel.handle)
+            .map_err(|fault| fault.on(dma))
+    }
+
+    fn configure_buffers(&self, channel: &Channel, layout: &Layout) -> Result<()> {
+        use parameter::buffer;
+        let format = match layout.format {
+            PixelFormat::Mono8 => BufferFormat::Gray8,
+            PixelFormat::Mono10 | PixelFormat::Mono12 => BufferFormat::Gray16,
+        };
+        self.store(channel, buffer::FORMAT, format)?;
+        self.store(channel, buffer::PIXEL_FORMAT, LinkFormat(layout.format))?;
+        self.store(channel, buffer::BIT_ALIGNMENT, BitAlignment::Left)?;
+        self.store(channel, buffer::WIDTH, layout.width)?;
+        self.store(channel, buffer::HEIGHT, layout.height)?;
+        Ok(())
+    }
+
+    /// Stops acquisition and frees the buffers with all images that were not copied.
+    /// Does nothing on a stopped channel.
+    ///
+    /// The buffers stay allocated if the camera or DMA does not stop. The channel then
+    /// still counts as acquiring, and calling this again repeats what failed.
+    pub fn stop(&self, channel: u32) -> Result<()> {
+        Error::from_failures(self.stop_channel(self.channel(channel)?))
+    }
+
+    pub(crate) fn stop_channel(&self, channel: &Channel) -> Vec<Error> {
+        let dma = channel.camera.dma;
+        let _serialized = lock(&channel.control);
+        let mut slot = lock(&channel.stream);
+        let Some(stream) = slot.as_mut() else {
+            return vec![];
+        };
+        let mut failures = vec![];
+        if stream.camera_running {
+            match self.driver.stop_camera(&channel.handle) {
+                Ok(()) => stream.camera_running = false,
+                Err(fault) => failures.push(fault.on(dma)),
+            }
+        }
+        if stream.dma_running {
+            match self.driver.stop_dma(self.grabber(), dma, &stream.buffers) {
+                Ok(()) => stream.dma_running = false,
+                Err(fault) => failures.push(fault.on(dma)),
+            }
+        }
+        if !stream.camera_running && !stream.dma_running {
+            // SAFETY: DMA has stopped, and images are read only under the lock that is
+            // held here. The handle is dropped after success.
+            match unsafe { self.driver.free_buffers(self.grabber(), &stream.buffers) } {
+                Ok(()) => *slot = None,
+                Err(fault) => failures.push(fault.on(dma)),
+            }
+        }
+        failures
+    }
+
+    /// Images discarded since the start because every buffer was occupied. The vendor
+    /// does not document the width of the driver's counter.
+    pub fn lost(&self, channel: u32) -> Result<u64> {
+        let channel = self.channel(channel)?;
+        let mut stream = lock(&channel.stream);
+        let stream = running(stream.as_mut(), channel.camera.dma)?;
+        self.status(channel, stream, Status::Lost)
+    }
+
+    /// Images that wait to be copied, or [`Error::LostImages`] once one was lost.
+    pub fn ready(&self, channel: u32) -> Result<u64> {
+        let channel = self.channel(channel)?;
+        let mut stream = lock(&channel.stream);
+        self.waiting(channel, running(stream.as_mut(), channel.camera.dma)?)
+    }
+
+    fn waiting(&self, channel: &Channel, stream: &Stream) -> Result<u64> {
+        match self.status(channel, stream, Status::Lost)? {
+            0 => self.status(channel, stream, Status::Waiting),
+            count => Err(Error::LostImages {
+                channel: channel.camera.dma,
+                count,
+            }),
+        }
+    }
+
+    fn status(&self, channel: &Channel, stream: &Stream, status: Status) -> Result<u64> {
+        let dma = channel.camera.dma;
+        self.driver
+            .status(self.grabber(), dma, &stream.buffers, status)
+            .map_err(|fault| fault.on(dma))
+    }
+
+    /// Copies the next image, or returns `None` if there is none yet.
+    ///
+    /// Pixels above 8 bits arrive as native `u16` with the value in the low bits.
+    /// `out` must have the size of one image. Its content is undefined after an error.
+    pub fn try_copy(&self, channel: u32, out: &mut [u8]) -> Result<Option<Frame>> {
+        let channel = self.channel(channel)?;
+        let dma = channel.camera.dma;
+        let mut stream = lock(&channel.stream);
+        let stream = running(stream.as_mut(), dma)?;
+        if out.len() != stream.layout.bytes {
+            return Err(Error::DestinationSize {
+                channel: dma,
+                expected: stream.layout.bytes,
+                actual: out.len(),
             });
-            check(
-                Fg_AcquireEx(fg, ch, GRAB_INFINITE.into(), ACQ_BLOCK as i32, mem),
-                "start DMA",
-            )?;
-            stream.dma_started = true;
-            stream.camera_started = true;
-            camera_check(Sgc_startAcquisition(d.handle, 1), "start camera")
         }
-    }
-    pub fn stop(&mut self, ch: u32) -> Result<()> {
-        let fg = self.fg;
-        let d = self.device_mut(ch)?;
-        let Some(s) = d.stream.as_mut() else {
-            return Ok(());
-        };
-        let mut errors = vec![];
-        unsafe {
-            if s.camera_started {
-                match camera_check(Sgc_stopAcquisition(d.handle, 1), "stop camera") {
-                    Ok(()) => s.camera_started = false,
-                    Err(e) => errors.push(e),
-                }
-            }
-            if s.dma_started {
-                match check(Fg_stopAcquireEx(fg, ch, s.mem, 0), "stop DMA") {
-                    Ok(()) => s.dma_started = false,
-                    Err(e) => errors.push(e),
-                }
-            }
-            if !s.dma_started && !s.camera_started {
-                check(Fg_FreeMemEx(fg, s.mem), "release buffers")?;
-                d.stream = None;
-            }
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join(", "))
-        }
-    }
-    fn status(&self, ch: u32, key: u32) -> Result<u64> {
-        let s = self
-            .device(ch)?
-            .stream
-            .as_ref()
-            .filter(|s| s.camera_started && s.dma_started)
-            .ok_or("acquisition stopped")?;
-        let n = unsafe { Fg_getStatusEx(self.fg, key as i32, 0, ch, s.mem) };
-        n.try_into()
-            .map_err(|_| format!("DMA {ch} status {key} failed ({n})"))
-    }
-    pub fn lost(&self, ch: u32) -> Result<u64> {
-        self.status(ch, NUMBER_OF_BLOCK_LOST_IMAGES)
-    }
-    pub fn ready(&self, ch: u32) -> Result<u64> {
-        let lost = self.lost(ch)?;
-        if lost != 0 {
-            return Err(format!(
-                "DMA {ch} lost {lost} images while buffers were occupied"
-            ));
-        }
-        self.status(ch, NUMBER_OF_IMAGES_IN_PROGRESS)
-    }
-    /// Nonblocking. ACQ_BLOCK keeps this exact slot stable until FG_UNBLOCK.
-    /// No user code or allocation is involved in borrowing the image memory.
-    pub fn try_copy(&mut self, ch: u32, out: &mut [u8]) -> Result<Option<Frame>> {
-        if self.ready(ch)? == 0 {
+        if self.waiting(channel, stream)? == 0 {
             return Ok(None);
         }
-        let fg = self.fg;
-        let s = self
-            .device_mut(ch)?
-            .stream
-            .as_mut()
-            .ok_or("acquisition stopped")?;
-        if out.len() != s.bytes {
-            return Err("destination length mismatch".into());
+        let index = self
+            .driver
+            .take_image(self.grabber(), dma, &stream.buffers, 0)
+            .map_err(|fault| fault.on(dma))?;
+        let delivery = self.copy_image(channel, stream, index, out);
+        // SAFETY: The copy has ended, and nothing else reads this image.
+        let returned = unsafe {
+            self.driver
+                .return_buffer(self.grabber(), dma, &stream.buffers, index)
+        };
+        match returned {
+            Ok(()) => delivery.map(Some),
+            Err(fault) => Err(Error::BufferNotReturned {
+                channel: dma,
+                delivery: delivery.map_err(Box::new),
+                fault,
+            }),
         }
-        let index = unsafe { Fg_getImageEx(fg, SEL_NEXT_IMAGE as i32, 0, ch, 0, s.mem) };
-        if index <= 0 {
-            return Err(format!("DMA {ch} could not block queued image ({index})"));
+    }
+
+    fn copy_image(
+        &self,
+        channel: &Channel,
+        stream: &mut Stream,
+        index: i64,
+        out: &mut [u8],
+    ) -> Result<Frame> {
+        let dma = channel.camera.dma;
+        let field = |field| {
+            self.driver
+                .image_field(self.grabber(), dma, &stream.buffers, index, field)
+                .map_err(|fault| fault.on(dma))
+        };
+        let number = field(ImageField::Number)?;
+        let bytes = field(ImageField::Bytes)?;
+        let ticks = field(ImageField::Ticks)?;
+        if stream.last.checked_add(1) != Some(number) {
+            return Err(Error::Discontinuity {
+                channel: dma,
+                previous: stream.last,
+                actual: number,
+            });
         }
-        let copied = (|| {
-            let field = |id: u32| -> Result<u64> {
-                let mut value = 0u64;
-                check(
-                    unsafe {
-                        Fg_getParameterEx(
-                            fg,
-                            id as i32,
-                            (&mut value as *mut u64).cast(),
-                            ch,
-                            s.mem,
-                            index,
-                        )
-                    },
-                    "frame metadata",
-                )?;
-                Ok(value)
-            };
-            let bytes = field(FG_TRANSFER_LEN)? as usize;
-            let number = field(FG_IMAGE_NUMBER)?;
-            let ticks = field(FG_TIMESTAMP_LONG)?;
-            if bytes != s.bytes || ticks == 0 || !contiguous(s.last, number) {
-                return Err(format!(
-                    "invalid DMA {ch} delivery after {}: {number} ({bytes} bytes, tick {ticks})",
-                    s.last
-                ));
-            }
-            // The transfer length matches the allocation and the SDK owns
-            // this buffer exclusively until the unblock below.
-            let source = unsafe { Fg_getImagePtrEx(fg, index, ch, s.mem) };
-            if source.is_null() {
-                return Err("null DMA image".into());
-            }
-            let pixels = unsafe { std::slice::from_raw_parts(source.cast::<u8>(), bytes) };
-            unpack(pixels, out, s.shift);
-            s.last = number;
-            Ok(Frame {
+        if bytes != stream.layout.bytes as u64 {
+            return Err(Error::TransferSize {
+                channel: dma,
                 number,
-                ticks,
-                bytes,
-            })
-        })();
-        check(
-            unsafe { Fg_setStatusEx(fg, FG_UNBLOCK as i32, index, ch, s.mem) },
-            "release image",
-        )?;
-        copied.map(Some)
+                expected: stream.layout.bytes as u64,
+                actual: bytes,
+            });
+        }
+        if ticks == 0 {
+            return Err(Error::MissingTimestamp {
+                channel: dma,
+                number,
+            });
+        }
+        let image = self
+            .driver
+            .image(self.grabber(), dma, &stream.buffers, index)
+            .map_err(|fault| fault.on(dma))?;
+        // SAFETY: The transfer filled exactly one buffer of this size, and the driver
+        // leaves it alone until it is returned after this copy.
+        let pixels = unsafe { std::slice::from_raw_parts(image.as_ptr(), stream.layout.bytes) };
+        unpack(pixels, out, stream.layout.format);
+        stream.last = number;
+        Ok(Frame {
+            number,
+            ticks,
+            bytes: stream.layout.bytes,
+        })
     }
 }
-fn unpack(src: &[u8], dst: &mut [u8], shift: u32) {
-    if shift == 0 {
-        dst.copy_from_slice(src);
-        return;
-    }
-    for (input, output) in src
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .zip(dst.as_chunks_mut::<2>().0)
-    {
-        let value = u16::from_le_bytes(*input) >> shift;
-        output.copy_from_slice(&value.to_ne_bytes());
+
+fn running(stream: Option<&mut Stream>, channel: u32) -> Result<&mut Stream> {
+    stream
+        .filter(|stream| stream.dma_running && stream.camera_running)
+        .ok_or(Error::NotAcquiring { channel })
+}
+
+/// DMA delivers 16-bit pixels little-endian with the value in the high bits.
+fn unpack(source: &[u8], target: &mut [u8], format: PixelFormat) {
+    let shift = match format {
+        PixelFormat::Mono8 => return target.copy_from_slice(source),
+        PixelFormat::Mono10 => 6,
+        PixelFormat::Mono12 => 4,
+    };
+    let source = source.as_chunks::<2>().0;
+    let target = target.as_chunks_mut::<2>().0;
+    for (packed, pixel) in source.iter().zip(target) {
+        *pixel = (u16::from_le_bytes(*packed) >> shift).to_ne_bytes();
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn reject_gaps_repeats_resets_and_wrap_within_a_stream() {
-        assert!(contiguous(0, 1));
-        assert!(contiguous(u32::MAX.into(), u32::MAX as u64 + 1));
-        for (prev, next) in [(0, 0), (3, 5), (3, 3), (3, 1), (u64::MAX, 0)] {
-            assert!(!contiguous(prev, next));
+    use crate::driver::simulated::{Metadata, Simulated, camera, fault, summary};
+    use crate::error::Value;
+    use crate::parameter::{HEIGHT, PIXEL_FORMAT, Raw, TRIGGER_STATE};
+    use crate::{Library, Operation};
+    use std::sync::Arc;
+
+    const BUFFERS: u32 = 3;
+    /// One simulated image has 4 x 2 pixels.
+    const IMAGE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    /// Two cameras on channels 1 and 0.
+    fn board() -> (Arc<Simulated>, Board) {
+        let sim = Simulated::new(vec![camera("cam-x", 1, 0), camera("cam-y", 0, 3)]);
+        let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+        (sim, board)
+    }
+
+    fn running_board() -> (Arc<Simulated>, Board) {
+        let (sim, board) = board();
+        board.start(1, BUFFERS).unwrap();
+        (sim, board)
+    }
+
+    fn on_channel(operation: Operation, library: Library, code: i32) -> Error {
+        Error::Driver {
+            channel: Some(1),
+            fault: fault(operation, library, code),
         }
     }
+
     #[test]
-    fn layout() {
-        assert_eq!(payload(4, 3, "Mono8").unwrap().0, 12);
-        assert!(payload(0, 3, "Mono10").is_err());
-        assert!(payload(i64::MAX, 3, "Mono12").is_err());
-        assert!(payload(4, 3, "Mono12p").is_err());
+    fn images_arrive_in_order_with_their_metadata() {
+        let (sim, board) = running_board();
+        let mut out = [0; 8];
+        assert_eq!(board.try_copy(1, &mut out), Ok(None));
+        for round in 1..=3 * u64::from(BUFFERS) {
+            let image = IMAGE.map(|pixel| pixel + 10 * round as u8);
+            sim.deliver(1, &image);
+            assert_eq!(board.ready(1), Ok(1));
+            assert_eq!(
+                board.try_copy(1, &mut out),
+                Ok(Some(Frame {
+                    number: round,
+                    ticks: 1000 * round,
+                    bytes: 8
+                }))
+            );
+            assert_eq!(out, image);
+        }
+        board.close().unwrap();
+        sim.assert_released();
     }
+
     #[test]
-    fn all_codes() {
-        for fmt in ["Mono10", "Mono12"] {
-            let shift = payload(4, 3, fmt).unwrap().1;
-            for x in 0u16..=(u16::MAX >> shift) {
-                let mut out = [0u8; 2];
-                unpack(&(x << shift).to_le_bytes(), &mut out, shift);
-                assert_eq!(u16::from_ne_bytes(out), x);
+    fn a_start_configures_dma_and_starts_the_camera_last() {
+        let (sim, board) = board();
+        board.write(1, PIXEL_FORMAT, PixelFormat::Mono12).unwrap();
+        sim.take_steps();
+        board.start(1, BUFFERS).unwrap();
+        assert_eq!(
+            summary(&sim.take_steps()),
+            [
+                "write a parameter 1: BufferFormat BufferFormat(Gray16)",
+                "write a parameter 1: LinkFormat LinkFormat(LinkFormat(Mono12))",
+                "write a parameter 1: BitAlignment BitAlignment(Left)",
+                "write a parameter 1: BufferWidth 4",
+                "write a parameter 1: BufferHeight 2",
+                "allocate DMA buffers",
+                "start DMA 1",
+                "start the camera 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_start_is_refused_while_triggers_or_images_arrive() {
+        let (sim, board) = board();
+        board.write(1, TRIGGER_STATE, TriggerState::Active).unwrap();
+        assert_eq!(
+            board.start(1, BUFFERS),
+            Err(Error::TriggersRunning { channel: 1 })
+        );
+        board
+            .write(1, TRIGGER_STATE, TriggerState::SyncStop)
+            .unwrap();
+        board.start(1, BUFFERS).unwrap();
+        assert_eq!(
+            board.start(1, BUFFERS),
+            Err(Error::Acquiring { channel: 1 })
+        );
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn a_pixel_format_that_dma_cannot_deliver_is_refused_before_a_start() {
+        let (sim, board) = board();
+        let left_behind = Raw::Text("Mono12p".into());
+        sim.state()
+            .stuck
+            .insert((1, "PixelFormat".into()), left_behind);
+        sim.take_steps();
+        assert_eq!(
+            board.start(1, BUFFERS),
+            Err(Error::UnexpectedValue {
+                channel: 1,
+                parameter: "PixelFormat",
+                value: Value::Text("Mono12p".into()),
+            })
+        );
+        assert_eq!(sim.take_steps(), []);
+    }
+
+    #[test]
+    fn a_rejected_dma_layout_allocates_nothing() {
+        let (sim, board) = board();
+        sim.state()
+            .stuck
+            .insert((1, "BufferHeight".into()), Raw::Word(1));
+        sim.take_steps();
+        assert_eq!(
+            board.start(1, BUFFERS),
+            Err(Error::Readback {
+                channel: 1,
+                parameter: "DmaHeight",
+                requested: Value::Int(2),
+                actual: Value::Int(1),
+                tolerance: None,
+            })
+        );
+        let steps = sim.take_steps();
+        assert!(
+            steps
+                .iter()
+                .all(|step| step.operation == Operation::WriteParameter)
+        );
+        assert_eq!(board.lost(1), Err(Error::NotAcquiring { channel: 1 }));
+    }
+
+    #[test]
+    fn a_stop_undoes_a_start_that_failed_at_any_step() {
+        for (operation, library) in [
+            (Operation::AllocateBuffers, Library::Fglib5),
+            (Operation::StartDma, Library::Fglib5),
+            (Operation::StartCamera, Library::SisoGenicam),
+        ] {
+            let (sim, board) = board();
+            sim.fail(operation, None, -2040);
+            let channel = Some(1);
+            assert_eq!(
+                board.start(1, BUFFERS),
+                Err(Error::Driver {
+                    channel,
+                    fault: fault(operation, library, -2040),
+                })
+            );
+            assert_eq!(
+                board.try_copy(0, &mut [0; 8]),
+                Err(Error::NotAcquiring { channel: 0 })
+            );
+            sim.heal();
+            board.stop(1).unwrap();
+            board.start(1, BUFFERS).unwrap();
+            board.close().unwrap();
+            sim.assert_released();
+        }
+    }
+
+    #[test]
+    fn a_stop_tries_both_sides_and_can_be_repeated() {
+        for (failing, library, other) in [
+            (
+                Operation::StopCamera,
+                Library::SisoGenicam,
+                Operation::StopDma,
+            ),
+            (Operation::StopDma, Library::Fglib5, Operation::StopCamera),
+        ] {
+            let (sim, board) = running_board();
+            sim.fail(failing, 1, -2042);
+            sim.take_steps();
+            assert_eq!(
+                board.stop(1),
+                Err(Error::Cleanup {
+                    cause: None,
+                    failures: vec![on_channel(failing, library, -2042)],
+                })
+            );
+            let steps = sim.take_steps();
+            assert!(steps.iter().any(|step| step.operation == other));
+            assert!(
+                !steps
+                    .iter()
+                    .any(|step| step.operation == Operation::FreeBuffers)
+            );
+            assert_eq!(
+                board.start(1, BUFFERS),
+                Err(Error::Acquiring { channel: 1 })
+            );
+
+            sim.heal();
+            board.stop(1).unwrap();
+            let steps = sim.take_steps();
+            assert!(!steps.iter().any(|step| step.operation == other));
+            board.close().unwrap();
+            sim.assert_released();
+        }
+    }
+
+    #[test]
+    fn buffers_that_were_not_freed_are_freed_by_the_next_stop() {
+        let (sim, board) = running_board();
+        sim.fail(Operation::StopCamera, None, -1015);
+        board.stop(1).unwrap_err();
+        sim.heal();
+        sim.fail(Operation::FreeBuffers, None, -2100);
+        assert_eq!(
+            board.stop(1),
+            Err(Error::Cleanup {
+                cause: None,
+                failures: vec![on_channel(Operation::FreeBuffers, Library::Fglib5, -2100)],
+            })
+        );
+        sim.heal();
+        board.stop(1).unwrap();
+        board.stop(1).unwrap();
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn images_lost_on_one_channel_do_not_stop_the_other() {
+        let (sim, board) = running_board();
+        board.start(0, BUFFERS).unwrap();
+        for _ in 0..BUFFERS + 2 {
+            sim.deliver(1, &IMAGE);
+        }
+        sim.deliver(0, &IMAGE);
+        let lost = Error::LostImages {
+            channel: 1,
+            count: 2,
+        };
+        assert_eq!(board.lost(1), Ok(2));
+        assert_eq!(board.ready(1), Err(lost.clone()));
+        assert_eq!(board.try_copy(1, &mut [0; 8]), Err(lost));
+        assert_eq!(board.lost(0), Ok(0));
+        assert!(board.try_copy(0, &mut [0; 8]).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_damaged_delivery_is_refused_and_its_buffer_returned() {
+        for (metadata, expected) in [
+            (
+                Metadata {
+                    number: Some(3),
+                    ..Metadata::default()
+                },
+                Error::Discontinuity {
+                    channel: 1,
+                    previous: 1,
+                    actual: 3,
+                },
+            ),
+            (
+                Metadata {
+                    number: Some(1),
+                    ..Metadata::default()
+                },
+                Error::Discontinuity {
+                    channel: 1,
+                    previous: 1,
+                    actual: 1,
+                },
+            ),
+            (
+                Metadata {
+                    bytes: Some(7),
+                    ..Metadata::default()
+                },
+                Error::TransferSize {
+                    channel: 1,
+                    number: 2,
+                    expected: 8,
+                    actual: 7,
+                },
+            ),
+            (
+                Metadata {
+                    ticks: Some(0),
+                    ..Metadata::default()
+                },
+                Error::MissingTimestamp {
+                    channel: 1,
+                    number: 2,
+                },
+            ),
+        ] {
+            let (sim, board) = running_board();
+            sim.deliver(1, &IMAGE);
+            board.try_copy(1, &mut [0; 8]).unwrap();
+            sim.deliver_with(1, &IMAGE, metadata);
+            assert_eq!(board.try_copy(1, &mut [0; 8]), Err(expected));
+            // The simulated board counts buffers that were not returned.
+            board.close().unwrap();
+            sim.assert_released();
+        }
+    }
+
+    #[test]
+    fn a_buffer_that_was_not_returned_reports_what_became_of_its_image() {
+        let returned = fault(Operation::ReturnBuffer, Library::Fglib5, -9);
+
+        let (sim, board) = running_board();
+        sim.fail(Operation::ReturnBuffer, 1, -9);
+        sim.deliver(1, &IMAGE);
+        let mut out = [0; 8];
+        assert_eq!(
+            board.try_copy(1, &mut out),
+            Err(Error::BufferNotReturned {
+                channel: 1,
+                delivery: Ok(Frame {
+                    number: 1,
+                    ticks: 1000,
+                    bytes: 8
+                }),
+                fault: returned.clone(),
+            })
+        );
+        assert_eq!(out, IMAGE);
+
+        let (sim, board) = running_board();
+        sim.fail(Operation::ReturnBuffer, 1, -9);
+        sim.fail(Operation::LocateImage, 1, -10);
+        sim.deliver(1, &IMAGE);
+        assert_eq!(
+            board.try_copy(1, &mut out),
+            Err(Error::BufferNotReturned {
+                channel: 1,
+                delivery: Err(Box::new(on_channel(
+                    Operation::LocateImage,
+                    Library::Fglib5,
+                    -10
+                ))),
+                fault: returned,
+            })
+        );
+    }
+
+    #[test]
+    fn every_failing_read_of_an_image_is_reported() {
+        for operation in [
+            Operation::ReadStatus,
+            Operation::TakeImage,
+            Operation::ReadImageField,
+            Operation::LocateImage,
+        ] {
+            let (sim, board) = running_board();
+            sim.deliver(1, &IMAGE);
+            sim.fail(operation, 1, -2030);
+            assert_eq!(
+                board.try_copy(1, &mut [0; 8]),
+                Err(on_channel(operation, Library::Fglib5, -2030))
+            );
+        }
+    }
+
+    #[test]
+    fn a_destination_of_another_size_takes_no_image() {
+        let (sim, board) = running_board();
+        sim.deliver(1, &IMAGE);
+        assert_eq!(
+            board.try_copy(1, &mut [0; 9]),
+            Err(Error::DestinationSize {
+                channel: 1,
+                expected: 8,
+                actual: 9,
+            })
+        );
+        assert_eq!(board.ready(1), Ok(1));
+    }
+
+    #[test]
+    fn numbers_start_again_after_a_restart() {
+        let (sim, board) = running_board();
+        for _ in 0..2 {
+            sim.deliver(1, &IMAGE);
+            let frame = board.try_copy(1, &mut [0; 8]).unwrap().unwrap();
+            assert_eq!(frame.number, 1);
+            board.stop(1).unwrap();
+            board.start(1, BUFFERS).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_layout_without_images_is_refused() {
+        let (sim, board) = board();
+        sim.state().stuck.insert((1, "Height".into()), Raw::Int(0));
+        assert_eq!(board.read(1, HEIGHT), Ok(0));
+        assert_eq!(
+            board.start(1, BUFFERS),
+            Err(Error::InvalidLayout {
+                channel: 1,
+                width: 4,
+                height: 0,
+                buffers: BUFFERS,
+            })
+        );
+    }
+
+    #[test]
+    fn layouts_are_checked_before_memory_is_requested() {
+        let layout = |width, height, format, buffers| {
+            Layout::new(width, height, format, buffers).map(|layout| (layout.bytes, layout.total))
+        };
+        assert_eq!(layout(4, 3, PixelFormat::Mono8, 2), Some((12, 24)));
+        assert_eq!(layout(4, 3, PixelFormat::Mono10, 5), Some((24, 120)));
+        for (width, height, buffers) in [
+            (-4, 3, 2),
+            (4, 0, 2),
+            (4, 3, 1),
+            (1 << 32, 3, 2),
+            (0xffff_ffff, 0xffff_ffff, 2),
+        ] {
+            assert_eq!(layout(width, height, PixelFormat::Mono12, buffers), None);
+        }
+    }
+
+    #[test]
+    fn every_pixel_value_is_unpacked() {
+        for (format, shift) in [(PixelFormat::Mono10, 6), (PixelFormat::Mono12, 4)] {
+            for value in 0..=u16::MAX >> shift {
+                let mut out = [0; 2];
+                unpack(&(value << shift).to_le_bytes(), &mut out, format);
+                assert_eq!(u16::from_ne_bytes(out), value);
             }
         }
     }
