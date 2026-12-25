@@ -44,10 +44,26 @@ macro_rules! handles {
             // Only the vendor's driver looks at every address.
             #[cfg_attr(not(feature = "sdk"), allow(dead_code))] NonNull<c_void>,
         );
-        // SAFETY: A handle is an opaque address that only the driver interprets, and the
-        // vendor allows calls from any thread.
+        // SAFETY: Nothing behind a handle is tied to the thread that created it. The vendor
+        // states that all functions of both libraries may be called from any thread.
         unsafe impl Send for $name {}
-        // SAFETY: As above.
+        // SAFETY: A shared handle only allows calls to the vendor, whose functions may run
+        // at the same time. The vendor's one condition is that no two threads control the
+        // same feature or DMA channel, and `Board` meets it for all state behind a handle:
+        // - Applet registers of a channel, its event callback, and the settings and
+        //   acquisition of its camera change only under that channel's `control` lock.
+        // - The text cache of a camera, whose pointers the next call may invalidate, is
+        //   used and copied under the same lock.
+        // - The registers of the front outputs change only under `front_outputs`.
+        // - DMA, the state of its ring and the memory of the images are used only under
+        //   the channel's `stream` lock. The driver writes only to buffers that were not
+        //   taken.
+        // - Applet registers, counters and the clock are read without a lock. A read
+        //   controls nothing, and returns the value from before or after a write that
+        //   happens at the same time.
+        // - Opening, scanning, connecting and freeing need `&mut Board` or happen before
+        //   the board is shared.
+        // The vendor's event thread touches only the static `EventCounts`, no handle.
         unsafe impl Sync for $name {}
         #[cfg(any(feature = "sdk", test))]
         impl $name {
