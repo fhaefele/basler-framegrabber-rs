@@ -1,4 +1,5 @@
 use crate::Frame;
+use crate::parameter::Tolerance;
 use std::fmt;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -67,6 +68,9 @@ pub enum Error {
         parameter: &'static str,
         requested: Value,
         actual: Value,
+        /// The difference that would have been accepted, or `None` if the values had to
+        /// be equal.
+        tolerance: Option<Tolerance>,
     },
     /// The SDK reported a value outside the documented set or range.
     UnexpectedValue {
@@ -358,6 +362,7 @@ impl fmt::Display for Error {
                 parameter,
                 requested,
                 actual,
+                tolerance: _,
             } => write!(
                 f,
                 "DMA channel {channel}: {parameter} requested {requested} but read back {actual}"

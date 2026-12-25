@@ -24,8 +24,8 @@ pub(crate) struct Spec {
     pub source: Source,
     /// Can be written while images arrive.
     pub live: bool,
-    /// Largest harmless difference between a requested and an applied number.
-    pub tolerance: f64,
+    /// `None` if only an equal value is accepted.
+    pub tolerance: Option<Tolerance>,
 }
 
 /// Where a parameter lives and which SDK function family reaches it.
@@ -46,7 +46,7 @@ impl<T, A> Parameter<T, A> {
                 name,
                 source,
                 live: false,
-                tolerance: 0.,
+                tolerance: None,
             },
             marker: PhantomData,
         }
@@ -57,13 +57,42 @@ impl<T, A> Parameter<T, A> {
         self
     }
 
-    const fn tolerance(mut self, tolerance: f64) -> Self {
-        self.spec.tolerance = tolerance;
+    const fn within(mut self, absolute: f64) -> Self {
+        self.spec.tolerance = Some(Tolerance {
+            absolute,
+            relative: RELATIVE_TOLERANCE,
+        });
         self
     }
 
     pub const fn name(&self) -> &'static str {
         self.spec.name
+    }
+
+    /// How far the value in effect may be from a requested one, or `None` if it must be
+    /// equal.
+    pub const fn tolerance(&self) -> Option<Tolerance> {
+        self.spec.tolerance
+    }
+}
+
+/// Covers numbers that a device converts to another representation.
+const RELATIVE_TOLERANCE: f64 = 1e-7;
+
+/// The accepted difference between a requested number and the one in effect. The larger
+/// of the two bounds counts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tolerance {
+    /// In the unit of the parameter.
+    pub absolute: f64,
+    /// As a fraction of the larger number.
+    pub relative: f64,
+}
+
+impl Tolerance {
+    pub fn accepts(&self, requested: f64, actual: f64) -> bool {
+        let relative = self.relative * requested.abs().max(actual.abs());
+        (requested - actual).abs() <= relative.max(self.absolute)
     }
 }
 
@@ -88,12 +117,11 @@ pub const SENSOR_HEIGHT: Parameter<i64, ReadOnly> = Parameter::new("SensorHeight
 pub const PAYLOAD_SIZE: Parameter<i64, ReadOnly> = Parameter::new("PayloadSize", CameraInteger);
 
 /// Microseconds.
-pub const EXPOSURE_TIME: Parameter<f64> =
-    Parameter::new("ExposureTime", CameraFloat).tolerance(1e-3);
+pub const EXPOSURE_TIME: Parameter<f64> = Parameter::new("ExposureTime", CameraFloat).within(1e-3);
 /// Decibels.
-pub const GAIN: Parameter<f64> = Parameter::new("Gain", CameraFloat).tolerance(1e-4);
-pub const BLACK_LEVEL: Parameter<f64> = Parameter::new("BlackLevel", CameraFloat).tolerance(1e-4);
-pub const GAMMA: Parameter<f64> = Parameter::new("Gamma", CameraFloat).tolerance(1e-6);
+pub const GAIN: Parameter<f64> = Parameter::new("Gain", CameraFloat).within(1e-4);
+pub const BLACK_LEVEL: Parameter<f64> = Parameter::new("BlackLevel", CameraFloat).within(1e-4);
+pub const GAMMA: Parameter<f64> = Parameter::new("Gamma", CameraFloat).within(1e-6);
 /// Microseconds.
 pub const SENSOR_READOUT_TIME: Parameter<f64, ReadOnly> =
     Parameter::new("SensorReadoutTime", CameraFloat);
@@ -135,13 +163,13 @@ pub const TRIGGER_OUTPUT_FREQUENCY: Parameter<f64> = Parameter::new(
     "TriggerOutputFrequency",
     AppletFloat(Applet::TriggerOutputFrequency),
 )
-.tolerance(1e-5);
+.within(1e-5);
 /// Width of the generated pulses in microseconds.
 pub const PULSE_GENERATOR_WIDTH: Parameter<f64> = Parameter::new(
     "TriggerPulseFormGenerator0Width",
     AppletFloat(Applet::PulseGeneratorWidth),
 )
-.tolerance(1e-3);
+.within(1e-3);
 /// The signal sent to the camera as CoaXPress trigger 0.
 pub const LINK_TRIGGER_SOURCE: Parameter<LinkTriggerSource> = Parameter::new(
     "CxpLinkTrigger0Source",
@@ -300,10 +328,9 @@ pub(crate) fn describe<T: Codec>(raw: &Raw, driver: &dyn Driver) -> Value {
 
 impl Spec {
     pub(crate) fn accepts(&self, requested: &Raw, actual: &Raw) -> bool {
-        match (requested, actual) {
-            (Raw::Float(requested), Raw::Float(actual)) => {
-                let relative = 1e-7 * requested.abs().max(actual.abs());
-                (requested - actual).abs() <= relative.max(self.tolerance)
+        match (self.tolerance, requested, actual) {
+            (Some(tolerance), Raw::Float(requested), Raw::Float(actual)) => {
+                tolerance.accepts(*requested, *actual)
             }
             _ => requested == actual,
         }

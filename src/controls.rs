@@ -52,10 +52,8 @@ impl Board {
 
     /// Writes a setting, reads it back and returns the value in effect.
     ///
-    /// A difference is [`Error::Readback`]. Numbers that a device stores with limited
-    /// resolution may differ by up to 1e-7 of their size, or by 0.001 µs of exposure
-    /// or pulse width, 0.0001 dB of gain, 0.0001 of black level, 0.000001 of gamma and
-    /// 0.00001 Hz of trigger rate.
+    /// A difference is [`Error::Readback`], except for a number within
+    /// [`Parameter::tolerance`].
     ///
     /// While a channel acquires, only its trigger state and the front outputs can be
     /// written.
@@ -255,6 +253,7 @@ impl Board {
                 parameter: spec.name,
                 requested: value.value(),
                 actual: describe::<T>(&actual, &*self.driver),
+                tolerance: spec.tolerance,
             }),
         }
     }
@@ -427,6 +426,7 @@ mod tests {
                 parameter,
                 requested,
                 actual,
+                tolerance: None,
             })
         };
         assert_eq!(
@@ -435,7 +435,13 @@ mod tests {
         );
         assert_eq!(
             board.write(2, EXPOSURE_TIME, 4000.).err(),
-            readback("ExposureTime", Value::Float(4000.), Value::Float(4000.4))
+            Some(Error::Readback {
+                channel: 2,
+                parameter: "ExposureTime",
+                requested: Value::Float(4000.),
+                actual: Value::Float(4000.4),
+                tolerance: EXPOSURE_TIME.tolerance(),
+            })
         );
         assert_eq!(
             board.write(2, REVERSE_X, true).err(),
@@ -451,11 +457,13 @@ mod tests {
         );
         assert_eq!(
             board.write(2, TRIGGER_OUTPUT_FREQUENCY, 200.).err(),
-            readback(
-                "TriggerOutputFrequency",
-                Value::Float(200.),
-                Value::Float(199.9)
-            )
+            Some(Error::Readback {
+                channel: 2,
+                parameter: "TriggerOutputFrequency",
+                requested: Value::Float(200.),
+                actual: Value::Float(199.9),
+                tolerance: TRIGGER_OUTPUT_FREQUENCY.tolerance(),
+            })
         );
         assert_eq!(
             board.write(2, TRIGGER_STATE, TriggerState::SyncStop).err(),
@@ -479,6 +487,28 @@ mod tests {
         stick(&sim, "ExposureTime", Raw::Float(4000.0005));
         assert_eq!(board.write(2, EXPOSURE_TIME, 4000.), Ok(4000.0005));
         assert!(board.write(2, EXPOSURE_TIME, 3999.999).is_err());
+    }
+
+    #[test]
+    fn a_readback_error_states_the_tolerance() {
+        let (sim, board) = board();
+        stick(&sim, "Gain", Raw::Float(6.5));
+        let tolerance = Tolerance {
+            absolute: 1e-4,
+            relative: 1e-7,
+        };
+        assert_eq!(GAIN.tolerance(), Some(tolerance));
+        assert_eq!(WIDTH.tolerance(), None);
+        assert_eq!(
+            board.write(2, GAIN, 6.),
+            Err(Error::Readback {
+                channel: 2,
+                parameter: "Gain",
+                requested: Value::Float(6.),
+                actual: Value::Float(6.5),
+                tolerance: Some(tolerance),
+            })
+        );
     }
 
     #[test]

@@ -453,6 +453,7 @@ mod tests {
                 parameter: "DmaHeight",
                 requested: Value::Int(2),
                 actual: Value::Int(1),
+                tolerance: None,
             })
         );
         let steps = sim.take_steps();
