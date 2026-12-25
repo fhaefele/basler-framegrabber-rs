@@ -503,6 +503,17 @@ mod tests {
             stick(&sim, "PulseGeneratorWidth", Raw::Float(stored));
             assert_eq!(board.write(2, PULSE_GENERATOR_WIDTH, requested), Ok(stored));
         }
+        for (requested, stored) in [(40000.001, 40000.), (40000.0016, 40000.0032)] {
+            stick(&sim, "PulseGeneratorWidth", Raw::Float(stored));
+            assert_eq!(board.write(2, PULSE_GENERATOR_WIDTH, requested), Ok(stored));
+        }
+        // More than the absolute tolerance, but only rounding for a number of this size.
+        let (requested, stored) = (30_000_000., 30_000_000.000_015);
+        stick(&sim, "TriggerOutputFrequency", Raw::Float(stored));
+        assert_eq!(
+            board.write(2, TRIGGER_OUTPUT_FREQUENCY, requested),
+            Ok(stored)
+        );
         for requested in [0.45, 0.7, 2.2_f64] {
             let stored = (requested * 65536.).round() / 65536.;
             assert_ne!(stored, requested);
@@ -522,6 +533,13 @@ mod tests {
         assert!(board.write(2, GAMMA, 1.).is_err());
         stick(&sim, "ExposureTime", Raw::Float(4000.));
         assert!(board.write(2, EXPOSURE_TIME, 4000.4).is_err());
+        // Half a step stays the limit for large numbers.
+        for (requested, stored) in [(40000., 40000.0032), (68000000., 67999999.9968)] {
+            stick(&sim, "PulseGeneratorWidth", Raw::Float(stored));
+            assert!(board.write(2, PULSE_GENERATOR_WIDTH, requested).is_err());
+        }
+        stick(&sim, "ExposureTime", Raw::Float(9_999_999.));
+        assert!(board.write(2, EXPOSURE_TIME, 10_000_000.).is_err());
         stick(&sim, "BlackLevel", Raw::Float(1.0625));
         assert!(board.write(2, BLACK_LEVEL, 1.05).is_err());
     }
@@ -532,7 +550,7 @@ mod tests {
         stick(&sim, "Gain", Raw::Float(6.5));
         let tolerance = Tolerance {
             absolute: 1e-4,
-            relative: 1e-7,
+            relative: 1e-12,
         };
         assert_eq!(GAIN.tolerance(), Some(tolerance));
         assert_eq!(WIDTH.tolerance(), None);

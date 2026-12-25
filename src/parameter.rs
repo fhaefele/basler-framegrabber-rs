@@ -80,8 +80,10 @@ const GAMMA_STEP: f64 = 1. / 65536.;
 /// Microseconds.
 const PULSE_WIDTH_STEP: f64 = 0.0032;
 
-/// Covers numbers that a device converts to another representation.
-const RELATIVE_TOLERANCE: f64 = 1e-7;
+/// Covers only the rounding of floating-point conversions. The rate of the generator,
+/// which has no step, came back within 1e-15 of its size on a board. The margin above
+/// that stays far below half a step even for the longest pulse of 68 s.
+const RELATIVE_TOLERANCE: f64 = 1e-12;
 
 /// The accepted difference between a requested number and the one in effect. The larger
 /// of the two bounds counts.
