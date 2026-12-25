@@ -4,8 +4,9 @@ use std::fmt;
 /// value, so compare two readings.
 ///
 /// The widths come from the vendor's manual for this applet (document AW001882,
-/// version 02, applet 2.4.8.0). The manual does not say whether a counter without an
-/// overflow flag starts again at 0 or stays at its maximum.
+/// version 02, applet 2.4.8.0). `PulsesOut` starts again at 0 after 65535, which was
+/// measured on a board. For the other counters without an overflow flag it is unknown
+/// whether they start again or stay at their maximum.
 /// [`Board::counter_maximum`](crate::Board::counter_maximum) asks the installed applet.
 ///
 /// | Counter | Counting bits | Overflow flag | Scope |
