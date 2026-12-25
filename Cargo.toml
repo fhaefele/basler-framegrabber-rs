@@ -27,5 +27,12 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Links the vendor's Framegrabber SDK. Without it every open is refused.
+sdk = ["dep:basler-framegrabber-sys"]
+
 [dependencies]
-basler-framegrabber-sys = { path = "sys", features = ["sdk"] }
+basler-framegrabber-sys = { path = "sys", features = ["sdk"], optional = true }
+
+[lints]
+workspace = true

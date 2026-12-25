@@ -1,0 +1,791 @@
+//! A board without hardware. It follows the vendor's rules for the order of calls,
+//! records violations and fails on request.
+
+use super::*;
+use crate::error::{Library, Operation};
+use crate::parameter::Raw;
+use std::collections::{HashMap, VecDeque};
+use std::fmt::Debug;
+use std::num::NonZero;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+const GRABBER: usize = 1;
+const CONTROL: usize = 2;
+const FIRST_CAMERA: usize = 16;
+const FIRST_RING: usize = 1024;
+pub const ERROR_TEXT: &str = "simulated failure";
+
+pub struct Simulated {
+    ownership: Ownership,
+    events: EventCounts,
+    state: Mutex<State>,
+}
+
+/// One SDK call. `detail` names the parameter, and the value of a write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub operation: Operation,
+    pub channel: Option<u32>,
+    pub detail: String,
+}
+
+struct InjectedFault {
+    operation: Operation,
+    channel: Option<u32>,
+    /// A parameter name, or empty for all.
+    name: String,
+    code: i32,
+}
+
+pub struct SimulatedCamera {
+    pub serial: String,
+    pub channel: u32,
+    pub connector: u32,
+    pub features: HashMap<String, Raw>,
+    connected: bool,
+    acquiring: bool,
+}
+
+pub struct State {
+    pub version: String,
+    pub board_count: String,
+    pub board_serial: String,
+    pub model: String,
+    pub applet: String,
+    /// The serial number that the opened grabber reports.
+    pub grabber_serial: u32,
+    /// Scans that find no camera before the first one that does.
+    pub blind_scans: u32,
+    pub cameras: Vec<SimulatedCamera>,
+    pub words: HashMap<(u32, Applet), u32>,
+    pub reals: HashMap<(u32, Applet), f64>,
+    /// One entry per connector.
+    pub fields: HashMap<(Applet, u32), u32>,
+    pub bounds: HashMap<(Applet, Bound), String>,
+    pub float_limits: FloatLimits,
+    pub clock: u64,
+    pub xml: Vec<u8>,
+    /// Values that a device keeps whatever is written, by channel and parameter.
+    pub stuck: HashMap<(u32, String), Raw>,
+    pub events_exist: bool,
+    /// Symbols in the order of their codes.
+    symbols: Vec<Symbol>,
+    faults: Vec<InjectedFault>,
+    steps: Vec<Step>,
+    violations: Vec<String>,
+    libraries: bool,
+    grabber: bool,
+    control: bool,
+    rings: HashMap<usize, Ring>,
+    next_ring: usize,
+    registered: u64,
+    enabled: u64,
+}
+
+struct Ring {
+    channel: Option<u32>,
+    images: Vec<Image>,
+    /// Positions in `images` that wait to be taken, oldest first.
+    waiting: VecDeque<usize>,
+    delivered: u64,
+    lost: u64,
+}
+
+struct Image {
+    pixels: Box<[u8]>,
+    number: u64,
+    ticks: u64,
+    bytes: u64,
+    taken: bool,
+}
+
+/// What the grabber says about an image. The default is a correct image.
+#[derive(Default)]
+pub struct Metadata {
+    pub number: Option<u64>,
+    pub ticks: Option<u64>,
+    pub bytes: Option<u64>,
+}
+
+fn address(id: usize) -> NonNull<c_void> {
+    NonNull::without_provenance(NonZero::new(id).expect("identifiers start at 1"))
+}
+
+fn library(operation: Operation) -> Library {
+    match operation {
+        Operation::InitializeCameraControl
+        | Operation::ScanPorts
+        | Operation::CountCameras
+        | Operation::GetCamera
+        | Operation::IdentifyCamera
+        | Operation::ConnectCamera
+        | Operation::DisconnectCamera
+        | Operation::ReadCameraXml
+        | Operation::StartCamera
+        | Operation::StopCamera => Library::SisoGenicam,
+        _ => Library::Fglib5,
+    }
+}
+
+pub fn fault(operation: Operation, code: i32) -> Fault {
+    Fault {
+        operation,
+        library: library(operation),
+        code,
+        message: ERROR_TEXT.into(),
+    }
+}
+
+/// A camera with an image of 4 x 2 pixels.
+pub fn camera(serial: &str, channel: u32, connector: u32) -> SimulatedCamera {
+    let text = |value: &str| Raw::Text(value.into());
+    let features = [
+        ("Width", Raw::Int(4)),
+        ("Height", Raw::Int(2)),
+        ("OffsetX", Raw::Int(0)),
+        ("ExposureTime", Raw::Float(1000.)),
+        ("Gain", Raw::Float(0.)),
+        ("ReverseX", Raw::Bool(false)),
+        ("PixelFormat", text("Mono8")),
+        ("TriggerMode", text("Off")),
+    ];
+    SimulatedCamera {
+        serial: serial.into(),
+        channel,
+        connector,
+        features: features.map(|(name, v)| (name.into(), v)).into(),
+        connected: false,
+        acquiring: false,
+    }
+}
+
+impl Simulated {
+    pub fn new(cameras: Vec<SimulatedCamera>) -> Arc<Self> {
+        let simulated = Self {
+            ownership: Ownership::new(),
+            events: EventCounts::new(),
+            state: Mutex::new(State {
+                version: "5.11.0.0".into(),
+                board_count: "1".into(),
+                board_serial: "0xAB12".into(),
+                model: "imaWorx CXP-12 Quad".into(),
+                applet: "/applets/libAcq_QuadCXP12Area.so".into(),
+                grabber_serial: 0xab12,
+                blind_scans: 0,
+                cameras,
+                words: HashMap::new(),
+                reals: HashMap::new(),
+                fields: HashMap::new(),
+                bounds: HashMap::new(),
+                float_limits: FloatLimits {
+                    min: 0.,
+                    max: 36.,
+                    step: 0.5,
+                },
+                clock: 1_000_000_000,
+                xml: b"<camera/>\0\0".to_vec(),
+                stuck: HashMap::new(),
+                events_exist: true,
+                symbols: vec![],
+                faults: vec![],
+                steps: vec![],
+                violations: vec![],
+                libraries: false,
+                grabber: false,
+                control: false,
+                rings: HashMap::new(),
+                next_ring: FIRST_RING,
+                registered: 0,
+                enabled: 0,
+            }),
+        };
+        let stopped = simulated.code(Symbol::TriggerState(TriggerState::SyncStop));
+        for channel in 0..4 {
+            simulated
+                .state()
+                .words
+                .insert((channel, Applet::TriggerState), stopped);
+        }
+        Arc::new(simulated)
+    }
+
+    pub fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lets an operation fail from now on, on one channel or everywhere.
+    pub fn fail(&self, operation: Operation, channel: impl Into<Option<u32>>, code: i32) {
+        self.fail_parameter(operation, channel, "", code);
+    }
+
+    pub fn fail_parameter(
+        &self,
+        operation: Operation,
+        channel: impl Into<Option<u32>>,
+        name: &str,
+        code: i32,
+    ) {
+        self.state().faults.push(InjectedFault {
+            operation,
+            channel: channel.into(),
+            name: name.into(),
+            code,
+        });
+    }
+
+    /// Ends all failures.
+    pub fn heal(&self) {
+        self.state().faults.clear();
+    }
+
+    /// The calls since the last time, without those that only read.
+    pub fn take_steps(&self) -> Vec<Step> {
+        let mut steps = std::mem::take(&mut self.state().steps);
+        steps.retain(|step| {
+            !matches!(
+                step.operation,
+                Operation::ReadParameter | Operation::ReadStatus | Operation::ReadImageField
+            )
+        });
+        steps
+    }
+
+    /// An event of the running board. Ignored unless registered and enabled.
+    pub fn raise(&self, event: u64) {
+        let state = self.state();
+        self.events.record(event & state.registered & state.enabled);
+    }
+
+    /// A camera sends an image.
+    pub fn deliver(&self, channel: u32, pixels: &[u8]) {
+        self.deliver_with(channel, pixels, Metadata::default());
+    }
+
+    pub fn deliver_with(&self, channel: u32, pixels: &[u8], metadata: Metadata) {
+        let mut state = self.state();
+        let ring = state
+            .rings
+            .values_mut()
+            .find(|ring| ring.channel == Some(channel))
+            .expect("DMA runs on this channel");
+        ring.delivered += 1;
+        let free =
+            (0..ring.images.len()).find(|i| !ring.images[*i].taken && !ring.waiting.contains(i));
+        let Some(position) = free else {
+            ring.lost += 1;
+            return;
+        };
+        let image = &mut ring.images[position];
+        image.pixels.copy_from_slice(pixels);
+        image.number = metadata.number.unwrap_or(ring.delivered);
+        image.ticks = metadata.ticks.unwrap_or(1000 * ring.delivered);
+        image.bytes = metadata.bytes.unwrap_or(pixels.len() as u64);
+        ring.waiting.push_back(position);
+    }
+
+    /// Nothing is left open and no call broke the vendor's rules.
+    pub fn assert_released(&self) {
+        let state = self.state();
+        assert_eq!(state.violations, Vec::<String>::new());
+        assert!(!state.libraries && !state.grabber && !state.control);
+        assert!(state.rings.is_empty(), "buffers are still allocated");
+        assert!(state.cameras.iter().all(|c| !c.connected && !c.acquiring));
+        assert_eq!((state.registered, state.enabled), (0, 0));
+        assert!(self.ownership.take(), "the board still has an owner");
+        self.ownership.give_back();
+    }
+
+    /// Records a call and lets it fail if requested.
+    fn call(
+        &self,
+        operation: Operation,
+        channel: Option<u32>,
+        detail: impl Into<String>,
+    ) -> Call<MutexGuard<'_, State>> {
+        let mut state = self.state();
+        let detail = detail.into();
+        let name = detail.split(' ').next().unwrap_or_default().to_owned();
+        state.steps.push(Step {
+            operation,
+            channel,
+            detail,
+        });
+        let injected = state.faults.iter().find(|injected| {
+            injected.operation == operation
+                && (injected.channel.is_none() || injected.channel == channel)
+                && (injected.name.is_empty() || injected.name == name)
+        });
+        match injected {
+            Some(injected) => Err(fault(operation, injected.code)),
+            None => Ok(state),
+        }
+    }
+
+    fn grabber_call(
+        &self,
+        operation: Operation,
+        channel: impl Into<Option<u32>>,
+        detail: impl Into<String>,
+    ) -> Call<MutexGuard<'_, State>> {
+        let mut state = self.call(operation, channel.into(), detail)?;
+        let open = state.grabber;
+        state.require(open, operation, "the grabber is closed");
+        Ok(state)
+    }
+
+    /// Returns the camera's position too.
+    fn camera_call(
+        &self,
+        operation: Operation,
+        camera: &CameraHandle,
+        detail: impl Into<String>,
+    ) -> Call<(MutexGuard<'_, State>, usize)> {
+        let position = camera.0.addr().get() - FIRST_CAMERA;
+        let channel = self.state().cameras[position].channel;
+        let mut state = self.call(operation, Some(channel), detail)?;
+        let open = state.control;
+        state.require(open, operation, "camera control is closed");
+        Ok((state, position))
+    }
+
+    fn feature(&self, camera: &CameraHandle, name: &str) -> Call<Raw> {
+        let (state, position) = self.camera_call(Operation::ReadParameter, camera, name)?;
+        let camera = &state.cameras[position];
+        let stuck = state.stuck.get(&(camera.channel, name.into()));
+        stuck
+            .or_else(|| camera.features.get(name))
+            .cloned()
+            .ok_or_else(|| fault(Operation::ReadParameter, -1102))
+    }
+
+    fn set_feature(&self, camera: &CameraHandle, name: &str, value: Raw) -> Call<()> {
+        let detail = format!("{name} {value:?}");
+        let (mut state, position) = self.camera_call(Operation::WriteParameter, camera, detail)?;
+        match state.cameras[position].features.get_mut(name) {
+            Some(feature) => {
+                *feature = value;
+                Ok(())
+            }
+            None => Err(fault(Operation::WriteParameter, -1102)),
+        }
+    }
+
+    fn ring_call<T>(
+        &self,
+        operation: Operation,
+        channel: Option<u32>,
+        buffers: &Buffers,
+        act: impl FnOnce(&mut Ring) -> Call<T>,
+    ) -> Call<T> {
+        let mut state = self.grabber_call(operation, channel, "")?;
+        match state.rings.get_mut(&buffers.0.addr().get()) {
+            Some(ring) => act(ring),
+            None => {
+                state.require(false, operation, "the buffers are gone");
+                Err(fault(operation, -2060))
+            }
+        }
+    }
+}
+
+impl State {
+    fn require(&mut self, rule: bool, operation: Operation, violation: &str) {
+        if !rule {
+            self.violations.push(format!("{operation}: {violation}"));
+        }
+    }
+
+    /// The value for a symbol, as the applet stores it.
+    pub fn code(&mut self, symbol: Symbol) -> u32 {
+        if let Symbol::Flag(flag) = symbol {
+            return flag.into();
+        }
+        let position = self.symbols.iter().position(|known| *known == symbol);
+        let position = position.unwrap_or_else(|| {
+            self.symbols.push(symbol);
+            self.symbols.len() - 1
+        });
+        100 + position as u32
+    }
+
+    /// The meaning of a code, for readable steps.
+    fn meaning(&self, code: u32) -> String {
+        let symbol = code
+            .checked_sub(100)
+            .and_then(|i| self.symbols.get(i as usize));
+        symbol.map_or_else(|| code.to_string(), |symbol| format!("{symbol:?}"))
+    }
+}
+
+fn number<T: Copy + Debug>(raw: Raw, pick: impl FnOnce(&Raw) -> Option<T>) -> Call<T> {
+    pick(&raw).ok_or_else(|| fault(Operation::ReadParameter, -1990))
+}
+
+impl Driver for Simulated {
+    fn ownership(&self) -> &Ownership {
+        &self.ownership
+    }
+    fn events(&self) -> &EventCounts {
+        &self.events
+    }
+    fn code(&self, symbol: Symbol) -> u32 {
+        self.state().code(symbol)
+    }
+
+    fn initialize_libraries(&self) -> Call<()> {
+        self.call(Operation::InitializeLibraries, None, "")?
+            .libraries = true;
+        Ok(())
+    }
+    unsafe fn free_libraries(&self) {
+        let mut state = self.state();
+        let closed = !state.grabber && !state.control;
+        state.require(closed, Operation::FreeGrabber, "libraries freed while open");
+        state.libraries = false;
+    }
+    fn version(&self) -> Call<String> {
+        Ok(self.call(Operation::ReadVersion, None, "")?.version.clone())
+    }
+    fn board_info(&self, info: BoardInfo) -> Call<String> {
+        let state = self.call(Operation::ReadBoardInformation, None, format!("{info:?}"))?;
+        Ok(match info {
+            BoardInfo::BoardCount => state.board_count.clone(),
+            BoardInfo::Serial => state.board_serial.clone(),
+        })
+    }
+    fn board_model(&self) -> Call<String> {
+        let state = self.call(Operation::ReadBoardInformation, None, "Model")?;
+        Ok(state.model.clone())
+    }
+    fn find_applet(&self) -> Call<String> {
+        Ok(self.call(Operation::FindApplet, None, "")?.applet.clone())
+    }
+
+    fn open_grabber(&self) -> Call<Grabber> {
+        self.call(Operation::OpenGrabber, None, "")?.grabber = true;
+        Ok(Grabber::new(address(GRABBER)))
+    }
+    unsafe fn free_grabber(&self, _: Grabber) -> Call<()> {
+        // The handle is gone even if the vendor reports a problem.
+        let mut state = self.state();
+        let closed = !state.control;
+        state.require(closed, Operation::FreeGrabber, "camera control is open");
+        state.grabber = false;
+        state.rings.clear();
+        drop(state);
+        self.call(Operation::FreeGrabber, None, "").map(drop)
+    }
+    fn grabber_serial(&self, _: &Grabber) -> u32 {
+        self.state().grabber_serial
+    }
+
+    fn open_camera_control(&self, _: &Grabber) -> Call<CameraControl> {
+        self.grabber_call(Operation::InitializeCameraControl, None, "")?
+            .control = true;
+        Ok(CameraControl::new(address(CONTROL)))
+    }
+    unsafe fn free_camera_control(&self, _: CameraControl) {
+        self.state().control = false;
+    }
+    fn scan_ports(&self, _: &CameraControl) -> Call<()> {
+        self.grabber_call(Operation::ScanPorts, None, "").map(drop)
+    }
+    fn camera_count(&self, _: &CameraControl) -> Call<u32> {
+        let mut state = self.grabber_call(Operation::CountCameras, None, "")?;
+        if state.blind_scans > 0 {
+            state.blind_scans -= 1;
+            return Ok(0);
+        }
+        Ok(state.cameras.len() as u32)
+    }
+    fn camera(&self, _: &CameraControl, index: u32) -> Call<CameraHandle> {
+        self.grabber_call(Operation::GetCamera, None, "")
+            .map(drop)?;
+        Ok(CameraHandle::new(address(FIRST_CAMERA + index as usize)))
+    }
+    fn camera_text(&self, camera: &CameraHandle, text: CameraText) -> Call<String> {
+        let (state, position) = self.camera_call(Operation::IdentifyCamera, camera, "")?;
+        Ok(match text {
+            CameraText::Serial => state.cameras[position].serial.clone(),
+            CameraText::Model => "simulated camera".into(),
+        })
+    }
+    fn camera_index(&self, camera: &CameraHandle, index: CameraIndex) -> Call<u32> {
+        let (state, position) = self.camera_call(Operation::IdentifyCamera, camera, "")?;
+        Ok(match index {
+            CameraIndex::Channel => state.cameras[position].channel,
+            CameraIndex::Connector => state.cameras[position].connector,
+        })
+    }
+    fn connect_camera(&self, camera: &CameraHandle) -> Call<()> {
+        let (mut state, position) = self.camera_call(Operation::ConnectCamera, camera, "")?;
+        state.cameras[position].connected = true;
+        Ok(())
+    }
+    fn disconnect_camera(&self, camera: &CameraHandle) -> Call<()> {
+        let (mut state, position) = self.camera_call(Operation::DisconnectCamera, camera, "")?;
+        state.cameras[position].connected = false;
+        Ok(())
+    }
+    fn start_camera(&self, camera: &CameraHandle) -> Call<()> {
+        let operation = Operation::StartCamera;
+        let (mut state, position) = self.camera_call(operation, camera, "")?;
+        let channel = Some(state.cameras[position].channel);
+        let listening = state.rings.values().any(|ring| ring.channel == channel);
+        state.require(listening, operation, "DMA must start first");
+        state.cameras[position].acquiring = true;
+        Ok(())
+    }
+    fn stop_camera(&self, camera: &CameraHandle) -> Call<()> {
+        let (mut state, position) = self.camera_call(Operation::StopCamera, camera, "")?;
+        state.cameras[position].acquiring = false;
+        Ok(())
+    }
+
+    fn integer(&self, camera: &CameraHandle, name: &str) -> Call<i64> {
+        number(self.feature(camera, name)?, |raw| match raw {
+            Raw::Int(v) => Some(*v),
+            _ => None,
+        })
+    }
+    fn set_integer(&self, camera: &CameraHandle, name: &str, value: i64) -> Call<()> {
+        self.set_feature(camera, name, Raw::Int(value))
+    }
+    fn integer_limits(&self, camera: &CameraHandle, name: &str) -> Call<[i64; 3]> {
+        self.camera_call(Operation::ReadLimits, camera, name)
+            .map(drop)?;
+        Ok([16, 2448, 16])
+    }
+    fn float(&self, camera: &CameraHandle, name: &str) -> Call<f64> {
+        number(self.feature(camera, name)?, |raw| match raw {
+            Raw::Float(v) => Some(*v),
+            _ => None,
+        })
+    }
+    fn set_float(&self, camera: &CameraHandle, name: &str, value: f64) -> Call<()> {
+        self.set_feature(camera, name, Raw::Float(value))
+    }
+    fn float_limits(&self, camera: &CameraHandle, name: &str) -> (FloatLimits, Call<()>) {
+        let result = self.camera_call(Operation::ReadLimits, camera, name);
+        let result = result.map(drop);
+        (self.state().float_limits, result)
+    }
+    fn boolean(&self, camera: &CameraHandle, name: &str) -> Call<bool> {
+        number(self.feature(camera, name)?, |raw| match raw {
+            Raw::Bool(v) => Some(*v),
+            _ => None,
+        })
+    }
+    fn set_boolean(&self, camera: &CameraHandle, name: &str, value: bool) -> Call<()> {
+        self.set_feature(camera, name, Raw::Bool(value))
+    }
+    fn enumeration(&self, camera: &CameraHandle, name: &str) -> Call<String> {
+        match self.feature(camera, name)? {
+            Raw::Text(v) => Ok(v),
+            _ => Err(fault(Operation::ReadParameter, -1990)),
+        }
+    }
+    fn set_enumeration(&self, camera: &CameraHandle, name: &str, value: &str) -> Call<()> {
+        self.set_feature(camera, name, Raw::Text(value.into()))
+    }
+    fn camera_xml(&self, camera: &CameraHandle, buffer: Option<&mut [u8]>) -> Call<usize> {
+        let (state, _) = self.camera_call(Operation::ReadCameraXml, camera, "")?;
+        if let Some(buffer) = buffer {
+            buffer[..state.xml.len()].copy_from_slice(&state.xml);
+        }
+        Ok(state.xml.len())
+    }
+
+    fn word(&self, _: &Grabber, channel: u32, parameter: Applet) -> Call<u32> {
+        let name = format!("{parameter:?}");
+        let state = self.grabber_call(Operation::ReadParameter, channel, &*name)?;
+        if let Some(Raw::Word(stuck)) = state.stuck.get(&(channel, name)) {
+            return Ok(*stuck);
+        }
+        Ok(state.words.get(&(channel, parameter)).copied().unwrap_or(0))
+    }
+    fn set_word(&self, _: &Grabber, channel: u32, parameter: Applet, value: u32) -> Call<()> {
+        let detail = format!("{parameter:?} {}", self.state().meaning(value));
+        self.grabber_call(Operation::WriteParameter, channel, detail)?
+            .words
+            .insert((channel, parameter), value);
+        Ok(())
+    }
+    fn real(&self, _: &Grabber, channel: u32, parameter: Applet) -> Call<f64> {
+        let name = format!("{parameter:?}");
+        let state = self.grabber_call(Operation::ReadParameter, channel, &*name)?;
+        if let Some(Raw::Float(stuck)) = state.stuck.get(&(channel, name)) {
+            return Ok(*stuck);
+        }
+        Ok(state
+            .reals
+            .get(&(channel, parameter))
+            .copied()
+            .unwrap_or(0.))
+    }
+    fn set_real(&self, _: &Grabber, channel: u32, parameter: Applet, value: f64) -> Call<()> {
+        let detail = format!("{parameter:?} {value}");
+        self.grabber_call(Operation::WriteParameter, channel, detail)?
+            .reals
+            .insert((channel, parameter), value);
+        Ok(())
+    }
+    fn field_entry(&self, _: &Grabber, parameter: Applet, index: u32) -> Call<u32> {
+        let state = self.grabber_call(Operation::ReadParameter, None, format!("{parameter:?}"))?;
+        Ok(state.fields.get(&(parameter, index)).copied().unwrap_or(0))
+    }
+    fn bound(&self, _: &Grabber, channel: u32, parameter: Applet, bound: Bound) -> Call<String> {
+        let operation = Operation::ReadLimits;
+        let state = self.grabber_call(operation, channel, format!("{parameter:?}"))?;
+        let text = state.bounds.get(&(parameter, bound)).cloned();
+        text.ok_or_else(|| fault(operation, -2070))
+    }
+    fn clock_frequency(&self, _: &Grabber, channel: u32) -> Call<u64> {
+        Ok(self.grabber_call(Operation::ReadClock, channel, "")?.clock)
+    }
+
+    fn allocate_buffers(&self, _: &Grabber, bytes: usize, count: u32) -> Call<Buffers> {
+        let operation = Operation::AllocateBuffers;
+        let mut state = self.grabber_call(operation, None, "")?;
+        let image = || Image {
+            pixels: vec![0; bytes / count as usize].into(),
+            number: 0,
+            ticks: 0,
+            bytes: 0,
+            taken: false,
+        };
+        let ring = Ring {
+            channel: None,
+            images: (0..count).map(|_| image()).collect(),
+            waiting: VecDeque::new(),
+            delivered: 0,
+            lost: 0,
+        };
+        let id = state.next_ring;
+        state.next_ring += 1;
+        state.rings.insert(id, ring);
+        Ok(Buffers::new(address(id)))
+    }
+    unsafe fn free_buffers(&self, _: &Grabber, buffers: &Buffers) -> Call<()> {
+        let operation = Operation::FreeBuffers;
+        let mut state = self.grabber_call(operation, None, "")?;
+        let ring = state.rings.remove(&buffers.0.addr().get());
+        let Some(ring) = ring else {
+            state.require(false, operation, "the buffers are gone");
+            return Ok(());
+        };
+        state.require(ring.channel.is_none(), operation, "DMA is running");
+        let borrowed = ring.images.iter().any(|image| image.taken);
+        state.require(!borrowed, operation, "an image was not returned");
+        Ok(())
+    }
+    fn start_dma(&self, _: &Grabber, channel: u32, buffers: &Buffers) -> Call<()> {
+        self.ring_call(Operation::StartDma, Some(channel), buffers, |ring| {
+            ring.channel = Some(channel);
+            Ok(())
+        })
+    }
+    fn stop_dma(&self, _: &Grabber, channel: u32, buffers: &Buffers) -> Call<()> {
+        self.ring_call(Operation::StopDma, Some(channel), buffers, |ring| {
+            ring.channel = None;
+            Ok(())
+        })
+    }
+    fn status(&self, _: &Grabber, channel: u32, buffers: &Buffers, status: Status) -> Call<u64> {
+        self.ring_call(Operation::ReadStatus, Some(channel), buffers, |ring| {
+            Ok(match status {
+                Status::Lost => ring.lost,
+                Status::Waiting => ring.waiting.len() as u64,
+            })
+        })
+    }
+    fn take_image(&self, _: &Grabber, channel: u32, buffers: &Buffers, _: u32) -> Call<i64> {
+        let operation = Operation::TakeImage;
+        self.ring_call(operation, Some(channel), buffers, |ring| {
+            let position = ring.waiting.pop_front();
+            let position = position.ok_or_else(|| fault(operation, -2120))?;
+            ring.images[position].taken = true;
+            Ok(position as i64 + 1)
+        })
+    }
+    fn image_field(
+        &self,
+        _: &Grabber,
+        channel: u32,
+        buffers: &Buffers,
+        index: i64,
+        field: ImageField,
+    ) -> Call<u64> {
+        self.ring_call(Operation::ReadImageField, Some(channel), buffers, |ring| {
+            let image = &ring.images[index as usize - 1];
+            Ok(match field {
+                ImageField::Bytes => image.bytes,
+                ImageField::Number => image.number,
+                ImageField::Ticks => image.ticks,
+            })
+        })
+    }
+    fn image(&self, _: &Grabber, channel: u32, buffers: &Buffers, index: i64) -> Call<NonNull<u8>> {
+        self.ring_call(Operation::LocateImage, Some(channel), buffers, |ring| {
+            Ok(NonNull::from(&mut *ring.images[index as usize - 1].pixels).cast())
+        })
+    }
+    unsafe fn return_buffer(
+        &self,
+        _: &Grabber,
+        channel: u32,
+        buffers: &Buffers,
+        index: i64,
+    ) -> Call<()> {
+        let operation = Operation::ReturnBuffer;
+        let was_taken = self.ring_call(operation, Some(channel), buffers, |ring| {
+            Ok(std::mem::take(&mut ring.images[index as usize - 1].taken))
+        })?;
+        self.state()
+            .require(was_taken, operation, "the image was not taken");
+        Ok(())
+    }
+
+    fn event_mask(&self, _: &Grabber, name: &str) -> u64 {
+        let channel = name
+            .strip_prefix("FG_MISSING_CAM")
+            .and_then(|rest| rest.strip_suffix("_FRAME_RESPONSE"))
+            .and_then(|channel| channel.parse::<u32>().ok());
+        match channel {
+            Some(channel) if self.state().events_exist => 1 << (40 + channel),
+            _ => 0,
+        }
+    }
+    fn register_event(&self, _: &Grabber, mask: u64) -> Call<()> {
+        self.grabber_call(Operation::RegisterEvent, None, "")?
+            .registered |= mask;
+        Ok(())
+    }
+    fn remove_event(&self, _: &Grabber, mask: u64) -> Call<()> {
+        self.grabber_call(Operation::RemoveEvent, None, "")?
+            .registered &= !mask;
+        Ok(())
+    }
+    fn enable_event(&self, _: &Grabber, mask: u64) -> Call<()> {
+        self.grabber_call(Operation::EnableEvent, None, "")?.enabled |= mask;
+        Ok(())
+    }
+    fn disable_event(&self, _: &Grabber, mask: u64) -> Call<()> {
+        self.grabber_call(Operation::DisableEvent, None, "")?
+            .enabled &= !mask;
+        Ok(())
+    }
+}
+
+/// The steps of one operation kind, for comparing the order of calls.
+pub fn summary(steps: &[Step]) -> Vec<String> {
+    let describe = |step: &Step| {
+        let channel = step.channel.map_or(String::new(), |c| format!(" {c}"));
+        let detail = match &*step.detail {
+            "" => String::new(),
+            detail => format!(": {detail}"),
+        };
+        format!("{}{channel}{detail}", step.operation)
+    };
+    steps.iter().map(describe).collect()
+}

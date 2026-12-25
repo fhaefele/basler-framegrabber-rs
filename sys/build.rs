@@ -44,7 +44,7 @@ mod generate {
                 "|Fg_InitLibraries|Fg_activateEvents|Fg_findApplet",
                 "|Fg_getBoardNameByType|Fg_getBoardType|Fg_getEventMask",
                 "|Fg_getImageEx|Fg_getImagePtrEx",
-                "|Fg_getLastErrorDescription|Fg_getLastErrorNumber|getErrorDescription",
+                "|Fg_getLastErrorNumber|getErrorDescription",
                 "|Fg_getParameterEx|Fg_getParameterPropertyEx|Fg_getParameterWithType",
                 "|Fg_getSWVersion|Fg_getSerialNumber|Fg_getStatusEx",
                 "|Fg_getSystemInformation|Fg_registerEventCallback|Fg_setParameterWithType",
