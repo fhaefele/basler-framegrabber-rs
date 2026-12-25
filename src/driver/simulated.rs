@@ -576,14 +576,16 @@ impl Driver for Simulated {
         Ok(CameraHandle::new(address(FIRST_CAMERA + index as usize)))
     }
     fn camera_text(&self, camera: &CameraHandle, text: CameraText) -> Call<String> {
-        let (state, position) = self.camera_call(Operation::IdentifyCamera, camera, "")?;
+        let (state, position) =
+            self.camera_call(Operation::IdentifyCamera, camera, format!("{text:?}"))?;
         Ok(match text {
             CameraText::Serial => state.cameras[position].serial.clone(),
             CameraText::Model => "simulated camera".into(),
         })
     }
     fn camera_index(&self, camera: &CameraHandle, index: CameraIndex) -> Call<u32> {
-        let (state, position) = self.camera_call(Operation::IdentifyCamera, camera, "")?;
+        let (state, position) =
+            self.camera_call(Operation::IdentifyCamera, camera, format!("{index:?}"))?;
         Ok(match index {
             CameraIndex::Channel => state.cameras[position].channel,
             CameraIndex::Connector => state.cameras[position].connector,

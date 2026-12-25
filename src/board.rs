@@ -306,11 +306,19 @@ fn identify_cameras(
     let mut cameras: Vec<(Camera, CameraHandle)> = vec![];
     for index in 0..driver.camera_count(control)? {
         let handle = driver.camera(control, index)?;
+        // First, because it tells in later errors which camera failed.
+        let dma = driver.camera_index(&handle, CameraIndex::Channel)?;
+        let text = |text| {
+            let text = driver.camera_text(&handle, text);
+            text.map_err(|fault| fault.on(dma))
+        };
         let camera = Camera {
-            serial: driver.camera_text(&handle, CameraText::Serial)?,
-            model: driver.camera_text(&handle, CameraText::Model)?,
-            port: driver.camera_index(&handle, CameraIndex::Connector)?,
-            dma: driver.camera_index(&handle, CameraIndex::Channel)?,
+            serial: text(CameraText::Serial)?,
+            model: text(CameraText::Model)?,
+            port: driver
+                .camera_index(&handle, CameraIndex::Connector)
+                .map_err(|fault| fault.on(dma))?,
+            dma,
         };
         let conflict = cameras.iter().any(|(other, _)| {
             other.serial == camera.serial || other.dma == camera.dma || other.port == camera.port
@@ -510,6 +518,31 @@ mod tests {
                 }
             );
             sim.assert_released();
+        }
+    }
+
+    #[test]
+    fn a_camera_that_cannot_be_identified_is_named_by_its_channel() {
+        for (property, known) in [
+            ("Serial", true),
+            ("Model", true),
+            ("Connector", true),
+            // Without the mapping there is no channel to name.
+            ("Channel", false),
+        ] {
+            for channel in [0, 1] {
+                let sim = Simulated::new(pair());
+                sim.fail_parameter(Operation::IdentifyCamera, channel, property, -77);
+                assert_eq!(
+                    open_error(&sim, &[]),
+                    Error::Driver {
+                        channel: known.then_some(channel),
+                        fault: fault(Operation::IdentifyCamera, Library::SisoGenicam, -77),
+                    },
+                    "{property}"
+                );
+                sim.assert_released();
+            }
         }
     }
 
