@@ -156,6 +156,8 @@ pub fn camera(serial: &str, channel: u32, connector: u32) -> SimulatedCamera {
         ("OffsetX", Raw::Int(0)),
         ("ExposureTime", Raw::Float(1000.)),
         ("Gain", Raw::Float(0.)),
+        ("Gamma", Raw::Float(1.)),
+        ("BlackLevel", Raw::Float(0.)),
         ("ReverseX", Raw::Bool(false)),
         ("PixelFormat", text("Mono8")),
         ("TriggerMode", text("Off")),

@@ -482,11 +482,34 @@ mod tests {
     }
 
     #[test]
-    fn a_rounded_number_is_accepted_and_returned() {
+    fn a_number_rounded_to_the_next_device_step_is_accepted_and_returned() {
         let (sim, board) = board();
-        stick(&sim, "ExposureTime", Raw::Float(4000.0005));
-        assert_eq!(board.write(2, EXPOSURE_TIME, 4000.), Ok(4000.0005));
-        assert!(board.write(2, EXPOSURE_TIME, 3999.999).is_err());
+        // Requested values and what a device with the named resolution stores.
+        for (requested, stored) in [(1., 1.0016), (5., 5.0016), (4., 4.)] {
+            stick(&sim, "PulseGeneratorWidth", Raw::Float(stored));
+            assert_eq!(board.write(2, PULSE_GENERATOR_WIDTH, requested), Ok(stored));
+        }
+        for requested in [0.45, 0.7, 2.2_f64] {
+            let stored = (requested * 65536.).round() / 65536.;
+            assert_ne!(stored, requested);
+            stick(&sim, "Gamma", Raw::Float(stored));
+            assert_eq!(board.write(2, GAMMA, requested), Ok(stored));
+        }
+        stick(&sim, "Gain", Raw::Float(6.000066));
+        assert_eq!(board.write(2, GAIN, 6.), Ok(6.000066));
+    }
+
+    #[test]
+    fn a_number_changed_by_more_than_rounding_is_refused() {
+        let (sim, board) = board();
+        stick(&sim, "PulseGeneratorWidth", Raw::Float(4.0032));
+        assert!(board.write(2, PULSE_GENERATOR_WIDTH, 4.).is_err());
+        stick(&sim, "Gamma", Raw::Float(1. + 1. / 65536.));
+        assert!(board.write(2, GAMMA, 1.).is_err());
+        stick(&sim, "ExposureTime", Raw::Float(4000.));
+        assert!(board.write(2, EXPOSURE_TIME, 4000.4).is_err());
+        stick(&sim, "BlackLevel", Raw::Float(1.0625));
+        assert!(board.write(2, BLACK_LEVEL, 1.05).is_err());
     }
 
     #[test]

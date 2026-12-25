@@ -76,6 +76,10 @@ impl<T, A> Parameter<T, A> {
     }
 }
 
+const GAMMA_STEP: f64 = 1. / 65536.;
+/// Microseconds.
+const PULSE_WIDTH_STEP: f64 = 0.0032;
+
 /// Covers numbers that a device converts to another representation.
 const RELATIVE_TOLERANCE: f64 = 1e-7;
 
@@ -116,12 +120,18 @@ pub const SENSOR_HEIGHT: Parameter<i64, ReadOnly> = Parameter::new("SensorHeight
 /// Bytes per image on the link.
 pub const PAYLOAD_SIZE: Parameter<i64, ReadOnly> = Parameter::new("PayloadSize", CameraInteger);
 
-/// Microseconds.
+/// Microseconds. The camera rounds to whole steps, 1 µs on the cameras measured, and a
+/// request between two steps is refused as [`Error::Readback`](crate::Error::Readback).
 pub const EXPOSURE_TIME: Parameter<f64> = Parameter::new("ExposureTime", CameraFloat).within(1e-3);
-/// Decibels.
+/// Decibels. The tolerance covers the camera's rounding, at most 0.000066 dB on the
+/// cameras measured.
 pub const GAIN: Parameter<f64> = Parameter::new("Gain", CameraFloat).within(1e-4);
+/// The camera rounds to steps, 1/16 on the cameras measured, and a request between two
+/// steps is refused as [`Error::Readback`](crate::Error::Readback).
 pub const BLACK_LEVEL: Parameter<f64> = Parameter::new("BlackLevel", CameraFloat).within(1e-4);
-pub const GAMMA: Parameter<f64> = Parameter::new("Gamma", CameraFloat).within(1e-6);
+/// The camera rounds to steps of 1/65536, which the tolerance covers.
+pub const GAMMA: Parameter<f64> =
+    Parameter::new("Gamma", CameraFloat).within(GAMMA_STEP / 2. + 1e-9);
 /// Microseconds.
 pub const SENSOR_READOUT_TIME: Parameter<f64, ReadOnly> =
     Parameter::new("SensorReadoutTime", CameraFloat);
@@ -164,12 +174,13 @@ pub const TRIGGER_OUTPUT_FREQUENCY: Parameter<f64> = Parameter::new(
     AppletFloat(Applet::TriggerOutputFrequency),
 )
 .within(1e-5);
-/// Width of the generated pulses in microseconds.
+/// Width of the generated pulses in microseconds. The applet rounds to steps of 0.0032 µs,
+/// which the tolerance covers.
 pub const PULSE_GENERATOR_WIDTH: Parameter<f64> = Parameter::new(
     "TriggerPulseFormGenerator0Width",
     AppletFloat(Applet::PulseGeneratorWidth),
 )
-.within(1e-3);
+.within(PULSE_WIDTH_STEP / 2. + 1e-6);
 /// The signal sent to the camera as CoaXPress trigger 0.
 pub const LINK_TRIGGER_SOURCE: Parameter<LinkTriggerSource> = Parameter::new(
     "CxpLinkTrigger0Source",
