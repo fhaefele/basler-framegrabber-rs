@@ -63,7 +63,7 @@ pub struct State {
     pub reals: HashMap<(u32, Applet), f64>,
     /// One entry per connector.
     pub fields: HashMap<(Applet, u32), u32>,
-    pub bounds: HashMap<(Applet, Bound), String>,
+    pub bounds: HashMap<(Applet, Bound), Call<String>>,
     pub float_limits: FloatLimits,
     pub clock: u64,
     pub xml: Vec<u8>,
@@ -716,7 +716,7 @@ impl Driver for Simulated {
         let operation = Operation::ReadLimits;
         let state = self.grabber_call(operation, channel, format!("{parameter:?}"))?;
         let text = state.bounds.get(&(parameter, bound)).cloned();
-        text.ok_or_else(|| fault(operation, Library::Fglib5, -2070))
+        text.unwrap_or_else(|| Err(fault(operation, Library::Fglib5, -2070)))
     }
     fn clock_frequency(&self, _: &Grabber, channel: u32) -> Call<u64> {
         Ok(self.grabber_call(Operation::ReadClock, channel, "")?.clock)

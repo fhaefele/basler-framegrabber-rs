@@ -115,7 +115,7 @@ impl Board {
         Ok(Limits {
             min: bound(min)?,
             max: bound(max)?,
-            increment: T::decode(&step, &*self.driver).filter(|step| *step > T::ZERO),
+            increment: Some(bound(step)?).filter(|step| *step > T::ZERO),
         })
     }
 
@@ -344,12 +344,14 @@ impl Board {
                             value: Value::Text(text),
                         })
                 };
-                Ok([
-                    bound(Bound::Min)?,
-                    bound(Bound::Max)?,
-                    // The applet does not state a step for every parameter.
-                    bound(Bound::Step).unwrap_or(Raw::Float(0.)),
-                ])
+                let step = match bound(Bound::Step) {
+                    // The applet does not state a step for every parameter. The vendor
+                    // does not document a code for that, so any code has to count as no
+                    // step. Code 0 stands for an unusable text.
+                    Err(Error::Unreadable { fault, .. }) if fault.code != 0 => Raw::Float(0.),
+                    step => step?,
+                };
+                Ok([bound(Bound::Min)?, bound(Bound::Max)?, step])
             }
             Source::CameraBoolean | Source::CameraEnumeration | Source::AppletWord(_) => {
                 unreachable!("only integers and floats are numbers")
@@ -916,7 +918,7 @@ mod tests {
         sim.state().words.insert((2, pulses), 65_536);
         sim.state()
             .bounds
-            .insert((pulses, Bound::Max), "4294967295".into());
+            .insert((pulses, Bound::Max), Ok("4294967295".into()));
         assert_eq!(
             board.counter(2, Counter::PulsesOut),
             Err(Error::UnexpectedValue {
@@ -952,7 +954,7 @@ mod tests {
         let (sim, board) = board();
         let rate = Applet::TriggerOutputFrequency;
         for (bound, text) in [(Bound::Min, "0.03"), (Bound::Max, "1500.5")] {
-            sim.state().bounds.insert((rate, bound), text.into());
+            sim.state().bounds.insert((rate, bound), Ok(text.into()));
         }
         assert_eq!(
             board.limits(2, WIDTH),
@@ -968,6 +970,53 @@ mod tests {
                 min: 0.03,
                 max: 1500.5,
                 increment: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_step_that_is_not_a_number_is_an_error() {
+        let (sim, board) = board();
+        let width = Applet::PulseGeneratorWidth;
+        let state = |bound, text: &str| {
+            let text = Ok(text.into());
+            sim.state().bounds.insert((width, bound), text);
+        };
+        state(Bound::Min, "0.0032");
+        state(Bound::Max, "68000000");
+        let increment = || {
+            let limits = board.limits(2, PULSE_GENERATOR_WIDTH);
+            limits.map(|limits| limits.increment)
+        };
+        assert_eq!(increment(), Ok(None));
+        state(Bound::Step, "0.0032");
+        assert_eq!(increment(), Ok(Some(0.0032)));
+        state(Bound::Step, "0");
+        assert_eq!(increment(), Ok(None));
+        for (text, value) in [
+            ("broken", Value::Text("broken".into())),
+            ("", Value::Text("".into())),
+            ("inf", Value::Float(f64::INFINITY)),
+        ] {
+            state(Bound::Step, text);
+            assert_eq!(
+                increment(),
+                Err(Error::UnexpectedValue {
+                    channel: 2,
+                    parameter: "TriggerPulseFormGenerator0Width",
+                    value,
+                })
+            );
+        }
+        let unusable = fault(Operation::ReadLimits, Library::Fglib5, 0);
+        let step = (width, Bound::Step);
+        sim.state().bounds.insert(step, Err(unusable.clone()));
+        assert_eq!(
+            increment(),
+            Err(Error::Unreadable {
+                channel: 2,
+                parameter: "TriggerPulseFormGenerator0Width",
+                fault: unusable,
             })
         );
     }
