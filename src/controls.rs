@@ -362,7 +362,7 @@ fn unexpected<T: Codec>(channel: &Channel, spec: &Spec, raw: &Raw, driver: &dyn 
 mod tests {
     use super::*;
     use crate::Operation;
-    use crate::driver::simulated::{Simulated, camera, fault};
+    use crate::driver::simulated::{Simulated, camera, fault, summary};
     use crate::parameter::*;
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
@@ -714,6 +714,25 @@ mod tests {
             register,
             sim.code(Symbol::TriggerState(TriggerState::SyncStop))
         );
+    }
+
+    #[test]
+    fn an_output_whose_write_or_readback_failed_is_still_grounded() {
+        for failing in [Operation::WriteParameter, Operation::ReadParameter] {
+            let (sim, board) = board();
+            sim.fail_parameter(failing, 2, "FrontOutput1", -2070);
+            board
+                .write(2, FRONT_OUTPUT_1, FrontOutput::FrontInput1)
+                .unwrap_err();
+            sim.heal();
+            sim.take_steps();
+            board.close().unwrap();
+            let grounded = "write a parameter 2: FrontOutput1 FrontOutput(Ground)";
+            let steps = summary(&sim.take_steps());
+            assert!(steps.iter().any(|step| step == grounded), "{failing}");
+            let ground = sim.code(Symbol::FrontOutput(FrontOutput::Ground));
+            assert_eq!(sim.state().words[&(0, Applet::FrontOutput1)], ground);
+        }
     }
 
     #[test]
