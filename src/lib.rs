@@ -10,8 +10,8 @@
 //! that images were exposed together.
 //!
 //! All methods take `&self`, so threads can share a board. Camera settings and writes
-//! wait for each other per channel. Applet readings such as counters and front inputs
-//! never wait.
+//! wait for each other per channel, and writes to a front output only for each other.
+//! Applet readings such as counters and front inputs never wait.
 //!
 //! The vendor library is linked only with the `sdk` feature. Without it the crate
 //! builds anywhere and [`Board::open`] returns [`Error::BuiltWithoutSdk`].

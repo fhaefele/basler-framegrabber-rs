@@ -25,7 +25,7 @@ pub struct Camera {
 /// One connected camera with its DMA channel.
 ///
 /// Take `control` before `stream`. Only `stream` is held while an image is copied, so
-/// that a trigger or an output can be switched meanwhile.
+/// that a trigger can be switched meanwhile.
 pub(crate) struct Channel {
     pub camera: Camera,
     pub handle: CameraHandle,
@@ -41,8 +41,6 @@ pub(crate) struct Channel {
 pub(crate) struct Control {
     /// The trigger system may be running.
     pub triggers: bool,
-    /// Front outputs 0 and 1 may carry a signal.
-    pub outputs: [bool; 2],
     /// The event for missing camera responses while the driver may still have its
     /// callback, or 0. Tells what to remove, not whether counting works.
     pub registered_event: u64,
@@ -63,6 +61,10 @@ pub struct Board {
     grabber: Option<Grabber>,
     camera_control: Option<CameraControl>,
     channels: Vec<Channel>,
+    /// Whether this board wrote front output 0 and 1. The board has one register for
+    /// each, which every channel reaches, so this lock is held while one is written and
+    /// read back. It is never held together with a lock of a channel.
+    pub(crate) front_outputs: Mutex<[bool; 2]>,
     pub serial: String,
     pub model: String,
     /// Version of the Framegrabber SDK.
@@ -100,6 +102,7 @@ impl Board {
             grabber: None,
             camera_control: None,
             channels: vec![],
+            front_outputs: Mutex::default(),
             serial: String::new(),
             model: String::new(),
             version: String::new(),
@@ -211,17 +214,17 @@ impl Board {
                 failures.extend(stopped.err());
             }
         }
-        for channel in &self.channels {
-            let outputs = lock(&channel.control).outputs;
-            for (used, output) in outputs
-                .into_iter()
-                .zip([parameter::FRONT_OUTPUT_0, parameter::FRONT_OUTPUT_1])
-            {
-                if used {
+        if let Some(channel) = self.channels.first() {
+            let mut used = lock(&self.front_outputs);
+            let outputs = [parameter::FRONT_OUTPUT_0, parameter::FRONT_OUTPUT_1];
+            for (used, output) in used.iter_mut().zip(outputs) {
+                if std::mem::take(used) {
                     let grounded = self.store(channel, output, FrontOutput::Ground);
                     failures.extend(grounded.err());
                 }
             }
+        }
+        for channel in &self.channels {
             failures.extend(self.stop_channel(channel));
             failures.extend(self.disable_missed_events(channel));
         }
@@ -562,12 +565,12 @@ mod tests {
             [
                 "write a parameter 1: TriggerState TriggerState(SyncStop)",
                 "write a parameter 0: TriggerState TriggerState(SyncStop)",
+                "write a parameter 1: FrontOutput1 FrontOutput(Ground)",
                 "stop the camera 1",
                 "stop DMA 1",
                 "free DMA buffers",
                 "disable an event",
                 "remove an event",
-                "write a parameter 0: FrontOutput1 FrontOutput(Ground)",
                 "stop the camera 0",
                 "stop DMA 0",
                 "free DMA buffers",

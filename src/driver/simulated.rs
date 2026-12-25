@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::num::NonZero;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 const GRABBER: usize = 1;
 const CONTROL: usize = 2;
@@ -68,6 +69,8 @@ pub struct State {
     /// Values that a device keeps whatever is written, by channel and parameter.
     pub stuck: HashMap<(u32, String), Raw>,
     pub events_exist: bool,
+    /// How long reading an applet parameter takes.
+    pub read_delay: Duration,
     /// Symbols in the order of their codes.
     symbols: Vec<Symbol>,
     faults: Vec<InjectedFault>,
@@ -109,6 +112,14 @@ pub struct Metadata {
 
 fn address(id: usize) -> NonNull<c_void> {
     NonNull::without_provenance(NonZero::new(id).expect("identifiers start at 1"))
+}
+
+/// Where an applet parameter is stored. The front connectors exist once per board.
+fn register(channel: u32, parameter: Applet) -> (u32, Applet) {
+    match parameter {
+        Applet::FrontOutput0 | Applet::FrontOutput1 | Applet::FrontInputs => (0, parameter),
+        _ => (channel, parameter),
+    }
 }
 
 fn library(operation: Operation) -> Library {
@@ -186,6 +197,7 @@ impl Simulated {
                 xml: b"<camera/>\0\0".to_vec(),
                 stuck: HashMap::new(),
                 events_exist: true,
+                read_delay: Duration::ZERO,
                 symbols: vec![],
                 faults: vec![],
                 steps: vec![],
@@ -597,18 +609,24 @@ impl Driver for Simulated {
     }
 
     fn word(&self, _: &Grabber, channel: u32, parameter: Applet) -> Call<u32> {
+        let delay = self.state().read_delay;
+        std::thread::sleep(delay);
         let name = format!("{parameter:?}");
         let state = self.grabber_call(Operation::ReadParameter, channel, &*name)?;
         if let Some(Raw::Word(stuck)) = state.stuck.get(&(channel, name)) {
             return Ok(*stuck);
         }
-        Ok(state.words.get(&(channel, parameter)).copied().unwrap_or(0))
+        Ok(state
+            .words
+            .get(&register(channel, parameter))
+            .copied()
+            .unwrap_or(0))
     }
     fn set_word(&self, _: &Grabber, channel: u32, parameter: Applet, value: u32) -> Call<()> {
         let detail = format!("{parameter:?} {}", self.state().meaning(value));
         self.grabber_call(Operation::WriteParameter, channel, detail)?
             .words
-            .insert((channel, parameter), value);
+            .insert(register(channel, parameter), value);
         Ok(())
     }
     fn real(&self, _: &Grabber, channel: u32, parameter: Applet) -> Call<f64> {

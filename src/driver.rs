@@ -1,10 +1,13 @@
 //! The boundary to the vendor library.
 //!
 //! Each [`Driver`] method performs one SDK operation and adds nothing but the vendor's
-//! text to a failure, so every decision stays on the tested side. Methods take `&self` because
-//! the vendor states that the API may be used from several threads as long as no two of
-//! them control the same feature or DMA channel. [`Board`](crate::Board) keeps that rule
-//! with one lock per channel.
+//! text to a failure, so every decision stays on the tested side.
+//!
+//! Methods take `&self` because the vendor states that the API may be used from several
+//! threads as long as no two of them control the same feature or DMA channel.
+//! [`Board`](crate::Board) keeps that rule. Settings of a camera or an applet channel are
+//! written under the lock of that channel, its images are handled under a second one, and
+//! the front outputs, which belong to the whole board, have their own.
 
 use crate::Counter;
 use crate::error::Fault;

@@ -22,6 +22,15 @@ impl Source {
     fn is_camera(self) -> bool {
         !matches!(self, Self::AppletWord(_) | Self::AppletFloat(_))
     }
+
+    /// The number of the front output that this parameter switches.
+    fn front_output(self) -> Option<usize> {
+        match self {
+            Self::AppletWord(Applet::FrontOutput0) => Some(0),
+            Self::AppletWord(Applet::FrontOutput1) => Some(1),
+            _ => None,
+        }
+    }
 }
 
 impl Board {
@@ -51,6 +60,11 @@ impl Board {
         value: impl Into<T>,
     ) -> Result<T> {
         let channel = self.channel(channel)?;
+        if let Some(output) = parameter.spec.source.front_output() {
+            let mut used = lock(&self.front_outputs);
+            used[output] = true;
+            return self.store(channel, parameter, value.into());
+        }
         let mut control = lock(&channel.control);
         if !parameter.spec.live && lock(&channel.stream).is_some() {
             return Err(Error::Acquiring {
@@ -68,11 +82,6 @@ impl Board {
         // Remember what to undo before the write, because a failed write may still
         // have an effect.
         control.triggers |= activates;
-        match parameter.spec.source {
-            Source::AppletWord(Applet::FrontOutput0) => control.outputs[0] = true,
-            Source::AppletWord(Applet::FrontOutput1) => control.outputs[1] = true,
-            _ => {}
-        }
         let applied = self.store(channel, parameter, value)?;
         if is_trigger {
             control.triggers = activates;
@@ -350,7 +359,8 @@ mod tests {
     use crate::Operation;
     use crate::driver::simulated::{Simulated, camera, fault};
     use crate::parameter::*;
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
 
     /// One camera on channel 2 and connector 3.
     fn board() -> (Arc<Simulated>, Board) {
@@ -576,6 +586,37 @@ mod tests {
             register,
             sim.code(Symbol::TriggerState(TriggerState::SyncStop))
         );
+    }
+
+    #[test]
+    fn threads_can_switch_an_output_through_different_channels() {
+        let sim = Simulated::new(vec![camera("cam-x", 2, 3), camera("cam-y", 0, 1)]);
+        let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+        // Leaves time for the other thread between a write and its readback.
+        sim.state().read_delay = Duration::from_micros(300);
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (channel, output) in [(2, FrontOutput::FrontInput1), (0, FrontOutput::Ground)] {
+                let (board, start) = (&board, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..20 {
+                        assert_eq!(board.write(channel, FRONT_OUTPUT_1, output), Ok(output));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_front_output_does_not_wait_for_a_busy_channel() {
+        let (_sim, board) = board();
+        let channel = board.channel(2).unwrap();
+        let _control = lock(&channel.control);
+        let _stream = lock(&channel.stream);
+        board
+            .write(2, FRONT_OUTPUT_1, FrontOutput::FrontInput1)
+            .unwrap();
     }
 
     #[test]

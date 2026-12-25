@@ -155,8 +155,7 @@ pub const TRIGGER_OUT_STATISTICS_SOURCE: Parameter<StatisticsSource> = Parameter
 pub const OVERFLOW_EVENT_SELECT: Parameter<OverflowEvents> =
     Parameter::new("OverflowEventSelect", AppletWord(Applet::OverflowEvents));
 /// Signal on front output 0. The board has one such output, whichever channel is
-/// used to set it, so use the same channel everywhere. Can be written while images
-/// arrive.
+/// used to set it. Can be written while images arrive.
 pub const FRONT_OUTPUT_0: Parameter<FrontOutput> = Parameter::new(
     "TriggerOutSelectFrontGPO0",
     AppletWord(Applet::FrontOutput0),
