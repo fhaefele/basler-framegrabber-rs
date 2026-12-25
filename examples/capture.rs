@@ -113,11 +113,28 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Ok(())
     })();
+    // Print what fails here, so that it cannot hide why the run ended.
+    let mut clean = true;
+    let mut finish = |step: &str, result: basler_framegrabber::Result<()>| {
+        if let Err(error) = result {
+            eprintln!("{step}: {error}");
+            clean = false;
+        }
+    };
     for (&ch, mode) in channels.iter().zip(original) {
-        b.write(ch, TRIGGER_STATE, TriggerState::SyncStop)?;
-        b.stop(ch)?;
-        b.write(ch, TRIGGER_MODE, mode)?;
+        let stopped = b.write(ch, TRIGGER_STATE, TriggerState::SyncStop);
+        finish("stop triggers", stopped.map(drop));
+        finish("stop acquisition", b.stop(ch));
+        finish(
+            "restore trigger mode",
+            b.write(ch, TRIGGER_MODE, mode).map(drop),
+        );
     }
-    b.close()?;
-    run
+    finish("close", b.close());
+    run?;
+    if clean {
+        Ok(())
+    } else {
+        Err("cleanup failed".into())
+    }
 }
