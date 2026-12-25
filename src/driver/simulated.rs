@@ -123,6 +123,7 @@ fn register(channel: u32, parameter: Applet) -> (u32, Applet) {
     }
 }
 
+/// Which library the vendor's driver uses for a call that concerns no camera feature.
 fn library(operation: Operation) -> Library {
     match operation {
         Operation::InitializeCameraControl
@@ -139,13 +140,17 @@ fn library(operation: Operation) -> Library {
     }
 }
 
-pub fn fault(operation: Operation, code: i32) -> Fault {
+pub fn fault(operation: Operation, library: Library, code: i32) -> Fault {
     Fault {
         operation,
-        library: library(operation),
+        library,
         code,
         message: ERROR_TEXT.into(),
     }
+}
+
+fn camera_fault(operation: Operation, code: i32) -> Fault {
+    fault(operation, Library::SisoGenicam, code)
 }
 
 /// A camera with an image of 4 x 2 pixels.
@@ -342,10 +347,20 @@ impl Simulated {
         self.ownership.give_back();
     }
 
-    /// Records a call and lets it fail if requested.
     fn call(
         &self,
         operation: Operation,
+        channel: Option<u32>,
+        detail: impl Into<String>,
+    ) -> Call<MutexGuard<'_, State>> {
+        self.library_call(operation, library(operation), channel, detail)
+    }
+
+    /// Records a call and lets it fail if requested.
+    fn library_call(
+        &self,
+        operation: Operation,
+        library: Library,
         channel: Option<u32>,
         detail: impl Into<String>,
     ) -> Call<MutexGuard<'_, State>> {
@@ -363,7 +378,7 @@ impl Simulated {
                 && (injected.name.is_empty() || injected.name == name)
         });
         match injected {
-            Some(injected) => Err(fault(operation, injected.code)),
+            Some(injected) => Err(fault(operation, library, injected.code)),
             None => Ok(state),
         }
     }
@@ -389,7 +404,8 @@ impl Simulated {
     ) -> Call<(MutexGuard<'_, State>, usize)> {
         let position = camera.0.addr().get() - FIRST_CAMERA;
         let channel = self.state().cameras[position].channel;
-        let mut state = self.call(operation, Some(channel), detail)?;
+        let library = Library::SisoGenicam;
+        let mut state = self.library_call(operation, library, Some(channel), detail)?;
         let open = state.control;
         state.require(open, operation, "camera control is closed");
         Ok((state, position))
@@ -402,7 +418,7 @@ impl Simulated {
         stuck
             .or_else(|| camera.features.get(name))
             .cloned()
-            .ok_or_else(|| fault(Operation::ReadParameter, -1102))
+            .ok_or_else(|| camera_fault(Operation::ReadParameter, -1102))
     }
 
     fn set_feature(&self, camera: &CameraHandle, name: &str, value: Raw) -> Call<()> {
@@ -413,7 +429,7 @@ impl Simulated {
                 *feature = value;
                 Ok(())
             }
-            None => Err(fault(Operation::WriteParameter, -1102)),
+            None => Err(camera_fault(Operation::WriteParameter, -1102)),
         }
     }
 
@@ -429,7 +445,7 @@ impl Simulated {
             Some(ring) => act(ring),
             None => {
                 state.require(false, operation, "the buffers are gone");
-                Err(fault(operation, -2060))
+                Err(fault(operation, Library::Fglib5, -2060))
             }
         }
     }
@@ -465,7 +481,7 @@ impl State {
 }
 
 fn number<T: Copy + Debug>(raw: Raw, pick: impl FnOnce(&Raw) -> Option<T>) -> Call<T> {
-    pick(&raw).ok_or_else(|| fault(Operation::ReadParameter, -1990))
+    pick(&raw).ok_or_else(|| camera_fault(Operation::ReadParameter, -1990))
 }
 
 impl Driver for Simulated {
@@ -638,7 +654,7 @@ impl Driver for Simulated {
     fn enumeration(&self, camera: &CameraHandle, name: &str) -> Call<String> {
         match self.feature(camera, name)? {
             Raw::Text(v) => Ok(v),
-            _ => Err(fault(Operation::ReadParameter, -1990)),
+            _ => Err(camera_fault(Operation::ReadParameter, -1990)),
         }
     }
     fn set_enumeration(&self, camera: &CameraHandle, name: &str, value: &str) -> Call<()> {
@@ -700,7 +716,7 @@ impl Driver for Simulated {
         let operation = Operation::ReadLimits;
         let state = self.grabber_call(operation, channel, format!("{parameter:?}"))?;
         let text = state.bounds.get(&(parameter, bound)).cloned();
-        text.ok_or_else(|| fault(operation, -2070))
+        text.ok_or_else(|| fault(operation, Library::Fglib5, -2070))
     }
     fn clock_frequency(&self, _: &Grabber, channel: u32) -> Call<u64> {
         Ok(self.grabber_call(Operation::ReadClock, channel, "")?.clock)
@@ -751,7 +767,7 @@ impl Driver for Simulated {
         let operation = Operation::StopDma;
         self.ring_call(operation, Some(channel), buffers, |ring| {
             if ring.channel.take().is_none() {
-                return Err(fault(operation, TRANSFER_NOT_ACTIVE));
+                return Err(fault(operation, Library::Fglib5, TRANSFER_NOT_ACTIVE));
             }
             Ok(())
         })
@@ -768,7 +784,7 @@ impl Driver for Simulated {
         let operation = Operation::TakeImage;
         self.ring_call(operation, Some(channel), buffers, |ring| {
             let position = ring.waiting.pop_front();
-            let position = position.ok_or_else(|| fault(operation, -2120))?;
+            let position = position.ok_or_else(|| fault(operation, Library::Fglib5, -2120))?;
             ring.images[position].taken = true;
             Ok(position as i64 + 1)
         })
@@ -863,7 +879,11 @@ mod tests {
         let sim = Simulated::new(vec![]);
         let grabber = sim.open_grabber().unwrap();
         let buffers = sim.allocate_buffers(&grabber, 8, 2).unwrap();
-        let not_active = Err(fault(Operation::StopDma, TRANSFER_NOT_ACTIVE));
+        let not_active = Err(fault(
+            Operation::StopDma,
+            Library::Fglib5,
+            TRANSFER_NOT_ACTIVE,
+        ));
         assert_eq!(sim.stop_dma(&grabber, 1, &buffers), not_active);
         sim.start_dma(&grabber, 1, &buffers).unwrap();
         assert_eq!(sim.stop_dma(&grabber, 1, &buffers), Ok(()));

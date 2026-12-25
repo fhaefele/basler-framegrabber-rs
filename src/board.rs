@@ -329,7 +329,7 @@ mod tests {
     use super::*;
     use crate::driver::simulated::{Simulated, SimulatedCamera, State, camera, fault, summary};
     use crate::parameter::{FRONT_OUTPUT_1, TRIGGER_STATE};
-    use crate::{Fault, Operation};
+    use crate::{Fault, Library, Operation};
 
     fn pair() -> Vec<SimulatedCamera> {
         // The channel follows neither the connector nor the order of discovery.
@@ -488,17 +488,17 @@ mod tests {
 
     #[test]
     fn every_failing_step_of_open_is_reported_and_releases_the_rest() {
-        for operation in [
-            Operation::InitializeLibraries,
-            Operation::ReadVersion,
-            Operation::ReadBoardInformation,
-            Operation::FindApplet,
-            Operation::OpenGrabber,
-            Operation::InitializeCameraControl,
-            Operation::ScanPorts,
-            Operation::CountCameras,
-            Operation::GetCamera,
-            Operation::IdentifyCamera,
+        for (operation, library) in [
+            (Operation::InitializeLibraries, Library::Fglib5),
+            (Operation::ReadVersion, Library::Fglib5),
+            (Operation::ReadBoardInformation, Library::Fglib5),
+            (Operation::FindApplet, Library::Fglib5),
+            (Operation::OpenGrabber, Library::Fglib5),
+            (Operation::InitializeCameraControl, Library::SisoGenicam),
+            (Operation::ScanPorts, Library::SisoGenicam),
+            (Operation::CountCameras, Library::SisoGenicam),
+            (Operation::GetCamera, Library::SisoGenicam),
+            (Operation::IdentifyCamera, Library::SisoGenicam),
         ] {
             let sim = Simulated::new(pair());
             sim.fail(operation, None, -77);
@@ -506,7 +506,7 @@ mod tests {
                 open_error(&sim, &[]),
                 Error::Driver {
                     channel: None,
-                    fault: fault(operation, -77),
+                    fault: fault(operation, library, -77),
                 }
             );
             sim.assert_released();
@@ -521,7 +521,7 @@ mod tests {
             open_error(&sim, &[]),
             Error::Driver {
                 channel: Some(0),
-                fault: fault(Operation::ConnectCamera, -1207),
+                fault: fault(Operation::ConnectCamera, Library::SisoGenicam, -1207),
             }
         );
         sim.assert_released();
@@ -532,15 +532,19 @@ mod tests {
         let sim = Simulated::new(pair());
         sim.fail(Operation::ScanPorts, None, -1015);
         sim.fail(Operation::FreeGrabber, None, -28);
-        let on_board = |operation, code| Error::Driver {
+        let on_board = |operation, library, code| Error::Driver {
             channel: None,
-            fault: fault(operation, code),
+            fault: fault(operation, library, code),
         };
         assert_eq!(
             open_error(&sim, &[]),
             Error::Cleanup {
-                cause: Some(Box::new(on_board(Operation::ScanPorts, -1015))),
-                failures: vec![on_board(Operation::FreeGrabber, -28)],
+                cause: Some(Box::new(on_board(
+                    Operation::ScanPorts,
+                    Library::SisoGenicam,
+                    -1015
+                ))),
+                failures: vec![on_board(Operation::FreeGrabber, Library::Fglib5, -28)],
             }
         );
     }

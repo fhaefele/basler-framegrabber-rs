@@ -326,10 +326,10 @@ fn unpack(source: &[u8], target: &mut [u8], format: PixelFormat) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Operation;
     use crate::driver::simulated::{Metadata, Simulated, camera, fault, summary};
     use crate::error::Value;
     use crate::parameter::{HEIGHT, PIXEL_FORMAT, Raw, TRIGGER_STATE};
+    use crate::{Library, Operation};
     use std::sync::Arc;
 
     const BUFFERS: u32 = 3;
@@ -349,10 +349,10 @@ mod tests {
         (sim, board)
     }
 
-    fn on_channel(operation: Operation, code: i32) -> Error {
+    fn on_channel(operation: Operation, library: Library, code: i32) -> Error {
         Error::Driver {
             channel: Some(1),
-            fault: fault(operation, code),
+            fault: fault(operation, library, code),
         }
     }
 
@@ -467,10 +467,10 @@ mod tests {
 
     #[test]
     fn a_stop_undoes_a_start_that_failed_at_any_step() {
-        for operation in [
-            Operation::AllocateBuffers,
-            Operation::StartDma,
-            Operation::StartCamera,
+        for (operation, library) in [
+            (Operation::AllocateBuffers, Library::Fglib5),
+            (Operation::StartDma, Library::Fglib5),
+            (Operation::StartCamera, Library::SisoGenicam),
         ] {
             let (sim, board) = board();
             sim.fail(operation, None, -2040);
@@ -479,7 +479,7 @@ mod tests {
                 board.start(1, BUFFERS),
                 Err(Error::Driver {
                     channel,
-                    fault: fault(operation, -2040),
+                    fault: fault(operation, library, -2040),
                 })
             );
             assert_eq!(
@@ -496,9 +496,13 @@ mod tests {
 
     #[test]
     fn a_stop_tries_both_sides_and_can_be_repeated() {
-        for (failing, other) in [
-            (Operation::StopCamera, Operation::StopDma),
-            (Operation::StopDma, Operation::StopCamera),
+        for (failing, library, other) in [
+            (
+                Operation::StopCamera,
+                Library::SisoGenicam,
+                Operation::StopDma,
+            ),
+            (Operation::StopDma, Library::Fglib5, Operation::StopCamera),
         ] {
             let (sim, board) = running_board();
             sim.fail(failing, 1, -2042);
@@ -507,7 +511,7 @@ mod tests {
                 board.stop(1),
                 Err(Error::Cleanup {
                     cause: None,
-                    failures: vec![on_channel(failing, -2042)],
+                    failures: vec![on_channel(failing, library, -2042)],
                 })
             );
             let steps = sim.take_steps();
@@ -542,7 +546,7 @@ mod tests {
             board.stop(1),
             Err(Error::Cleanup {
                 cause: None,
-                failures: vec![on_channel(Operation::FreeBuffers, -2100)],
+                failures: vec![on_channel(Operation::FreeBuffers, Library::Fglib5, -2100)],
             })
         );
         sim.heal();
@@ -632,7 +636,7 @@ mod tests {
 
     #[test]
     fn a_buffer_that_was_not_returned_reports_what_became_of_its_image() {
-        let returned = fault(Operation::ReturnBuffer, -9);
+        let returned = fault(Operation::ReturnBuffer, Library::Fglib5, -9);
 
         let (sim, board) = running_board();
         sim.fail(Operation::ReturnBuffer, 1, -9);
@@ -660,7 +664,11 @@ mod tests {
             board.try_copy(1, &mut out),
             Err(Error::BufferNotReturned {
                 channel: 1,
-                delivery: Err(Box::new(on_channel(Operation::LocateImage, -10))),
+                delivery: Err(Box::new(on_channel(
+                    Operation::LocateImage,
+                    Library::Fglib5,
+                    -10
+                ))),
                 fault: returned,
             })
         );
@@ -679,7 +687,7 @@ mod tests {
             sim.fail(operation, 1, -2030);
             assert_eq!(
                 board.try_copy(1, &mut [0; 8]),
-                Err(on_channel(operation, -2030))
+                Err(on_channel(operation, Library::Fglib5, -2030))
             );
         }
     }

@@ -73,8 +73,8 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Operation;
     use crate::driver::simulated::{Simulated, camera, fault, summary};
+    use crate::{Library, Operation};
     use std::sync::Arc;
 
     fn board() -> (Arc<Simulated>, Board) {
@@ -127,11 +127,11 @@ mod tests {
         let (sim, board) = board();
         let enable = Error::Driver {
             channel: Some(1),
-            fault: fault(Operation::EnableEvent, -5),
+            fault: fault(Operation::EnableEvent, Library::Fglib5, -5),
         };
         let remove = Error::Driver {
             channel: Some(1),
-            fault: fault(Operation::RemoveEvent, -6),
+            fault: fault(Operation::RemoveEvent, Library::Fglib5, -6),
         };
         sim.fail(Operation::EnableEvent, None, -5);
         assert_eq!(board.enable_missed_events(1), Err(enable.clone()));
@@ -184,7 +184,7 @@ mod tests {
                 cause: None,
                 failures: vec![Error::Driver {
                     channel: Some(1),
-                    fault: fault(Operation::RemoveEvent, -6),
+                    fault: fault(Operation::RemoveEvent, Library::Fglib5, -6),
                 }],
             })
         );

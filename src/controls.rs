@@ -369,9 +369,9 @@ fn unexpected<T: Codec>(channel: &Channel, spec: &Spec, raw: &Raw, driver: &dyn 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Operation;
     use crate::driver::simulated::{Simulated, camera, fault, summary};
     use crate::parameter::*;
+    use crate::{Library, Operation};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, Barrier, mpsc};
     use std::time::Duration;
@@ -585,7 +585,7 @@ mod tests {
                 channel: 2,
                 parameter: "Gain",
                 requested: Value::Float(99.),
-                fault: fault(Operation::WriteParameter, -1009),
+                fault: fault(Operation::WriteParameter, Library::SisoGenicam, -1009),
             })
         );
         sim.heal();
@@ -595,9 +595,31 @@ mod tests {
             Err(Error::Unreadable {
                 channel: 2,
                 parameter: "Gain",
-                fault: fault(Operation::ReadParameter, -1015),
+                fault: fault(Operation::ReadParameter, Library::SisoGenicam, -1015),
             })
         );
+    }
+
+    #[test]
+    fn a_fault_names_the_library_that_was_called() {
+        let (sim, board) = board();
+        let library = |error: Option<Error>| match error {
+            Some(Error::Rejected { fault, .. } | Error::Unreadable { fault, .. }) => fault.library,
+            other => panic!("no fault: {other:?}"),
+        };
+        for operation in [Operation::WriteParameter, Operation::ReadParameter] {
+            sim.fail(operation, 2, -1);
+            let camera = board.write(2, GAIN, 6.).err();
+            assert_eq!(library(camera), Library::SisoGenicam);
+            let applet = board.write(2, TRIGGER_OUTPUT_FREQUENCY, 6.).err();
+            assert_eq!(library(applet), Library::Fglib5);
+            sim.heal();
+        }
+        sim.fail(Operation::ReadLimits, 2, -1);
+        let camera = board.limits(2, WIDTH).err();
+        assert_eq!(library(camera), Library::SisoGenicam);
+        let applet = board.limits(2, TRIGGER_OUTPUT_FREQUENCY).err();
+        assert_eq!(library(applet), Library::Fglib5);
     }
 
     #[test]
@@ -731,7 +753,7 @@ mod tests {
             Err(Error::Unreadable {
                 channel: 2,
                 parameter: "AcquisitionFrameRateEnable",
-                fault: fault(Operation::ReadParameter, -1102),
+                fault: fault(Operation::ReadParameter, Library::SisoGenicam, -1102),
             })
         );
     }
