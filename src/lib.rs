@@ -313,13 +313,16 @@ impl Board {
                 errors.push(e)
             }
         };
-        for cam in self.cameras().cloned().collect::<Vec<_>>() {
-            let ch = cam.dma;
-            let d = self.device(ch)?;
-            let routed = d.routed;
-            if d.active {
+        // The shared generator can belong to any DMA channel. Stop every
+        // generator before retiring even the first follower's buffers.
+        let channels: Vec<_> = self.cameras().map(|cam| cam.dma).collect();
+        for &ch in &channels {
+            if self.device(ch)?.active {
                 attempt(self.write(ch, "TriggerState", Value::Enum("SyncStop".into())))
             }
+        }
+        for ch in channels {
+            let routed = self.device(ch)?.routed;
             for (i, key) in ["TriggerOutSelectFrontGPO0", "TriggerOutSelectFrontGPO1"]
                 .iter()
                 .enumerate()
