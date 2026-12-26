@@ -206,7 +206,8 @@ pub const TRIGGER_OUT_STATISTICS_SOURCE: Parameter<StatisticsSource> = Parameter
 pub const OVERFLOW_EVENT_SELECT: Parameter<OverflowEvents> =
     Parameter::new("OverflowEventSelect", AppletWord(Applet::OverflowEvents));
 /// Signal on front output 0. The board has one such output, whichever channel is
-/// used to set it. Can be written while images arrive.
+/// used to set it, with or without a camera. Can be written while images arrive.
+/// [`Board::open`](crate::Board::open) sets it to ground.
 pub const FRONT_OUTPUT_0: Parameter<FrontOutput> = Parameter::new(
     "TriggerOutSelectFrontGPO0",
     AppletWord(Applet::FrontOutput0),

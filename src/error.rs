@@ -163,6 +163,25 @@ pub enum Error {
     },
 }
 
+/// Why [`Board::open`](crate::Board::open) failed, and what it did to the outputs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenFailure {
+    pub error: Error,
+    /// The front outputs after everything was given back.
+    pub outputs: OutputState,
+}
+
+/// What is known about the levels of both front outputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputState {
+    /// This call did not get as far as the board, so they are as they were before.
+    Untouched,
+    /// Both were set to ground, which was read back.
+    Grounded,
+    /// Opening reset them, and at least one could not be set to ground.
+    Unknown,
+}
+
 /// A failed SDK call as the vendor library reported it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fault {
@@ -285,8 +304,36 @@ impl Error {
     }
 }
 
+/// For what failed before the board was touched.
+impl From<Error> for OpenFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            outputs: OutputState::Untouched,
+        }
+    }
+}
+
+impl From<OpenFailure> for Error {
+    fn from(failure: OpenFailure) -> Self {
+        failure.error
+    }
+}
+
 impl std::error::Error for Error {}
+impl std::error::Error for OpenFailure {}
 impl std::error::Error for Fault {}
+
+impl fmt::Display for OpenFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let outputs = match self.outputs {
+            OutputState::Untouched => "were not touched",
+            OutputState::Grounded => "are at ground",
+            OutputState::Unknown => "may be at any level",
+        };
+        write!(f, "{} (the front outputs {outputs})", self.error)
+    }
+}
 
 impl fmt::Display for Library {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

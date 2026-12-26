@@ -30,8 +30,10 @@
 //!   driver. Run this crate in a helper process and keep the device open in another
 //!   one, without using it, from before the helper starts until about a second after it
 //!   has ended.
-//! - A trigger generator keeps running after its process was killed, until a process opens
-//!   the board again. Opening stops it.
+//! - A trigger generator keeps running after its process was killed, and the front outputs
+//!   keep their signal, until a process opens the board again. Opening stops the generators
+//!   at once. It also connects both outputs to a stopped generator, whose level is probably
+//!   high, until [`Board::open`] sets them to ground directly afterwards.
 //!
 //! An expiring `FG_TIMEOUT` can hang the whole machine with driver 5.6.0. This crate turns
 //! it off before every start and refuses to start if it stays on. No other value can be
@@ -69,7 +71,8 @@
 //! # Examples
 //!
 //! Both need the board to themselves. `inspect` prints settings, their ranges and all
-//! counters, and changes nothing.
+//! counters. It writes no setting itself, but opening the board stops the generators,
+//! resets the applet and sets both front outputs to ground.
 //!
 //! ```sh
 //! cargo run --features sdk --example inspect
@@ -95,7 +98,7 @@ mod stream;
 
 pub use board::{Board, Camera};
 pub use counter::{Count, Counter, CounterWidth};
-pub use error::{Error, Fault, Library, Operation, Result, Value};
+pub use error::{Error, Fault, Library, OpenFailure, Operation, OutputState, Result, Value};
 pub use parameter::{Limits, Parameter};
 pub use stream::{Frame, Image, Wait};
 

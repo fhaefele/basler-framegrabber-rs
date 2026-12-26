@@ -63,7 +63,7 @@ macro_rules! handles {
         //   acquisition of its camera change only under that channel's `control` lock.
         // - The text cache of a camera, whose pointers the next call may invalidate, is
         //   used and copied under the same lock.
-        // - The registers of the front outputs change only under `front_outputs`.
+        // - The registers of the front outputs change only under `not_grounded`.
         // - DMA and the state of its ring are used only under the channel's `stream` lock.
         // - The memory of a taken image is only read, by any thread. The driver writes to
         //   it only after it was returned, and `Board` neither starts DMA again nor frees

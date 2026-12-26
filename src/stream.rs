@@ -1325,7 +1325,10 @@ mod tests {
         assert_eq!(sim.allocated(), 1);
         assert_eq!(sim.state().violations, Vec::<String>::new());
         let reopened = Board::open_with(sim.clone(), None, &[]);
-        assert!(matches!(reopened.err(), Some(Error::BoardUnusable { .. })));
+        assert!(matches!(
+            reopened.err().map(Error::from),
+            Some(Error::BoardUnusable { .. })
+        ));
 
         // A start that succeeds has seen the camera confirm its stop first.
         let (sim, restarted) = board();
@@ -1389,7 +1392,7 @@ mod tests {
         assert_eq!(steps, ["stop DMA 1", "stop the camera 0", "stop DMA 0"]);
         assert_eq!(sim.allocated(), 2);
         let reopened = Board::open_with(sim.clone(), None, &[]);
-        assert_eq!(reopened.err(), Some(unusable));
+        assert_eq!(reopened.err().map(Error::from), Some(unusable));
         assert_eq!(sim.take_steps(), []);
     }
 
@@ -1422,7 +1425,7 @@ mod tests {
                 summary(&sim.take_steps()),
                 [
                     "write a parameter 1: TriggerState TriggerState(SyncStop)",
-                    "write a parameter 1: FrontOutput0 FrontOutput(Ground)",
+                    "write a parameter 0: FrontOutput0 FrontOutput(Ground)",
                     "stop the camera 1",
                     "stop DMA 1",
                     "stop the camera 0",
@@ -1430,7 +1433,7 @@ mod tests {
                 ]
             );
             let reopened = Board::open_with(sim.clone(), None, &[]);
-            assert_eq!(reopened.err(), Some(unusable));
+            assert_eq!(reopened.err().map(Error::from), Some(unusable));
         }
     }
 
@@ -1451,7 +1454,10 @@ mod tests {
             ["stop the camera 1", "stop DMA 1", "free DMA buffers"]
         );
         let reopened = Board::open_with(sim.clone(), None, &[]);
-        assert!(matches!(reopened.err(), Some(Error::BoardUnusable { .. })));
+        assert!(matches!(
+            reopened.err().map(Error::from),
+            Some(Error::BoardUnusable { .. })
+        ));
     }
 
     #[test]
