@@ -3,6 +3,9 @@
 //!
 //! Arguments: `SERIAL_1 SERIAL_2 WIDTH HEIGHT FORMAT EXPOSURE_US RATE_HZ IMAGES`
 //!
+//! Lines that begin with `measurement` are printed for a reader and never end the test.
+//! Nothing says yet which values would be wrong.
+//!
 //! All settings come from the arguments and stay in effect afterwards, but nothing is
 //! saved in the cameras. Opening the board sets both front outputs to ground.
 //!
@@ -24,6 +27,10 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str =
     "arguments: SERIAL_1 SERIAL_2 WIDTH HEIGHT Mono8|Mono10|Mono12 EXPOSURE_US RATE_HZ IMAGES";
+
+/// How much later than expected a wait may end. It checks every 250 µs, and even a busy
+/// computer should not add this much.
+const LATEST_END: Duration = Duration::from_millis(100);
 
 struct Settings {
     setup: Setup,
@@ -178,9 +185,10 @@ impl<'a> Rig<'a> {
         let (begin, processor) = (Instant::now(), processor_time());
         let wait = self.board.wait_image(self.channels[0], begin + limit)?;
         let (elapsed, processor) = (begin.elapsed(), processor_time() - processor);
-        println!("wait without images: {wait:?} after {elapsed:?}, processor time {processor:?}");
-        if !matches!(wait, Wait::TimedOut) || elapsed < limit {
-            return Err("expected the wait to time out".into());
+        println!("wait without images: {wait:?} after {elapsed:?}");
+        println!("measurement: processor time of this wait {processor:?}");
+        if !matches!(wait, Wait::TimedOut) || elapsed < limit || elapsed > limit + LATEST_END {
+            return Err(format!("expected the wait to time out after {limit:?}").into());
         }
         Ok(())
     }
@@ -188,6 +196,7 @@ impl<'a> Rig<'a> {
     /// Holds one image of each camera at a time and copies both at once.
     fn capture(&self, images: u64) -> Outcome<()> {
         let mut pixels = [vec![], vec![]];
+        let mut ticks = [vec![], vec![]];
         let mut delays = [vec![], vec![]];
         let mut copies = [vec![], vec![]];
         let mut frequency = [1.; 2];
@@ -203,6 +212,7 @@ impl<'a> Rig<'a> {
             for (index, channel) in self.channels.into_iter().enumerate() {
                 let image = self.next(channel)?;
                 let received = begin.elapsed().as_secs_f64();
+                ticks[index].push(image.frame().ticks);
                 delays[index].push(received - image.frame().ticks as f64 / frequency[index]);
                 group.push(image);
             }
@@ -234,14 +244,15 @@ impl<'a> Rig<'a> {
             }
         }
         self.generator(TriggerState::SyncStop)?;
+        println!("captured {images} images of each camera");
         println!(
-            "captured {images} images of each camera, processor time for waiting {waiting:?} in {:?}",
+            "measurement: processor time for waiting {waiting:?} in {:?}",
             begin.elapsed()
         );
         for (index, channel) in self.channels.into_iter().enumerate() {
             report_delays(channel, &delays[index], &copies[index]);
         }
-        for channel in self.channels {
+        for (index, channel) in self.channels.into_iter().enumerate() {
             // The generator may send more pulses before it stops.
             let rest = self.drain(channel)?;
             self.account(channel)?;
@@ -249,8 +260,9 @@ impl<'a> Rig<'a> {
             {
                 return Err(format!("DMA {channel}: lost images without an overflow").into());
             }
+            check_times(channel, &ticks[index], frequency[index], self.rate)?;
             println!(
-                "DMA {channel}: missed events {}, missing acknowledgements {:?}",
+                "measurement: DMA {channel}: missed events {}, missing acknowledgements {:?}",
                 self.board.missed_events(channel)?,
                 self.board.counter(channel, Counter::TriggerAcksMissing)?
             );
@@ -350,15 +362,16 @@ impl<'a> Rig<'a> {
             let begin = Instant::now();
             let stopped = board.stop(channel);
             let took = begin.elapsed();
-            println!("DMA {channel}: stop took {took:?}: {stopped:?}");
+            println!("DMA {channel}: stop: {stopped:?}");
+            println!("measurement: DMA {channel}: this stop took {took:?}");
             let (wait, ended) = waiting.join().expect("the waiting thread does not panic");
             (wait, ended, begin, stopped)
         });
         let wait = wait?;
         let delay = ended.saturating_duration_since(begin);
         println!("DMA {channel}: the wait ended {delay:?} after the call: {wait:?}");
-        if !matches!(wait, Wait::Stopped) {
-            return Err("the wait must report the stop".into());
+        if !matches!(wait, Wait::Stopped) || delay > LATEST_END {
+            return Err(format!("the wait must report the stop within {LATEST_END:?}").into());
         }
         Ok(stopped)
     }
@@ -447,7 +460,10 @@ impl<'a> Rig<'a> {
             self.board.stop(first)?;
             let begin = Instant::now();
             self.board.start(first, buffers)?;
-            println!("DMA {first}: start with {kind} took {:?}", begin.elapsed());
+            println!(
+                "measurement: DMA {first}: start with {kind} took {:?}",
+                begin.elapsed()
+            );
 
             let before = self.counted_pulses()?;
             self.send_pulses(u64::from(buffers) + 3)?;
@@ -477,7 +493,7 @@ fn report_delays(channel: u32, delays: &[f64], copies: &[Duration]) {
     let after_fastest = |delay: f64| (delay - sorted[0]) * 1e3;
     let part = |part: f64| after_fastest(sorted[((sorted.len() - 1) as f64 * part) as usize]);
     println!(
-        "DMA {channel}: received later than the fastest image: median {:.3} ms, 99% {:.3} ms, longest {:.3} ms",
+        "measurement: DMA {channel}: received later than the fastest image: median {:.3} ms, 99% {:.3} ms, longest {:.3} ms",
         part(0.5),
         part(0.99),
         part(1.)
@@ -488,11 +504,33 @@ fn report_delays(channel: u32, delays: &[f64], copies: &[Duration]) {
     // An image is also received late if the copy before it took long.
     let before = slowest.checked_sub(1).map(|before| copies[before]);
     println!(
-        "DMA {channel}: slowest image {}, its copy took {:?}, the copy before {before:?}, longest copy {:?}",
+        "measurement: DMA {channel}: slowest image {}, its copy took {:?}, the copy before {before:?}, longest copy {:?}",
         slowest + 1,
         copies[slowest],
         copies.iter().max()
     );
+}
+
+/// Every image must have been transferred after the one before, and all of them in about the
+/// time that the generator needed. The limits are wide, because two clocks are compared and
+/// one image can come late. They find a clock that stands still or has another frequency.
+fn check_times(channel: u32, ticks: &[u64], frequency: f64, rate: f64) -> Outcome<()> {
+    if let Some(wrong) = ticks.windows(2).position(|pair| pair[1] <= pair[0]) {
+        let number = wrong + 2;
+        return Err(format!("DMA {channel}: image {number} is not later than the last").into());
+    }
+    let (Some(first), Some(last)) = (ticks.first(), ticks.last()) else {
+        return Ok(());
+    };
+    let took = (last - first) as f64 / frequency;
+    let expected = (ticks.len() - 1) as f64 / rate;
+    println!(
+        "DMA {channel}: first to last transfer {took:.6} s, for the generator {expected:.6} s"
+    );
+    if (took - expected).abs() > expected / 100. + 1. / rate {
+        return Err(format!("DMA {channel}: the timestamps do not fit the rate").into());
+    }
+    Ok(())
 }
 
 /// Of this thread, from the scheduler of Linux.
