@@ -42,9 +42,11 @@ pub enum Counter {
     ///
     /// A camera that never got the packet sends no image for this pulse. The next image has
     /// the next [`Frame::number`](crate::Frame::number) without a gap, so the numbers of two
-    /// cameras no longer belong to the same pulses, and no other counter shows it. If only
-    /// the acknowledgement was lost, the image should come all the same. To tell the two
-    /// apart, compare the number of images with `PulsesOut`.
+    /// cameras no longer belong to the same pulses.
+    ///
+    /// This count alone does not tell that an image is missing, because it also rose when
+    /// none was. Compare the number of images with `PulsesOut`, and see
+    /// [`Board::missed_events`](crate::Board::missed_events).
     TriggerAcksMissing,
     /// Triggers that the board did not send, because it was still sending the packet of the
     /// one before.
