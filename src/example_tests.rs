@@ -60,6 +60,9 @@ fn with_cameras(
         );
     }
     let sim = Simulated::new(cameras);
+    // This counter begins anew during the first pulses.
+    let missing_acks = (Applet::Counter(Counter::TriggerAcksMissing), 0);
+    sim.state().fields.insert(missing_acks, 9);
     sim.state().xml = br#"<RegisterDescription><Enumeration Name="CxpErrorCounterSelector">
 <EnumEntry Name="Errors"/></Enumeration></RegisterDescription>"#
         .into();
@@ -68,6 +71,7 @@ fn with_cameras(
     // Of the first camera.
     let (mut position, mut late, mut ring, mut starts) = (0, 0, None, 0);
     sim.state().on_trigger = Some(Box::new(move |sim: &Simulated| {
+        sim.state().fields.insert(missing_acks, 1);
         for _ in 0..pulses.pop().unwrap_or(5) {
             sent += 1;
             let count = (1, Applet::Counter(Counter::PulsesOut));
@@ -154,6 +158,10 @@ fn images_are_copied_and_accounted_for() {
     let error = capture(Wrong::Skips, 5).unwrap_err().to_string();
     assert!(
         error.contains("DMA 1: 7 images and 0 lost for 8 pulses"),
+        "{error}"
+    );
+    assert!(
+        error.contains("missing acknowledgements unknown"),
         "{error}"
     );
 }

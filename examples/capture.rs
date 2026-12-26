@@ -201,9 +201,11 @@ impl<'a> Rig<'a> {
     fn hints(&self, channel: u32, since: &Readings) -> Outcome<String> {
         let now = Readings::of(self, channel)?;
         let acks = match (since.missing_acks, now.missing_acks) {
-            (Count::Valid(before), Count::Valid(now)) => now.saturating_sub(before).to_string(),
-            _ => "unknown".into(),
+            (Count::Valid(before), Count::Valid(now)) => now.checked_sub(before),
+            _ => None,
         };
+        // A counter that fell began anew.
+        let acks = acks.map_or("unknown".into(), |acks| acks.to_string());
         let events = if channel == self.channels[0] {
             (now.missed_events - since.missed_events).to_string()
         } else {
