@@ -15,6 +15,7 @@ const CONTROL: usize = 2;
 const FIRST_CAMERA: usize = 16;
 const FIRST_RING: usize = 1024;
 const TRANSFER_NOT_ACTIVE: i32 = -3010;
+const INVALID_PARAMETER: i32 = -2070;
 pub const ERROR_TEXT: &str = "simulated failure";
 
 pub struct Simulated {
@@ -129,13 +130,7 @@ fn library(operation: Operation) -> Library {
         Operation::InitializeCameraControl
         | Operation::ScanPorts
         | Operation::CountCameras
-        | Operation::GetCamera
-        | Operation::IdentifyCamera
-        | Operation::ConnectCamera
-        | Operation::DisconnectCamera
-        | Operation::ReadCameraXml
-        | Operation::StartCamera
-        | Operation::StopCamera => Library::SisoGenicam,
+        | Operation::GetCamera => Library::SisoGenicam,
         _ => Library::Fglib5,
     }
 }
@@ -767,12 +762,20 @@ impl Driver for Simulated {
     }
     fn stop_dma(&self, _: &Grabber, channel: u32, buffers: &Buffers) -> Call<()> {
         let operation = Operation::StopDma;
-        self.ring_call(operation, Some(channel), buffers, |ring| {
-            if ring.channel.take().is_none() {
-                return Err(fault(operation, Library::Fglib5, TRANSFER_NOT_ACTIVE));
+        let foreign = self.ring_call(operation, Some(channel), buffers, |ring| {
+            match ring.channel {
+                None => return Err(fault(operation, Library::Fglib5, TRANSFER_NOT_ACTIVE)),
+                Some(running) if running != channel => return Ok(true),
+                Some(_) => ring.channel = None,
             }
-            Ok(())
-        })
+            Ok(false)
+        })?;
+        if foreign {
+            self.state()
+                .require(false, operation, "the buffers belong to another channel");
+            return Err(fault(operation, Library::Fglib5, INVALID_PARAMETER));
+        }
+        Ok(())
     }
     fn status(&self, _: &Grabber, channel: u32, buffers: &Buffers, status: Status) -> Call<u64> {
         self.ring_call(Operation::ReadStatus, Some(channel), buffers, |ring| {
@@ -890,6 +893,20 @@ mod tests {
         sim.start_dma(&grabber, 1, &buffers).unwrap();
         assert_eq!(sim.stop_dma(&grabber, 1, &buffers), Ok(()));
         assert_eq!(sim.stop_dma(&grabber, 1, &buffers), not_active);
+    }
+
+    #[test]
+    fn dma_cannot_be_stopped_through_another_channel() {
+        let sim = Simulated::new(vec![]);
+        let grabber = sim.open_grabber().unwrap();
+        let buffers = sim.allocate_buffers(&grabber, 8, 2).unwrap();
+        sim.start_dma(&grabber, 1, &buffers).unwrap();
+        assert!(sim.stop_dma(&grabber, 0, &buffers).is_err());
+        assert_eq!(
+            sim.state().violations,
+            ["stop DMA: the buffers belong to another channel"]
+        );
+        assert_eq!(sim.stop_dma(&grabber, 1, &buffers), Ok(()));
     }
 
     #[test]
