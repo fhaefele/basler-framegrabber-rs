@@ -1042,6 +1042,30 @@ mod tests {
     }
 
     #[test]
+    fn the_link_configuration_is_read_as_text() {
+        let (sim, board) = board();
+        // The simulated camera does not know it at first.
+        let missing = board.read(2, LINK_CONFIGURATION_STATUS);
+        assert!(
+            matches!(
+                missing,
+                Err(Error::Unreadable {
+                    channel: 2,
+                    parameter: "CxpLinkConfigurationStatus",
+                    ..
+                })
+            ),
+            "{missing:?}"
+        );
+        let text = "CXP12_X1".to_owned();
+        for camera in &mut sim.state().cameras {
+            let feature = ("CxpLinkConfigurationStatus".into(), Raw::Text(text.clone()));
+            camera.features.extend([feature]);
+        }
+        assert_eq!(board.read(2, LINK_CONFIGURATION_STATUS), Ok(text));
+    }
+
+    #[test]
     fn missing_acknowledgements_are_counted_per_connector() {
         let (sim, board) = board();
         let acks = Applet::Counter(Counter::TriggerAcksMissing);

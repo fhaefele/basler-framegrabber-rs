@@ -41,6 +41,7 @@ fn main() -> Result<()> {
         show_range(&board, channel, TRIGGER_OUTPUT_FREQUENCY);
         show_range(&board, channel, PULSE_GENERATOR_WIDTH);
 
+        show(&board, channel, LINK_CONFIGURATION_STATUS);
         show(&board, channel, PIXEL_FORMAT);
         show(&board, channel, TRIGGER_SOURCE);
         show(&board, channel, TRIGGER_MODE);

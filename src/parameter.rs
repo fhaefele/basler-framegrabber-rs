@@ -146,6 +146,12 @@ pub const RESULTING_ACQUISITION_FRAME_RATE: Parameter<f64, ReadOnly> =
 pub const RESULTING_TRANSFER_FRAME_RATE: Parameter<f64, ReadOnly> =
     Parameter::new("BslResultingTransferFrameRate", CameraFloat);
 
+/// The speed and the number of the links in use, in the camera's own words, because the
+/// vendor does not list the names for each model. A link slower than expected limits the
+/// frame rate.
+pub const LINK_CONFIGURATION_STATUS: Parameter<String, ReadOnly> =
+    Parameter::new("CxpLinkConfigurationStatus", CameraEnumeration);
+
 /// Moves the offsets, so write it before them.
 pub const REVERSE_X: Parameter<bool> = Parameter::new("ReverseX", CameraBoolean);
 /// Moves the offsets, so write it before them.
