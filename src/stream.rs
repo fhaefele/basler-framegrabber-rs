@@ -441,11 +441,12 @@ impl Board {
             }
         }
         let mut failures = self.stop_channel(channel, &mut control);
-        self.add_unusable(&mut failures);
+        failures.extend(self.driver.ownership().usable().err());
         Error::from_failures(failures)
     }
 
-    /// Held images stay readable, but the next start would overwrite them.
+    /// Held images stay readable, but the next start would overwrite them. A failed stop of
+    /// DMA is not among the returned failures, but makes the board unusable.
     pub(crate) fn stop_channel(&self, channel: &Channel, control: &mut Control) -> Vec<Error> {
         let dma = channel.camera.dma;
         let mut failures = vec![];
@@ -468,13 +469,7 @@ impl Board {
                     // After a start it ended by itself, so images may be missing.
                     failures.extend(started.then(|| fault.on(dma)));
                 }
-                Err(fault) => {
-                    let cause = fault.on(dma);
-                    self.driver.ownership().condemn(cause.clone());
-                    failures.push(Error::BoardUnusable {
-                        cause: Box::new(cause),
-                    });
-                }
+                Err(fault) => self.driver.ownership().condemn(fault.on(dma)),
             }
         }
         failures
@@ -528,15 +523,6 @@ impl Board {
             control.camera = Sending::Ended(Instant::now());
         }
         Ok(())
-    }
-
-    /// Completes a list of failures if the board is unusable for another reason.
-    pub(crate) fn add_unusable(&self, failures: &mut Vec<Error>) {
-        if let Err(unusable) = self.driver.ownership().usable()
-            && !failures.contains(&unusable)
-        {
-            failures.push(unusable);
-        }
     }
 
     /// Images discarded since the start because every buffer was occupied. The vendor

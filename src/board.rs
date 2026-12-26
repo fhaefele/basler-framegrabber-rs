@@ -286,14 +286,24 @@ impl Board {
         if std::mem::replace(&mut self.released, true) {
             return vec![];
         }
-        let failures = self.release_all();
+        let mut failures = self.release_all();
+        let ownership = self.driver.ownership();
+        if let Err(unusable) = ownership.usable() {
+            // It was so before these failures. The next open names both.
+            for failure in &failures {
+                ownership.condemn(failure.clone());
+            }
+            failures.push(unusable);
+            return failures;
+        }
         match Error::from_failures(failures.clone()) {
-            Ok(()) => self.driver.ownership().close(),
-            Err(error) => self.driver.ownership().condemn(error),
+            Ok(()) => ownership.close(),
+            Err(error) => ownership.condemn(error),
         }
         failures
     }
 
+    /// Does not mention that the board is unusable.
     fn release_all(&mut self) -> Vec<Error> {
         let mut failures = vec![];
         // Any channel can use the generator of any other. Stop all of them before the
@@ -317,7 +327,6 @@ impl Board {
             // of held images can only come from forgotten ones, which nothing reads.
             failures.extend(unsafe { self.free_buffers(channel, &control, &mut stream) }.err());
         }
-        self.add_unusable(&mut failures);
         let allocated = |channel: &Channel| lock(&channel.stream).is_some();
         if self.driver.ownership().usable().is_err() || self.channels.iter().any(allocated) {
             // The vendor's release frees all buffers without knowing whether DMA has
@@ -971,6 +980,47 @@ mod tests {
             "disconnect the camera 1",
         ] {
             assert!(steps.iter().any(|step| step == expected), "{expected}");
+        }
+    }
+
+    #[test]
+    fn the_next_open_names_every_failure_of_an_unusable_board() {
+        for stopped in [false, true] {
+            let sim = Simulated::new(pair());
+            let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+            for channel in [0, 1] {
+                board.start(channel, 2).unwrap();
+            }
+            sim.fail(Operation::StopDma, None, -2042);
+            sim.fail(Operation::StopCamera, 0, -1015);
+            if stopped {
+                board.stop(1).unwrap_err();
+                board.stop(1).unwrap_err();
+            }
+            drop(board);
+            let Error::BoardUnusable { cause } = open_error(&sim, &[]) else {
+                panic!("the board must stay unusable");
+            };
+            let driver = |channel, operation, library, code| Error::Driver {
+                channel: Some(channel),
+                fault: fault(operation, library, code),
+            };
+            // Each of them once, and the first one as the cause.
+            assert_eq!(
+                *cause,
+                Error::Cleanup {
+                    cause: Some(Box::new(driver(
+                        1,
+                        Operation::StopDma,
+                        Library::Fglib5,
+                        -2042
+                    ))),
+                    failures: vec![
+                        driver(0, Operation::StopDma, Library::Fglib5, -2042),
+                        driver(0, Operation::StopCamera, Library::SisoGenicam, -1015),
+                    ],
+                }
+            );
         }
     }
 

@@ -337,8 +337,11 @@ enum Use {
     Never,
     Open,
     Closed,
-    /// Something that needs the end of the process failed.
-    Unusable(Error),
+    /// Something that needs the end of the process failed, and then perhaps more.
+    Unusable {
+        cause: Error,
+        later: Vec<Error>,
+    },
 }
 
 impl Ownership {
@@ -348,7 +351,7 @@ impl Ownership {
     }
 
     fn state(&self) -> MutexGuard<'_, Use> {
-        // Every change is one assignment.
+        // Every change is one assignment or one more failure.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -362,22 +365,32 @@ impl Ownership {
             }
             Use::Open => Err(Error::BoardInUse),
             Use::Closed => Err(Error::BoardClosed),
-            Use::Unusable(cause) => Err(unusable_board(cause)),
+            Use::Unusable { cause, later } => Err(unusable_board(cause, later)),
         }
     }
 
     pub fn usable(&self) -> crate::Result<()> {
         match &*self.state() {
-            Use::Unusable(cause) => Err(unusable_board(cause)),
+            Use::Unusable { cause, later } => Err(unusable_board(cause, later)),
             Use::Never | Use::Open | Use::Closed => Ok(()),
         }
     }
 
-    /// Makes the board unusable until the process ends. The first cause stays.
-    pub fn condemn(&self, cause: Error) {
-        let mut state = self.state();
-        if !matches!(*state, Use::Unusable(_)) {
-            *state = Use::Unusable(cause);
+    /// Makes the board unusable until the process ends. Keeps every different failure, in
+    /// the order in which they came.
+    pub fn condemn(&self, failure: Error) {
+        match &mut *self.state() {
+            Use::Unusable { cause, later } => {
+                if *cause != failure && !later.contains(&failure) {
+                    later.push(failure);
+                }
+            }
+            state => {
+                *state = Use::Unusable {
+                    cause: failure,
+                    later: vec![],
+                };
+            }
         }
     }
 
@@ -389,9 +402,9 @@ impl Ownership {
     }
 }
 
-fn unusable_board(cause: &Error) -> Error {
+fn unusable_board(cause: &Error, later: &[Error]) -> Error {
     Error::BoardUnusable {
-        cause: Box::new(cause.clone()),
+        cause: Box::new(cause.clone().with_failures(later.to_vec())),
     }
 }
 
