@@ -103,9 +103,10 @@ impl LinkErrors {
     /// at 19,888 on the other one. During the next 5,000 images it rose by 668 on the first and
     /// not at all on the second.
     ///
-    /// The counters seem to begin anew when the link comes up. This gives [`LinkErrorDifference::Restarted`], unless each counter that
-    /// could be read has reached its earlier value again, which does not show. What a counter
-    /// does at its largest value is not known.
+    /// The counters seem to begin anew when the link comes up. This gives
+    /// [`LinkErrorDifference::Restarted`], unless each counter that could be read has reached
+    /// its earlier value again, which does not show. What a counter does at its largest value
+    /// is not known.
     pub fn since(&self, earlier: &LinkErrors) -> LinkErrorDifference {
         if earlier.channel != self.channel {
             return LinkErrorDifference::OtherCamera;
