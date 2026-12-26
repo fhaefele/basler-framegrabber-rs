@@ -21,7 +21,6 @@ use basler_framegrabber::parameter::*;
 use basler_framegrabber::{Board, Count, Counter, Error, Frame, Image, LinkErrors, Wait};
 use shared::{Outcome, Pair, Pixels, Setup, moving_pattern, test_board};
 use std::cell::Cell;
-use std::hint::black_box;
 use std::ops::Deref;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{Scope, scope, sleep};
@@ -682,10 +681,17 @@ fn report_link_errors(before: Result<LinkErrors, Error>, after: Result<LinkError
     }
 }
 
+struct Copied<'a> {
+    image: Image<'a>,
+    took: Duration,
+    /// Whether the copy has the pixels of the image.
+    complete: bool,
+}
+
 /// A thread that copies images. Starting one for each image could delay the images after it.
 struct Copier<'a> {
     images: Sender<Image<'a>>,
-    copied: Receiver<Result<(Image<'a>, Duration), Error>>,
+    copied: Receiver<Result<Copied<'a>, Error>>,
 }
 
 impl<'a> Copier<'a> {
@@ -702,9 +708,12 @@ impl<'a> Copier<'a> {
                 let begin = Instant::now();
                 let result = image.copy_to(&mut pixels);
                 let took = begin.elapsed();
-                // Nothing reads the copy, but it must be made.
-                black_box(&pixels);
-                if sender.send(result.map(|()| (image, took))).is_err() {
+                let copied = result.map(|()| Copied {
+                    complete: outer_rows_match(&image, &pixels),
+                    image,
+                    took,
+                });
+                if sender.send(copied).is_err() {
                     break;
                 }
             }
@@ -717,9 +726,37 @@ impl<'a> Copier<'a> {
     }
 
     /// Waits for the copy of the image and returns it, with the time that copying took.
-    fn finish(&self) -> Result<(Image<'a>, Duration), Error> {
-        self.copied.recv().expect("the thread runs")
+    fn finish(&self) -> Outcome<(Image<'a>, Duration)> {
+        let copied = self.copied.recv().expect("the thread runs")?;
+        if !copied.complete {
+            return Err(format!("the copy has other pixels than {:?}", copied.image).into());
+        }
+        Ok((copied.image, copied.took))
     }
+}
+
+/// Compares the first and the last row of a copy with the image. All rows would take about as
+/// long as copying.
+fn outer_rows_match(image: &Image, copy: &[u8]) -> bool {
+    let row = image.width() as usize * image.format().bytes();
+    let last = image.frame().bytes - row;
+    [0, last].into_iter().all(|start| {
+        let row = start..start + row;
+        same_pixels(image.format(), &image.raw()[row.clone()], &copy[row])
+    })
+}
+
+/// Whether `copy` has the pixels that the board wrote as `raw`.
+pub fn same_pixels(format: PixelFormat, raw: &[u8], copy: &[u8]) -> bool {
+    let bits = match format {
+        PixelFormat::Mono8 => return raw == copy,
+        PixelFormat::Mono10 => 10,
+        PixelFormat::Mono12 => 12,
+    };
+    let raw = raw.as_chunks::<2>().0.iter();
+    let copy = copy.as_chunks::<2>().0.iter();
+    raw.map(|word| u16::from_le_bytes(*word) >> (16 - bits))
+        .eq(copy.map(|pixel| u16::from_ne_bytes(*pixel)))
 }
 
 fn last(times: &[Duration]) -> String {

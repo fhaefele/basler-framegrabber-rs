@@ -13,7 +13,7 @@ use std::time::Duration;
 mod capture;
 
 use capture::shared::{Outcome, Setup};
-use capture::{Rig, Times, even_move, longest};
+use capture::{Rig, Times, even_move, longest, same_pixels};
 
 const WIDTH: usize = 64;
 const HEIGHT: usize = 4;
@@ -141,6 +141,26 @@ fn images_are_copied_and_accounted_for() {
         error.contains("DMA 1: 7 images and 0 lost for 8 pulses"),
         "{error}"
     );
+}
+
+#[test]
+fn a_copy_with_other_pixels_is_noticed() {
+    use PixelFormat::{Mono8, Mono10, Mono12};
+    let same = |format, raw: u16, copy: u16| {
+        // The second pixel is 0 in both.
+        let raw = [raw.to_le_bytes(), [0; 2]].concat();
+        let copy = [copy.to_ne_bytes(), [0; 2]].concat();
+        same_pixels(format, &raw, &copy)
+    };
+    assert!(same_pixels(Mono8, &[1, 2], &[1, 2]));
+    assert!(!same_pixels(Mono8, &[1, 2], &[1, 0]));
+    // The largest value but one of each format.
+    for (format, raw, copy) in [(Mono10, 0xff80, 0x3fe), (Mono12, 0xffe0, 0xffe)] {
+        assert!(same(format, raw, copy), "{format}");
+        for wrong in [0, copy + 1, raw] {
+            assert!(!same(format, raw, wrong), "{format} {wrong}");
+        }
+    }
 }
 
 #[test]
