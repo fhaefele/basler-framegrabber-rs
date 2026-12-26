@@ -20,7 +20,8 @@ use std::fmt;
 ///
 /// For a connector, the reading is that of the camera's master link. The last three
 /// concern packets that the board receives. Damage to a packet on its way to the camera,
-/// such as a trigger, does not show in them.
+/// such as a trigger, does not show in them. A camera can have counters of its own, see
+/// [`Board::link_errors`](crate::Board::link_errors).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Counter {

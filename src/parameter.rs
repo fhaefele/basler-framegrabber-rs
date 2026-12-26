@@ -259,6 +259,16 @@ pub(crate) mod buffer {
         Parameter::new("DmaHeight", AppletWord(Applet::BufferHeight));
 }
 
+/// The counters that a camera has for errors of the link. The selector tells which one the
+/// value belongs to.
+pub(crate) mod link_errors {
+    use super::*;
+    pub const SELECTOR: Parameter<String> =
+        Parameter::new("CxpErrorCounterSelector", CameraEnumeration);
+    pub const VALUE: Parameter<i64, ReadOnly> =
+        Parameter::new("CxpErrorCounterValue", CameraInteger);
+}
+
 /// A value as it crosses the SDK boundary.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Raw {

@@ -542,9 +542,16 @@ impl Simulated {
     fn feature(&self, camera: &CameraHandle, name: &str) -> Call<Raw> {
         let (state, position) = self.camera_call(Operation::ReadParameter, camera, name)?;
         let camera = &state.cameras[position];
-        let stuck = state.stuck.get(&(camera.channel, name.into()));
-        stuck
-            .or_else(|| camera.features.get(name))
+        let stuck = |name: &str| state.stuck.get(&(camera.channel, name.into()));
+        // This value depends on what is selected.
+        let selector = "CxpErrorCounterSelector";
+        let selected = stuck(selector).or_else(|| camera.features.get(selector));
+        let entry = match selected {
+            Some(Raw::Text(entry)) if name == "CxpErrorCounterValue" => format!("{name}[{entry}]"),
+            _ => name.into(),
+        };
+        stuck(name)
+            .or_else(|| camera.features.get(&entry))
             .cloned()
             .ok_or_else(|| camera_fault(Operation::ReadParameter, -1102))
     }

@@ -1,0 +1,414 @@
+use crate::board::{Board, Channel, lock};
+use crate::error::{Error, Result, Value};
+use crate::parameter::link_errors::{SELECTOR, VALUE};
+use std::fmt;
+
+/// The errors that one camera has counted on its side of the link, see
+/// [`Board::link_errors`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkErrors {
+    channel: u32,
+    counts: Vec<LinkErrorCount>,
+}
+
+/// One of the counters.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct LinkErrorCount {
+    /// The camera's own name for it.
+    pub name: String,
+    /// The value alone says little, see [`LinkErrors::since`]. If it could not be read, the
+    /// error is [`Error::LinkErrorCount`].
+    pub count: Result<u64>,
+}
+
+/// What a counter did between two readings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkErrorRise {
+    /// It rose by this much, which can be 0.
+    Counted(u64),
+    /// It fell, so it began anew in between. How many errors there were is not known.
+    Restarted,
+    /// One of the readings does not have this value.
+    Unknown,
+}
+
+impl fmt::Display for LinkErrorRise {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Counted(errors) => write!(f, "{errors}"),
+            Self::Restarted => f.write_str("unknown, the counter began anew"),
+            Self::Unknown => f.write_str("unknown, a reading is missing"),
+        }
+    }
+}
+
+impl LinkErrors {
+    /// The DMA channel of the camera.
+    pub fn channel(&self) -> u32 {
+        self.channel
+    }
+
+    /// One entry for each counter that the camera has, in its own order. Empty if it has none.
+    pub fn counts(&self) -> &[LinkErrorCount] {
+        &self.counts
+    }
+
+    /// What each counter did since an `earlier` reading of the same camera.
+    ///
+    /// Only this tells how good a link is. A counter seems to begin anew when the link comes
+    /// up, and had then already counted thousands of errors on one camera before the first
+    /// image. If it began anew and has passed its earlier value since, that does not show.
+    /// What it does at its largest value is not known.
+    pub fn since<'a>(
+        &'a self,
+        earlier: &LinkErrors,
+    ) -> impl Iterator<Item = (&'a str, LinkErrorRise)> {
+        self.counts.iter().map(move |now| {
+            let before = earlier.counts.iter().find(|before| before.name == now.name);
+            let before = before.filter(|_| earlier.channel == self.channel);
+            let rise = match (before.map(|before| &before.count), &now.count) {
+                (Some(Ok(before)), Ok(now)) => now
+                    .checked_sub(*before)
+                    .map_or(LinkErrorRise::Restarted, LinkErrorRise::Counted),
+                _ => LinkErrorRise::Unknown,
+            };
+            (&*now.name, rise)
+        })
+    }
+}
+
+impl Board {
+    /// Reads all counters that the camera has for errors on its side of the CoaXPress link.
+    ///
+    /// The [counters](crate::Counter) of the board cannot see what goes wrong on the way to
+    /// the camera, which is also the way of the triggers. These may. Which ones exist depends
+    /// on the camera, and one without any gives an empty list. The vendor's description of a
+    /// camera names them, but does not explain which event each one counts.
+    ///
+    /// Read them twice and use [`LinkErrors::since`]. A rise means something only over a time
+    /// in which images were transferred: on one camera that missed triggers, a counter rose by
+    /// 14 to 26 per second during recordings, and not at all in the pauses of a few tenths of
+    /// a second between them, while the channel was stopped. So 0 on an idle board does not
+    /// show that a link is good.
+    ///
+    /// # When to call this
+    ///
+    /// Before the first pulse and after the last image. The channel may be started, and in
+    /// one trial both cameras answered then. Nobody has tried it while pulses are sent. Each
+    /// counter has to be selected in the camera first, so this sends several commands over the
+    /// link that also carries the triggers, and it is not known whether that can disturb them.
+    /// This call does not check whether a generator runs.
+    ///
+    /// Settings of this camera, and a start or stop of its channel, wait until this call ends.
+    /// The first call for a camera also reads its description, which takes longer.
+    ///
+    /// # Errors
+    ///
+    /// A counter that cannot be read has its error in [`LinkErrorCount::count`], and the
+    /// others are still read. This call itself fails if the counters cannot be listed, or if
+    /// the camera's selection could not be set back to what it was. The selection has no
+    /// effect on images.
+    pub fn link_errors(&self, channel: u32) -> Result<LinkErrors> {
+        let channel = self.channel(channel)?;
+        let dma = channel.camera.dma;
+        let mut control = lock(&channel.control);
+        self.driver.ownership().usable()?;
+        let names = match &control.link_error_names {
+            Some(names) => names,
+            None => {
+                let names = self.link_error_names(channel)?;
+                control.link_error_names.insert(names)
+            }
+        };
+        if names.is_empty() {
+            return Ok(LinkErrors {
+                channel: dma,
+                counts: vec![],
+            });
+        }
+        let selected = self.load(channel, SELECTOR)?;
+        let count = |name: &String| LinkErrorCount {
+            name: name.clone(),
+            count: self
+                .link_error_count(channel, name)
+                .map_err(|cause| Error::LinkErrorCount {
+                    channel: dma,
+                    name: name.clone(),
+                    cause: Box::new(cause),
+                }),
+        };
+        let counts = names.iter().map(count).collect();
+        self.store(channel, SELECTOR, selected)?;
+        Ok(LinkErrors {
+            channel: dma,
+            counts,
+        })
+    }
+
+    fn link_error_count(&self, channel: &Channel, name: &str) -> Result<u64> {
+        // Reads the selection back, so that no value gets the name of another.
+        self.store(channel, SELECTOR, name.into())?;
+        let count = self.load(channel, VALUE)?;
+        count.try_into().map_err(|_| Error::UnexpectedValue {
+            channel: channel.camera.dma,
+            parameter: VALUE.name(),
+            value: Value::Int(count),
+        })
+    }
+
+    /// The vendor's library has no call that lists the values of an enumeration.
+    fn link_error_names(&self, channel: &Channel) -> Result<Vec<String>> {
+        let description = self.description(channel)?;
+        let description = String::from_utf8_lossy(&description);
+        // Otherwise an unusable text would look like a camera without counters.
+        if !description.contains("<RegisterDescription") {
+            return Err(Error::UnexpectedValue {
+                channel: channel.camera.dma,
+                parameter: "camera description",
+                value: Value::Text(description.chars().take(40).collect()),
+            });
+        }
+        Ok(entries(&description, SELECTOR.name()))
+    }
+}
+
+/// The names of the values that a GenICam description declares for an enumeration. Empty if
+/// it does not have it. Reads only what this needs of XML.
+fn entries(description: &str, enumeration: &str) -> Vec<String> {
+    let mut found = vec![];
+    let mut inside = false;
+    let mut rest = description;
+    while let Some((_, piece)) = rest.split_once('<') {
+        if let Some(comment) = piece.strip_prefix("!--") {
+            rest = comment.split_once("-->").map_or("", |(_, after)| after);
+            continue;
+        }
+        let Some((tag, after)) = piece.split_once('>') else {
+            break;
+        };
+        rest = after;
+        let (element, attributes) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
+        match element {
+            "Enumeration" => inside = attribute(attributes, "Name") == Some(enumeration),
+            "/Enumeration" => inside = false,
+            "EnumEntry" if inside => {
+                found.extend(attribute(attributes, "Name").map(String::from));
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = attributes;
+    while let Some((key, after)) = rest.split_once('=') {
+        let after = after.trim_start();
+        let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let (value, next) = after[1..].split_once(quote)?;
+        if key.trim() == name {
+            return Some(value);
+        }
+        rest = next;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::simulated::{Simulated, camera};
+    use crate::parameter::Raw;
+    use crate::{Library, Operation};
+    use std::sync::Arc;
+
+    /// Two counters and what must not be taken for one.
+    const DESCRIPTION: &str = r#"<?xml version="1.0"?><RegisterDescription ModelName="x">
+<Enumeration Name="Other"><EnumEntry Name="Wrong"/></Enumeration>
+<!-- <Enumeration Name="CxpErrorCounterSelector"><EnumEntry Name="Comment"/></Enumeration> -->
+<Enumeration NameSpace="Standard" Name = 'CxpErrorCounterSelector'><DisplayName>a &lt; b</DisplayName>
+  <EnumEntry DisplayName="Wrong" Name="First" NameSpace="Standard"><Value>0</Value></EnumEntry>
+  <EnumEntry
+    Name="Second"><Value>1</Value></EnumEntry>
+</Enumeration>
+<Enumeration Name="Last"><EnumEntry Name="Wrong"/></Enumeration></RegisterDescription>"#;
+
+    fn set(sim: &Simulated, camera: usize, name: &str, count: i64) {
+        let name = format!("CxpErrorCounterValue[{name}]");
+        let features = &mut sim.state().cameras[camera].features;
+        features.insert(name, Raw::Int(count));
+    }
+
+    /// Two cameras, on channel 1 and 0, whose selector is on the first counter.
+    fn board() -> (Arc<Simulated>, Board) {
+        let sim = Simulated::new(vec![camera("cam-x", 1, 0), camera("cam-y", 0, 3)]);
+        sim.state().xml = DESCRIPTION.into();
+        for camera in [0, 1] {
+            set(&sim, camera, "First", 5);
+            set(&sim, camera, "Second", 20_000);
+            let selector = ("CxpErrorCounterSelector".into(), Raw::Text("First".into()));
+            sim.state().cameras[camera].features.extend([selector]);
+        }
+        let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+        sim.take_steps();
+        (sim, board)
+    }
+
+    fn selected(sim: &Simulated) -> Raw {
+        sim.state().cameras[0].features["CxpErrorCounterSelector"].clone()
+    }
+
+    fn values(errors: &LinkErrors) -> Vec<(&str, Option<u64>)> {
+        let counts = errors.counts().iter();
+        counts
+            .map(|count| (&*count.name, count.count.clone().ok()))
+            .collect()
+    }
+
+    #[test]
+    fn every_counter_is_read_by_name_and_the_selection_comes_back() {
+        let (sim, board) = board();
+        board.start(1, 3).unwrap();
+        sim.take_steps();
+        for round in 0..2 {
+            let errors = board.link_errors(1).unwrap();
+            assert_eq!(errors.channel(), 1);
+            assert_eq!(
+                values(&errors),
+                [("First", Some(5)), ("Second", Some(20_000))]
+            );
+            assert_eq!(selected(&sim), Raw::Text("First".into()));
+            let steps = sim.take_steps();
+            let writes = |step: &&crate::driver::simulated::Step| {
+                step.operation == Operation::WriteParameter
+            };
+            let writes: Vec<_> = steps.iter().filter(writes).collect();
+            assert_eq!(writes.len(), 3);
+            for write in writes {
+                assert!(write.detail.starts_with("CxpErrorCounterSelector "));
+            }
+            // The description does not change, and it is long.
+            let reads = steps
+                .iter()
+                .filter(|step| step.operation == Operation::ReadCameraXml);
+            assert_eq!(reads.count(), if round == 0 { 2 } else { 0 });
+        }
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn a_camera_without_counters_is_no_error_but_an_unusable_description_is() {
+        let (sim, board) = board();
+        sim.state().xml = b"\0\0PK".into();
+        let unusable = board.link_errors(1);
+        assert!(
+            matches!(
+                unusable,
+                Err(Error::UnexpectedValue {
+                    channel: 1,
+                    parameter: "camera description",
+                    ..
+                })
+            ),
+            "{unusable:?}"
+        );
+        sim.state().xml = b"<RegisterDescription></RegisterDescription>".into();
+        sim.take_steps();
+        assert_eq!(board.link_errors(1).unwrap().counts(), []);
+        assert_eq!(sim.count_steps(Operation::ReadParameter), 0);
+        assert_eq!(sim.count_steps(Operation::WriteParameter), 0);
+    }
+
+    #[test]
+    fn a_failure_names_its_counter_and_the_others_are_read() {
+        let (sim, board) = board();
+        let before = board.link_errors(1).unwrap();
+        let value = "CxpErrorCounterValue[First]";
+        sim.state().cameras[0].features.remove(value);
+        let errors = board.link_errors(1).unwrap();
+        assert_eq!(values(&errors), [("First", None), ("Second", Some(20_000))]);
+        let error = errors.counts()[0].count.clone().unwrap_err().to_string();
+        assert!(
+            error.contains("First") && error.contains("CxpErrorCounterValue"),
+            "{error}"
+        );
+        assert_eq!(selected(&sim), Raw::Text("First".into()));
+        let rises: Vec<_> = errors.since(&before).collect();
+        assert_eq!(
+            rises,
+            [
+                ("First", LinkErrorRise::Unknown),
+                ("Second", LinkErrorRise::Counted(0)),
+            ]
+        );
+
+        // A count is never taken for that of another counter.
+        set(&sim, 0, "First", -1);
+        assert_eq!(values(&board.link_errors(1).unwrap())[0], ("First", None));
+        set(&sim, 0, "First", 5);
+        let stuck = (1, "CxpErrorCounterSelector".to_owned());
+        sim.state().stuck.insert(stuck, Raw::Text("Second".into()));
+        let errors = board.link_errors(1).unwrap();
+        assert_eq!(values(&errors), [("First", None), ("Second", Some(20_000))]);
+    }
+
+    #[test]
+    fn a_selection_that_does_not_come_back_is_an_error() {
+        let (sim, board) = board();
+        board.link_errors(1).unwrap();
+        // After the selection was read, and both counters were selected, checked and read.
+        sim.fail_call(7, -1015);
+        assert_eq!(
+            board.link_errors(1),
+            Err(Error::Rejected {
+                channel: 1,
+                parameter: "CxpErrorCounterSelector",
+                requested: Value::Text("First".into()),
+                fault: crate::driver::simulated::fault(
+                    Operation::WriteParameter,
+                    Library::SisoGenicam,
+                    -1015
+                ),
+            })
+        );
+    }
+
+    #[test]
+    fn only_a_rise_between_two_readings_of_one_camera_counts() {
+        let (sim, board) = board();
+        let before = board.link_errors(1).unwrap();
+        set(&sim, 0, "First", 31);
+        // It began anew and has counted many errors since.
+        set(&sim, 0, "Second", 10_000);
+        let after = board.link_errors(1).unwrap();
+        let rises: Vec<_> = after.since(&before).collect();
+        assert_eq!(
+            rises,
+            [
+                ("First", LinkErrorRise::Counted(26)),
+                ("Second", LinkErrorRise::Restarted),
+            ]
+        );
+        let other = board.link_errors(0).unwrap();
+        let mut rises = after.since(&other);
+        assert!(rises.all(|(_, rise)| rise == LinkErrorRise::Unknown));
+    }
+
+    #[test]
+    fn nothing_is_selected_on_an_unusable_board() {
+        let (sim, board) = board();
+        board.start(0, 3).unwrap();
+        sim.fail(Operation::StopDma, 0, -2042);
+        board.stop(0).unwrap_err();
+        sim.take_steps();
+        let refused = board.link_errors(1);
+        assert!(
+            matches!(refused, Err(Error::BoardUnusable { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(sim.take_steps(), []);
+        board.close().unwrap_err();
+    }
+}
