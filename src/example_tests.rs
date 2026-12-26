@@ -52,6 +52,7 @@ fn with_cameras(
                 ("TriggerSelector", text()),
                 ("TriggerSource", text()),
                 ("TestPattern", text()),
+                ("ExposureMode", Raw::Text("TriggerWidth".into())),
                 ("CxpErrorCounterSelector", text()),
                 ("CxpErrorCounterValue[Errors]", Raw::Int(7)),
             ]
