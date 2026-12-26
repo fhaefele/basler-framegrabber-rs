@@ -1,7 +1,16 @@
 use crate::board::{Board, Channel, lock};
 use crate::error::{Error, Result, Value};
 use crate::parameter::link_errors::{SELECTOR, VALUE};
+use roxmltree::{Document, Node, ParsingOptions};
 use std::fmt;
+
+/// Many times what the cameras measured have: 1 MB of description with about 60,000 nodes, and
+/// 3 counters with names of up to 30 bytes. One node takes less than 100 bytes of memory.
+const MAX_NODES: u32 = 500_000;
+/// Without its children. The longest one of those cameras has about 600.
+const MAX_ELEMENT_BYTES: usize = 16 * 1024;
+const MAX_COUNTERS: usize = 64;
+const MAX_NAME_BYTES: usize = 128;
 
 /// The errors that one camera has counted on its side of the link, see
 /// [`Board::link_errors`].
@@ -216,62 +225,57 @@ impl Board {
 
     /// The vendor's library has no call that lists the values of an enumeration.
     fn link_error_names(&self, channel: &Channel) -> Result<Vec<String>> {
-        let description = self.description(channel)?;
-        let description = String::from_utf8_lossy(&description);
-        // Otherwise an unusable or cut text would look like a camera without counters.
-        for part in ["<RegisterDescription", "</RegisterDescription>"] {
-            if !description.contains(part) {
-                return Err(Error::UnexpectedValue {
-                    channel: channel.camera.dma,
-                    parameter: "camera description",
-                    value: Value::Text(format!("a text without {part}")),
-                });
-            }
-        }
-        Ok(entries(&description, SELECTOR.name()))
+        counter_names(&self.description(channel)?).map_err(|reason| Error::UnexpectedValue {
+            channel: channel.camera.dma,
+            parameter: "camera description",
+            value: Value::Text(reason),
+        })
     }
 }
 
-/// The names of the values that a GenICam description declares for an enumeration. Empty if
-/// it does not have it. Reads only what this needs of XML.
-fn entries(description: &str, enumeration: &str) -> Vec<String> {
-    let mut found = vec![];
-    let mut inside = false;
-    let mut rest = description;
-    while let Some((_, piece)) = rest.split_once('<') {
-        if let Some(comment) = piece.strip_prefix("!--") {
-            rest = comment.split_once("-->").map_or("", |(_, after)| after);
-            continue;
-        }
-        let Some((tag, after)) = piece.split_once('>') else {
-            break;
-        };
-        rest = after;
-        let (element, attributes) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
-        match element {
-            "Enumeration" => inside = attribute(attributes, "Name") == Some(enumeration),
-            "/Enumeration" => inside = false,
-            "EnumEntry" if inside => {
-                found.extend(attribute(attributes, "Name").map(String::from));
-            }
-            _ => {}
-        }
+/// The names of the counters that a camera's description declares. Empty if it has none. A
+/// damaged description must be an error, or it would look like a camera without counters.
+fn counter_names(description: &[u8]) -> std::result::Result<Vec<String>, String> {
+    let text = str::from_utf8(description).map_err(|error| error.to_string())?;
+    // The time for the attributes of one element grows with the square of their number.
+    if text
+        .split('<')
+        .any(|element| element.len() > MAX_ELEMENT_BYTES)
+    {
+        return Err(format!(
+            "an element has more than {MAX_ELEMENT_BYTES} bytes"
+        ));
     }
-    found
-}
-
-fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
-    let mut rest = attributes;
-    while let Some((key, after)) = rest.split_once('=') {
-        let after = after.trim_start();
-        let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-        let (value, next) = after[1..].split_once(quote)?;
-        if key.trim() == name {
-            return Some(value);
-        }
-        rest = next;
+    let options = ParsingOptions {
+        nodes_limit: MAX_NODES,
+        ..ParsingOptions::default()
+    };
+    let document =
+        Document::parse_with_options(text, options).map_err(|error| error.to_string())?;
+    let root = document.root_element();
+    if root.tag_name().name() != "RegisterDescription" {
+        return Err("its root is not RegisterDescription".into());
     }
-    None
+    let selector = |node: &Node| {
+        node.tag_name().name() == "Enumeration" && node.attribute("Name") == Some(SELECTOR.name())
+    };
+    let entries = root.descendants().filter(selector);
+    let entries = entries.flat_map(|selector| selector.children());
+    let mut names: Vec<String> = vec![];
+    for entry in entries.filter(|node| node.tag_name().name() == "EnumEntry") {
+        let name = entry.attribute("Name").unwrap_or_default();
+        if !(1..=MAX_NAME_BYTES).contains(&name.len()) {
+            return Err(format!("a counter has a name of {} bytes", name.len()));
+        }
+        if names.iter().any(|known| known == name) {
+            return Err(format!("two counters have the name {name}"));
+        }
+        if names.len() == MAX_COUNTERS {
+            return Err(format!("it has more than {MAX_COUNTERS} counters"));
+        }
+        names.push(name.into());
+    }
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -488,6 +492,61 @@ mod tests {
         assert!(matches!(cut, Err(Error::UnexpectedValue { .. })), "{cut:?}");
         sim.state().xml = DESCRIPTION.into();
         assert_eq!(board.link_errors(1).unwrap().counts().len(), 2);
+    }
+
+    #[test]
+    fn a_comment_cannot_complete_a_cut_description() {
+        let (sim, board) = board();
+        sim.state().xml = b"<RegisterDescription><!-- </RegisterDescription> -->".into();
+        let cut = board.link_errors(1);
+        assert!(matches!(cut, Err(Error::UnexpectedValue { .. })), "{cut:?}");
+        sim.state().xml = DESCRIPTION.into();
+        assert_eq!(board.link_errors(1).unwrap().counts().len(), 2);
+    }
+
+    #[test]
+    fn a_name_can_contain_character_references() {
+        let (sim, board) = board();
+        let written = DESCRIPTION.replace("CounterSelector", "CounterSelect&#111;r");
+        sim.state().xml = written.into();
+        assert_eq!(board.link_errors(1).unwrap().counts().len(), 2);
+    }
+
+    #[test]
+    fn nothing_is_selected_for_an_unreasonable_list_of_counters() {
+        let (sim, board) = board();
+        let list = |names: &[&str]| {
+            let entry = |name: &&str| format!(r#"<EnumEntry Name="{name}"/>"#);
+            let entries: String = names.iter().map(entry).collect();
+            let selector = r#"<Enumeration Name="CxpErrorCounterSelector">"#;
+            format!("<RegisterDescription>{selector}{entries}</Enumeration></RegisterDescription>")
+        };
+        let numbers: Vec<_> = (0..65).map(|number| format!("E{number}")).collect();
+        let numbers: Vec<_> = numbers.iter().map(String::as_str).collect();
+        for names in [
+            &["X"; 600_000][..],
+            &numbers,
+            &["First", "Second", "First"],
+            &["First", &"x".repeat(129)],
+            &["First", ""],
+        ] {
+            sim.state().xml = list(names).into();
+            sim.take_steps();
+            let refused = board.link_error_names(board.channel(1).unwrap());
+            assert!(refused.is_err(), "{} names", names.len());
+            assert!(board.link_errors(1).is_err(), "{} names", names.len());
+            assert_eq!(sim.count_steps(Operation::WriteParameter), 0);
+        }
+        let model = format!(r#"ModelName="{}"#, "x".repeat(MAX_ELEMENT_BYTES));
+        sim.state().xml = DESCRIPTION.replace(r#"ModelName="x"#, &model).into();
+        assert!(board.link_errors(1).is_err());
+        // The limits themselves are allowed.
+        let longest = "x".repeat(128);
+        for names in [&numbers[1..], &[&*longest]] {
+            sim.state().xml = list(names).into();
+            let read = board.link_error_names(board.channel(1).unwrap());
+            assert_eq!(read.unwrap(), names);
+        }
     }
 
     #[test]

@@ -33,6 +33,7 @@ sdk = ["dep:basler-framegrabber-sys"]
 
 [dependencies]
 basler-framegrabber-sys = { path = "sys", features = ["sdk"], optional = true }
+roxmltree = { version = "0.21.3", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true
