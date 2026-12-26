@@ -58,7 +58,7 @@ pub enum Counter {
     ErrorsCorrected,
     /// Errors in the header or trailer of received packets that it could not correct.
     ErrorsUncorrected,
-    /// Received packets of any kind whose checksum was wrong.
+    /// Received stream and control packets whose checksum was wrong.
     CrcErrors,
 }
 

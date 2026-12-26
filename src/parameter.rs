@@ -167,6 +167,8 @@ pub const TRIGGER_MODE: Parameter<String> = Parameter::new("TriggerMode", Camera
 pub const TRIGGER_SOURCE: Parameter<String> = Parameter::new("TriggerSource", CameraEnumeration);
 pub const TRIGGER_ACTIVATION: Parameter<String> =
     Parameter::new("TriggerActivation", CameraEnumeration);
+/// With a mode in which the end of the pulse ends the exposure, the camera needs a packet that
+/// [`Board::open`](crate::Board::open) turns off. Write [`LINK_TRIGGER_1_SOURCE`] to get it.
 pub const EXPOSURE_MODE: Parameter<String> = Parameter::new("ExposureMode", CameraEnumeration);
 pub const EXPOSURE_AUTO: Parameter<String> = Parameter::new("ExposureAuto", CameraEnumeration);
 pub const GAIN_AUTO: Parameter<String> = Parameter::new("GainAuto", CameraEnumeration);
