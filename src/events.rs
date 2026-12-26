@@ -39,6 +39,12 @@ impl Board {
 
     /// Unanswered pulses since [`Board::enable_missed_events`]. Counted in software
     /// with 64 bits. Never waits for another thread.
+    ///
+    /// For the channel whose generator runs, this shows pulses for which its camera sent no
+    /// image. In 20 runs on a board it was equal to the number of missing images. For a
+    /// camera that listens to the generator of another channel it says nothing. There,
+    /// compare the number of images with [`Counter::PulsesOut`](crate::Counter::PulsesOut)
+    /// of the channel that sends the pulses.
     pub fn missed_events(&self, channel: u32) -> Result<u64> {
         let channel = self.channel(channel)?;
         match channel.counted_event.load(Ordering::Acquire) {
