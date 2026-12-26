@@ -71,6 +71,12 @@ fn with_cameras(
             sent += 1;
             let count = (1, Applet::Counter(Counter::PulsesOut));
             *sim.state().words.entry(count).or_default() += 1;
+            // Only the link of the first camera is bad.
+            let errors = (
+                "CxpErrorCounterValue[Errors]".into(),
+                Raw::Int(7 + i64::from(sent)),
+            );
+            sim.state().cameras[0].features.extend([errors]);
             if sim.ring(0).is_some() {
                 deliver(sim, 0, sent, sent);
             }
@@ -102,6 +108,14 @@ fn with_cameras(
     let result = Rig::start(&board, &setup).and_then(|rig| test(&rig));
     board.close().unwrap();
     sim.assert_released();
+    let mut sending = false;
+    for step in sim.take_steps() {
+        if step.detail.starts_with("TriggerState ") {
+            sending = step.detail.contains("Active");
+        }
+        let selects = step.detail.starts_with("CxpErrorCounterSelector ");
+        assert!(!(sending && selects), "link errors read between pulses");
+    }
     result
 }
 
@@ -175,6 +189,19 @@ fn a_lost_image_is_reported_with_the_times_of_both_channels() {
         "DMA 1: taken later",
         "The last copy step took the receiving thread none",
         "The buffers last for 100.000 ms",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+}
+
+#[test]
+fn a_missing_image_is_reported_with_the_errors_of_the_links() {
+    let error = with_cameras(Wrong::Skips, vec![], |rig| rig.capture(5));
+    let error = error.unwrap_err().to_string();
+    for part in [
+        "DMA 1: no image but TimedOut",
+        "DMA 1: errors of the link that the camera counted meanwhile: Errors 5",
+        "DMA 0: errors of the link that the camera counted meanwhile: Errors 0",
     ] {
         assert!(error.contains(part), "{part}: {error}");
     }

@@ -266,7 +266,7 @@ impl<'a> Rig<'a> {
         let begin = Instant::now();
         let mut waiting = Duration::ZERO;
         // The threads last for all images. They end when their `Copier` is dropped.
-        scope(|scope| -> Outcome<()> {
+        let captured = scope(|scope| -> Outcome<()> {
             let copiers = [Copier::start(scope), Copier::start(scope)];
             self.generator(TriggerState::Active)?;
             for number in 1..=images {
@@ -309,12 +309,24 @@ impl<'a> Rig<'a> {
                 }
             }
             Ok(())
-        })?;
+        });
         let elapsed = begin.elapsed();
-        self.end_pulses()?;
+        let ended = self.end_pulses();
+        let link_errors = match &ended {
+            Ok(()) => {
+                let readings = link_errors.into_iter().zip(self.link_errors());
+                readings.map(|(b, a)| link_error_rise(b, a)).collect()
+            }
+            Err(error) => vec![format!(
+                "errors of the link not read, because the generator may still run: {error}"
+            )],
+        };
+        // A bad link is a likely reason for a missing image.
+        captured.map_err(|error| format!("{error}. {}", link_errors.join(". ")))?;
+        ended?;
         println!("captured {images} images of each camera");
-        for (before, after) in link_errors.into_iter().zip(self.link_errors()) {
-            report_link_errors(before, after);
+        for line in link_errors {
+            println!("measurement: {line}");
         }
         println!("measurement: processor time for waiting {waiting:?} in {elapsed:?}");
         for times in &times {
@@ -655,30 +667,23 @@ impl<'a> Rig<'a> {
     }
 }
 
-fn report_link_errors(before: Result<LinkErrors, Error>, after: Result<LinkErrors, Error>) {
+fn link_error_rise(before: Result<LinkErrors, Error>, after: Result<LinkErrors, Error>) -> String {
     let (before, after) = match (before, after) {
         (Ok(before), Ok(after)) => (before, after),
         (Err(error), _) | (_, Err(error)) => {
-            println!("measurement: errors of the link that a camera counted: {error}");
-            return;
+            return format!("errors of the link that a camera counted: {error}");
         }
     };
-    let channel = after.channel();
-    if after.counts().is_empty() {
-        println!("measurement: DMA {channel}: the camera has no counters for errors of the link");
-        return;
-    }
-    println!(
-        "measurement: DMA {channel}: errors of the link that the camera counted during these images: {}",
+    let mut line = format!(
+        "DMA {}: errors of the link that the camera counted meanwhile: {}",
+        after.channel(),
         after.since(&before)
     );
-    for error in after
-        .counts()
-        .iter()
-        .filter_map(|counter| counter.count.as_ref().err())
-    {
-        println!("measurement: {error}");
+    let counts = before.counts().iter().chain(after.counts());
+    for error in counts.filter_map(|counter| counter.count.as_ref().err()) {
+        line += &format!("; {error}");
     }
+    line
 }
 
 struct Copied<'a> {
