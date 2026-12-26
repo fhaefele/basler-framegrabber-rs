@@ -8,6 +8,14 @@ use crate::error::Value;
 use std::{fmt, marker::PhantomData};
 
 /// A setting with values of type `T`.
+///
+/// Only the constants in this module exist. In particular there is none for `FG_TIMEOUT`,
+/// which can hang the machine, and no way to make one:
+///
+/// ```compile_fail,E0624
+/// use basler_framegrabber::parameter::Parameter;
+/// let timeout: Parameter<u32> = Parameter::new("FG_TIMEOUT", todo!());
+/// ```
 pub struct Parameter<T, A = ReadWrite> {
     pub(crate) spec: Spec,
     marker: PhantomData<fn() -> (T, A)>,
