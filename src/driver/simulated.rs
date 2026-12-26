@@ -14,8 +14,10 @@ const GRABBER: usize = 1;
 const CONTROL: usize = 2;
 const FIRST_CAMERA: usize = 16;
 const FIRST_RING: usize = 1024;
-const TRANSFER_NOT_ACTIVE: i32 = -3010;
 const INVALID_PARAMETER: i32 = -2070;
+const TIMEOUT: &str = "FG_TIMEOUT";
+/// Seconds, on every freshly opened board.
+const DEFAULT_TIMEOUT: i32 = 1_000_000;
 pub const ERROR_TEXT: &str = "simulated failure";
 
 pub struct Simulated {
@@ -61,6 +63,8 @@ pub struct State {
     pub blind_scans: u32,
     pub cameras: Vec<SimulatedCamera>,
     pub words: HashMap<(u32, Applet), u32>,
+    /// By channel. A missing entry stands for the default.
+    timeouts: HashMap<u32, i32>,
     pub reals: HashMap<(u32, Applet), f64>,
     /// One entry per connector.
     pub fields: HashMap<(Applet, u32), u32>,
@@ -190,6 +194,7 @@ impl Simulated {
                 blind_scans: 0,
                 cameras,
                 words: HashMap::new(),
+                timeouts: HashMap::new(),
                 reals: HashMap::new(),
                 fields: HashMap::new(),
                 bounds: HashMap::new(),
@@ -453,6 +458,13 @@ impl State {
     fn require(&mut self, rule: bool, operation: Operation, violation: &str) {
         if !rule {
             self.violations.push(format!("{operation}: {violation}"));
+        }
+    }
+
+    fn timeout(&self, channel: u32) -> i32 {
+        match self.stuck.get(&(channel, TIMEOUT.into())) {
+            Some(Raw::Int(stuck)) => *stuck as i32,
+            _ => *self.timeouts.get(&channel).unwrap_or(&DEFAULT_TIMEOUT),
         }
     }
 
@@ -726,6 +738,17 @@ impl Driver for Simulated {
         Ok(self.grabber_call(Operation::ReadClock, channel, "")?.clock)
     }
 
+    fn disable_timeout(&self, _: &Grabber, channel: u32) -> Call<()> {
+        self.grabber_call(Operation::WriteParameter, channel, TIMEOUT)?
+            .timeouts
+            .insert(channel, NO_TIMEOUT);
+        Ok(())
+    }
+    fn timeout(&self, _: &Grabber, channel: u32) -> Call<i32> {
+        let state = self.grabber_call(Operation::ReadParameter, channel, TIMEOUT)?;
+        Ok(state.timeout(channel))
+    }
+
     fn allocate_buffers(&self, _: &Grabber, bytes: usize, count: u32) -> Call<Buffers> {
         let operation = Operation::AllocateBuffers;
         let mut state = self.grabber_call(operation, None, "")?;
@@ -762,6 +785,9 @@ impl Driver for Simulated {
         Ok(())
     }
     fn start_dma(&self, _: &Grabber, channel: u32, buffers: &Buffers) -> Call<()> {
+        let timeout = self.state().timeout(channel);
+        // Not a violation for the end of the test: this could hang a real machine.
+        assert_eq!(timeout, NO_TIMEOUT, "channel {channel} can time out");
         self.ring_call(Operation::StartDma, Some(channel), buffers, |ring| {
             ring.channel = Some(channel);
             Ok(())
@@ -897,9 +923,21 @@ mod tests {
             TRANSFER_NOT_ACTIVE,
         ));
         assert_eq!(sim.stop_dma(&grabber, 1, &buffers), not_active);
+        sim.disable_timeout(&grabber, 1).unwrap();
         sim.start_dma(&grabber, 1, &buffers).unwrap();
         assert_eq!(sim.stop_dma(&grabber, 1, &buffers), Ok(()));
         assert_eq!(sim.stop_dma(&grabber, 1, &buffers), not_active);
+    }
+
+    #[test]
+    #[should_panic(expected = "channel 1 can time out")]
+    fn a_start_with_a_timeout_that_can_expire_fails_the_test() {
+        let sim = Simulated::new(vec![]);
+        let grabber = sim.open_grabber().unwrap();
+        let buffers = sim.allocate_buffers(&grabber, 8, 2).unwrap();
+        // Each channel has its own.
+        sim.disable_timeout(&grabber, 0).unwrap();
+        let _ = sim.start_dma(&grabber, 1, &buffers);
     }
 
     #[test]
@@ -907,6 +945,7 @@ mod tests {
         let sim = Simulated::new(vec![]);
         let grabber = sim.open_grabber().unwrap();
         let buffers = sim.allocate_buffers(&grabber, 8, 2).unwrap();
+        sim.disable_timeout(&grabber, 1).unwrap();
         sim.start_dma(&grabber, 1, &buffers).unwrap();
         assert!(sim.stop_dma(&grabber, 0, &buffers).is_err());
         assert_eq!(

@@ -27,6 +27,14 @@ pub(crate) mod simulated;
 
 pub type Call<T> = Result<T, Fault>;
 
+/// The vendor's value of `FG_TIMEOUT` for a transfer that waits forever for an image.
+///
+/// With any other value the kernel driver 5.6.0 can hang the whole machine: a timer that
+/// runs in a hard interrupt takes a lock that the interrupted processor may hold.
+pub const NO_TIMEOUT: i32 = 2_147_483_646;
+/// The vendor's code for a stop of DMA that does not run.
+pub const TRANSFER_NOT_ACTIVE: i32 = -3010;
+
 /// The driver for the installed SDK.
 #[cfg(feature = "sdk")]
 pub fn installed() -> crate::Result<std::sync::Arc<dyn Driver>> {
@@ -245,6 +253,11 @@ pub trait Driver: Send + Sync {
     ) -> Call<String>;
     /// Ticks per second of the clock behind [`ImageField::Ticks`].
     fn clock_frequency(&self, grabber: &Grabber, channel: u32) -> Call<u64>;
+
+    /// Writes [`NO_TIMEOUT`]. There is no method for another value on purpose.
+    fn disable_timeout(&self, grabber: &Grabber, channel: u32) -> Call<()>;
+    /// Seconds without an image after which the driver would end a transfer.
+    fn timeout(&self, grabber: &Grabber, channel: u32) -> Call<i32>;
 
     fn allocate_buffers(&self, grabber: &Grabber, bytes: usize, count: u32) -> Call<Buffers>;
     /// # Safety

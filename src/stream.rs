@@ -1,6 +1,6 @@
 use crate::board::{Board, Channel, lock};
-use crate::driver::{Buffers, ImageField, Status};
-use crate::error::{Error, Result};
+use crate::driver::{Buffers, ImageField, NO_TIMEOUT, Status};
+use crate::error::{Error, Result, Value};
 use crate::parameter::{
     self, BitAlignment, BufferFormat, LinkFormat, PixelFormat, Reading, TriggerState,
 };
@@ -98,6 +98,7 @@ impl Board {
             buffers,
         })?;
         self.configure_buffers(channel, &layout)?;
+        self.disable_timeout(channel)?;
 
         let allocated = self
             .driver
@@ -135,6 +136,36 @@ impl Board {
         self.store(channel, buffer::WIDTH, layout.width)?;
         self.store(channel, buffer::HEIGHT, layout.height)?;
         Ok(())
+    }
+
+    /// Makes sure that the driver waits forever for the next image.
+    fn disable_timeout(&self, channel: &Channel) -> Result<()> {
+        let dma = channel.camera.dma;
+        let parameter = "FG_TIMEOUT";
+        let requested = Value::Int(NO_TIMEOUT.into());
+        self.driver
+            .disable_timeout(self.grabber(), dma)
+            .map_err(|fault| Error::Rejected {
+                channel: dma,
+                parameter,
+                requested: requested.clone(),
+                fault,
+            })?;
+        match self.driver.timeout(self.grabber(), dma) {
+            Ok(NO_TIMEOUT) => Ok(()),
+            Ok(seconds) => Err(Error::Readback {
+                channel: dma,
+                parameter,
+                requested,
+                actual: Value::Int(seconds.into()),
+                tolerance: None,
+            }),
+            Err(fault) => Err(Error::Unreadable {
+                channel: dma,
+                parameter,
+                fault,
+            }),
+        }
     }
 
     /// Stops acquisition and frees the buffers with all images that were not copied.
@@ -327,7 +358,6 @@ fn unpack(source: &[u8], target: &mut [u8], format: PixelFormat) {
 mod tests {
     use super::*;
     use crate::driver::simulated::{Metadata, Simulated, camera, fault, summary};
-    use crate::error::Value;
     use crate::parameter::{HEIGHT, PIXEL_FORMAT, Raw, TRIGGER_STATE};
     use crate::{Library, Operation};
     use std::sync::Arc;
@@ -393,6 +423,7 @@ mod tests {
                 "write a parameter 1: BitAlignment BitAlignment(Left)",
                 "write a parameter 1: BufferWidth 4",
                 "write a parameter 1: BufferHeight 2",
+                "write a parameter 1: FG_TIMEOUT",
                 "allocate DMA buffers",
                 "start DMA 1",
                 "start the camera 1",
@@ -463,6 +494,63 @@ mod tests {
                 .all(|step| step.operation == Operation::WriteParameter)
         );
         assert_eq!(board.lost(1), Err(Error::NotAcquiring { channel: 1 }));
+    }
+
+    #[test]
+    fn a_start_is_refused_unless_the_timeout_of_the_driver_is_off() {
+        let (sim, board) = board();
+        let stuck = |seconds| {
+            let key = (1, "FG_TIMEOUT".into());
+            sim.state().stuck.insert(key, Raw::Int(seconds));
+        };
+        let requested = Value::Int(2_147_483_646);
+        for seconds in [0, 3, 1_000_000, 2_147_483_647] {
+            stuck(seconds);
+            assert_eq!(
+                board.start(1, BUFFERS),
+                Err(Error::Readback {
+                    channel: 1,
+                    parameter: "FG_TIMEOUT",
+                    requested: requested.clone(),
+                    actual: Value::Int(seconds),
+                    tolerance: None,
+                })
+            );
+        }
+        sim.state().stuck.clear();
+        let timeout = |operation| fault(operation, Library::Fglib5, -2070);
+        sim.fail_parameter(Operation::WriteParameter, 1, "FG_TIMEOUT", -2070);
+        assert_eq!(
+            board.start(1, BUFFERS),
+            Err(Error::Rejected {
+                channel: 1,
+                parameter: "FG_TIMEOUT",
+                requested,
+                fault: timeout(Operation::WriteParameter),
+            })
+        );
+        sim.heal();
+        sim.fail_parameter(Operation::ReadParameter, 1, "FG_TIMEOUT", -2070);
+        assert_eq!(
+            board.start(1, BUFFERS),
+            Err(Error::Unreadable {
+                channel: 1,
+                parameter: "FG_TIMEOUT",
+                fault: timeout(Operation::ReadParameter),
+            })
+        );
+        let steps = sim.take_steps();
+        let started = [Operation::AllocateBuffers, Operation::StartDma];
+        assert!(steps.iter().all(|step| !started.contains(&step.operation)));
+
+        // Every start checks again, not only the first one.
+        sim.heal();
+        board.start(1, BUFFERS).unwrap();
+        board.stop(1).unwrap();
+        stuck(3);
+        assert!(board.start(1, BUFFERS).is_err());
+        board.close().unwrap();
+        sim.assert_released();
     }
 
     #[test]

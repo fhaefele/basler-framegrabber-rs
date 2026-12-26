@@ -12,6 +12,8 @@ use std::ptr::{null, null_mut};
 const BOARD: u32 = 0;
 const ALL_PORTS: u32 = 0b1111;
 const SCAN_TIMEOUT_MS: i32 = 3000;
+const _: () = assert!(NO_TIMEOUT as u32 == sdk::FG_TIMEOUT_INFINITE);
+const _: () = assert!(TRANSFER_NOT_ACTIVE == sdk::FG_TRANSFER_NOT_ACTIVE);
 
 static OWNERSHIP: Ownership = Ownership::new();
 static EVENTS: EventCounts = EventCounts::new();
@@ -692,6 +694,37 @@ impl Driver for Sdk {
         };
         grabber_call(Operation::ReadClock, code)?;
         Ok(value)
+    }
+
+    fn disable_timeout(&self, grabber: &Grabber, channel: u32) -> Call<()> {
+        let seconds = NO_TIMEOUT;
+        // SAFETY: The handle is live, and the vendor defines this parameter as an int.
+        let code = unsafe {
+            sdk::Fg_setParameterWithType(
+                grabber.raw(),
+                sdk::FG_TIMEOUT as i32,
+                (&raw const seconds).cast(),
+                channel,
+                sdk::FG_PARAM_TYPE_INT32_T,
+            )
+        };
+        grabber_call(Operation::WriteParameter, code)
+    }
+
+    fn timeout(&self, grabber: &Grabber, channel: u32) -> Call<i32> {
+        let mut seconds = 0i32;
+        // SAFETY: The handle is live, and the vendor defines this parameter as an int.
+        let code = unsafe {
+            sdk::Fg_getParameterWithType(
+                grabber.raw(),
+                sdk::FG_TIMEOUT as i32,
+                (&raw mut seconds).cast(),
+                channel,
+                sdk::FG_PARAM_TYPE_INT32_T,
+            )
+        };
+        grabber_call(Operation::ReadParameter, code)?;
+        Ok(seconds)
     }
 
     fn allocate_buffers(&self, grabber: &Grabber, bytes: usize, count: u32) -> Call<Buffers> {
