@@ -52,11 +52,16 @@ fn with_cameras(
                 ("TriggerSelector", text()),
                 ("TriggerSource", text()),
                 ("TestPattern", text()),
+                ("CxpErrorCounterSelector", text()),
+                ("CxpErrorCounterValue[Errors]", Raw::Int(7)),
             ]
             .map(|(name, value)| (name.into(), value)),
         );
     }
     let sim = Simulated::new(cameras);
+    sim.state().xml = br#"<RegisterDescription><Enumeration Name="CxpErrorCounterSelector">
+<EnumEntry Name="Errors"/></Enumeration></RegisterDescription>"#
+        .into();
     pulses.reverse();
     let mut sent = 0;
     // Of the first camera.

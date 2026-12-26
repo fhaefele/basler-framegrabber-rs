@@ -79,7 +79,8 @@
 //! # Examples
 //!
 //! All need the board to themselves. `inspect` prints settings, their ranges and all
-//! counters. It writes no setting itself, but opening the board stops the generators,
+//! counters. The only thing it writes is which error counter of a camera is read, and it
+//! sets that back. But opening the board stops the generators,
 //! resets the applet and sets both front outputs to ground.
 //!
 //! ```sh

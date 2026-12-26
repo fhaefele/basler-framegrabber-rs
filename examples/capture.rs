@@ -18,7 +18,7 @@
 pub mod shared;
 
 use basler_framegrabber::parameter::*;
-use basler_framegrabber::{Board, Count, Counter, Error, Frame, Image, Wait};
+use basler_framegrabber::{Board, Count, Counter, Error, Frame, Image, LinkErrors, Wait};
 use shared::{Outcome, Pair, Pixels, Setup, moving_pattern, test_board};
 use std::cell::Cell;
 use std::hint::black_box;
@@ -250,6 +250,11 @@ impl<'a> Rig<'a> {
         Ok(())
     }
 
+    /// What the cameras counted themselves. Only while no pulses are sent.
+    fn link_errors(&self) -> [Result<LinkErrors, Error>; 2] {
+        self.channels.map(|channel| self.board.link_errors(channel))
+    }
+
     /// Holds one image of each camera at a time and copies both at once.
     pub fn capture(&self, images: u64) -> Outcome<()> {
         let [first, second] = self.channels;
@@ -258,6 +263,7 @@ impl<'a> Rig<'a> {
             Times::new(second, self.board.frequency(second)?),
         ];
         let mut steps = vec![];
+        let link_errors = self.link_errors();
         let begin = Instant::now();
         let mut waiting = Duration::ZERO;
         // The threads last for all images. They end when their `Copier` is dropped.
@@ -308,6 +314,9 @@ impl<'a> Rig<'a> {
         let elapsed = begin.elapsed();
         self.end_pulses()?;
         println!("captured {images} images of each camera");
+        for (before, after) in link_errors.into_iter().zip(self.link_errors()) {
+            report_link_errors(before, after);
+        }
         println!("measurement: processor time for waiting {waiting:?} in {elapsed:?}");
         for times in &times {
             times.report();
@@ -644,6 +653,32 @@ impl<'a> Rig<'a> {
             }
         }
         Ok(())
+    }
+}
+
+fn report_link_errors(before: Result<LinkErrors, Error>, after: Result<LinkErrors, Error>) {
+    let (before, after) = match (before, after) {
+        (Ok(before), Ok(after)) => (before, after),
+        (Err(error), _) | (_, Err(error)) => {
+            println!("measurement: errors of the link that a camera counted: {error}");
+            return;
+        }
+    };
+    let channel = after.channel();
+    if after.counts().is_empty() {
+        println!("measurement: DMA {channel}: the camera has no counters for errors of the link");
+    }
+    for (name, rise) in after.since(&before) {
+        println!(
+            "measurement: DMA {channel}: errors of the link that the camera counted during these images: {name} {rise}"
+        );
+    }
+    for error in after
+        .counts()
+        .iter()
+        .filter_map(|counter| counter.count.as_ref().err())
+    {
+        println!("measurement: {error}");
     }
 }
 

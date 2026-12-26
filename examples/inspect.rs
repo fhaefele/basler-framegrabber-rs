@@ -1,8 +1,11 @@
-//! Prints the settings and counters of an idle board. Writes no setting, but opening the
-//! board stops its generators and sets both front outputs to ground.
+//! Prints the settings and counters of an idle board. The only thing it writes is which
+//! error counter of a camera is read, and it sets that back. But opening the board stops its
+//! generators and sets both front outputs to ground.
 use basler_framegrabber::parameter::*;
 use basler_framegrabber::{Board, Counter, Result};
 use std::fmt::Debug;
+use std::thread::sleep;
+use std::time::Duration;
 
 fn show<T: Setting<Reading: Debug>, A>(board: &Board, channel: u32, parameter: Parameter<T, A>) {
     match board.read(channel, parameter) {
@@ -21,6 +24,29 @@ fn show_range<T: Number<Reading: Debug> + Debug, A>(
         Ok(limits) => println!("  {limits:?}"),
         Err(error) => println!("  {error}"),
     }
+}
+
+/// Reads the camera's own counters twice, because one value alone says little.
+fn show_link_errors(board: &Board, channel: u32) -> Result<()> {
+    let pause = Duration::from_secs(1);
+    let before = board.link_errors(channel)?;
+    sleep(pause);
+    let after = board.link_errors(channel)?;
+    if after.counts().is_empty() {
+        println!("the camera has no counters for errors of the link");
+        return Ok(());
+    }
+    println!("errors of the link that the camera counted, and their rise in {pause:?}:");
+    for (counter, (name, rise)) in after.counts().iter().zip(after.since(&before)) {
+        match &counter.count {
+            Ok(count) => println!("  {name}: {count}, rise {rise}"),
+            Err(error) => println!("  {name}: {error}"),
+        }
+    }
+    println!(
+        "  A rise of 0 does not show that the link is good, because this board is idle. `capture` shows the rise while images are transferred."
+    );
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -66,6 +92,9 @@ fn main() -> Result<()> {
                 counter.width(),
                 board.counter_maximum(channel, counter),
             );
+        }
+        if let Err(error) = show_link_errors(&board, channel) {
+            println!("errors of the link that the camera counted: {error}");
         }
     }
     board.close()
