@@ -4,6 +4,7 @@ use crate::driver::{
 use crate::error::{Error, Result};
 use crate::parameter::{self, FrontOutput, TriggerState};
 use crate::stream::Stream;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -54,13 +55,17 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The only board of this process.
 ///
-/// Dropping a board releases it but hides failures. Use [`Board::close`] to see them.
+/// Use [`Board::close`] to release it and to see what failed. Dropping it does the same,
+/// but can only print failures to standard error. In both cases the next [`Board::open`]
+/// returns them again.
 pub struct Board {
     pub(crate) driver: Arc<dyn Driver>,
     libraries: bool,
     grabber: Option<Grabber>,
     camera_control: Option<CameraControl>,
     channels: Vec<Channel>,
+    /// The release was tried, whether it succeeded or not.
+    released: bool,
     /// Whether this board wrote front output 0 and 1. The board has one register for
     /// each, which every channel reaches, so this lock is held while one is written and
     /// read back. It is never held together with a lock of a channel.
@@ -77,6 +82,9 @@ impl Board {
     /// several seconds.
     ///
     /// `expected` is the serial number of the board. Another board is refused.
+    ///
+    /// A process can open the board only once, also if opening fails, because a second
+    /// opening crashed inside the vendor's library. To try again, start a new process.
     pub fn open(expected: Option<&str>, required: &[String]) -> Result<Self> {
         Self::open_with(driver::installed()?, expected, required)
     }
@@ -93,15 +101,14 @@ impl Board {
         {
             return Err(Error::InvalidSelection);
         }
-        if !driver.ownership().take() {
-            return Err(Error::BoardInUse);
-        }
+        driver.ownership().take()?;
         let mut board = Self {
             driver,
             libraries: false,
             grabber: None,
             camera_control: None,
             channels: vec![],
+            released: false,
             front_outputs: Mutex::default(),
             serial: String::new(),
             model: String::new(),
@@ -204,7 +211,20 @@ impl Board {
         Error::from_failures(self.release())
     }
 
+    /// Does nothing the second time.
     fn release(&mut self) -> Vec<Error> {
+        if std::mem::replace(&mut self.released, true) {
+            return vec![];
+        }
+        let failures = self.release_all();
+        match Error::from_failures(failures.clone()) {
+            Ok(()) => self.driver.ownership().close(),
+            Err(error) => self.driver.ownership().condemn(error),
+        }
+        failures
+    }
+
+    fn release_all(&mut self) -> Vec<Error> {
         let mut failures = vec![];
         // Any channel can use the generator of any other. Stop all of them before the
         // first channel loses its buffers.
@@ -253,8 +273,13 @@ impl Board {
 
 impl Drop for Board {
     fn drop(&mut self) {
-        self.release();
-        self.driver.ownership().give_back();
+        if let Err(error) = Error::from_failures(self.release()) {
+            // `eprintln` would panic without a standard error.
+            let _ = writeln!(
+                std::io::stderr(),
+                "basler-framegrabber: a dropped board was not released: {error}"
+            );
+        }
     }
 }
 
@@ -399,13 +424,52 @@ mod tests {
     }
 
     #[test]
-    fn a_second_board_is_refused_until_the_first_is_closed() {
+    fn a_process_opens_the_board_only_once() {
         let sim = Simulated::new(pair());
         let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+        sim.take_steps();
         assert_eq!(open_error(&sim, &[]), Error::BoardInUse);
         board.close().unwrap();
-        Board::open_with(sim.clone(), None, &[]).unwrap();
+        assert!(!sim.take_steps().is_empty());
+        assert_eq!(open_error(&sim, &[]), Error::BoardClosed);
+        assert_eq!(sim.take_steps(), []);
         sim.assert_released();
+
+        let sim = Simulated::new(pair());
+        assert!(matches!(
+            open_error(&sim, &["cam-z"]),
+            Error::MissingCameras { .. }
+        ));
+        sim.take_steps();
+        assert_eq!(open_error(&sim, &[]), Error::BoardClosed);
+        assert_eq!(sim.take_steps(), []);
+    }
+
+    #[test]
+    fn failures_of_a_dropped_board_are_reported_by_the_next_open() {
+        for dropped in [false, true] {
+            let sim = Simulated::new(pair());
+            let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+            sim.fail(Operation::DisconnectCamera, 0, -1015);
+            let failed = Error::Cleanup {
+                cause: None,
+                failures: vec![Error::Driver {
+                    channel: Some(0),
+                    fault: fault(Operation::DisconnectCamera, Library::SisoGenicam, -1015),
+                }],
+            };
+            if dropped {
+                drop(board);
+            } else {
+                assert_eq!(board.close(), Err(failed.clone()));
+            }
+            assert_eq!(
+                open_error(&sim, &[]),
+                Error::BoardUnusable {
+                    cause: Box::new(failed)
+                }
+            );
+        }
     }
 
     #[test]

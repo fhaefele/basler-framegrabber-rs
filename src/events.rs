@@ -106,10 +106,6 @@ mod tests {
         );
         board.close().unwrap();
         sim.assert_released();
-
-        let board = Board::open_with(sim.clone(), None, &[]).unwrap();
-        board.enable_missed_events(1).unwrap();
-        assert_eq!(board.missed_events(1), Ok(0));
     }
 
     #[test]

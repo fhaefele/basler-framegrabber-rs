@@ -10,14 +10,15 @@
 //! the front outputs, which belong to the whole board, have their own.
 
 use crate::Counter;
-use crate::error::Fault;
+use crate::error::{Error, Fault};
 use crate::parameter::{
     AreaTriggerMode, BitAlignment, BufferFormat, FrontOutput, LinkFormat, LinkTriggerSource,
     OverflowEvents, StatisticsSource, TriggerState,
 };
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[cfg(feature = "sdk")]
 mod sdk;
@@ -177,7 +178,7 @@ pub struct FloatLimits {
 /// Safe methods borrow the handles they use. Methods that end the life of a handle
 /// are unsafe, because the types do not record which handles depend on it.
 pub trait Driver: Send + Sync {
-    /// Whether this process has a board open. Belongs to the library, not to a board.
+    /// What this process did with the board. Belongs to the library, not to a board.
     fn ownership(&self) -> &Ownership;
     /// Counts written by the driver's event thread, which may run until the end of the
     /// process.
@@ -307,23 +308,74 @@ pub trait Driver: Send + Sync {
     fn disable_event(&self, grabber: &Grabber, mask: u64) -> Call<()>;
 }
 
-/// The vendor library serves one owner per process.
+/// What this process did with the board.
+///
+/// The vendor's library serves one owner at a time. A second opening in one process
+/// crashed inside its camera part on a board, so there is no way back to [`Use::Never`].
 #[derive(Debug)]
-pub struct Ownership(AtomicBool);
+pub struct Ownership(Mutex<Use>);
+
+#[derive(Debug)]
+enum Use {
+    #[cfg_attr(not(any(feature = "sdk", test)), allow(dead_code))]
+    Never,
+    Open,
+    Closed,
+    /// Something that needs the end of the process failed.
+    Unusable(Error),
+}
 
 impl Ownership {
     #[cfg(any(feature = "sdk", test))]
     const fn new() -> Self {
-        Self(AtomicBool::new(false))
+        Self(Mutex::new(Use::Never))
     }
 
-    /// False if there is an owner already.
-    pub fn take(&self) -> bool {
-        !self.0.swap(true, Ordering::AcqRel)
+    fn state(&self) -> MutexGuard<'_, Use> {
+        // Every change is one assignment.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn give_back(&self) {
-        self.0.store(false, Ordering::Release);
+    /// Fails unless this is the first owner in this process.
+    pub fn take(&self) -> crate::Result<()> {
+        let mut state = self.state();
+        match &*state {
+            Use::Never => {
+                *state = Use::Open;
+                Ok(())
+            }
+            Use::Open => Err(Error::BoardInUse),
+            Use::Closed => Err(Error::BoardClosed),
+            Use::Unusable(cause) => Err(unusable_board(cause)),
+        }
+    }
+
+    pub fn usable(&self) -> crate::Result<()> {
+        match &*self.state() {
+            Use::Unusable(cause) => Err(unusable_board(cause)),
+            Use::Never | Use::Open | Use::Closed => Ok(()),
+        }
+    }
+
+    /// Makes the board unusable until the process ends. The first cause stays.
+    pub fn condemn(&self, cause: Error) {
+        let mut state = self.state();
+        if !matches!(*state, Use::Unusable(_)) {
+            *state = Use::Unusable(cause);
+        }
+    }
+
+    pub fn close(&self) {
+        let mut state = self.state();
+        if matches!(*state, Use::Open) {
+            *state = Use::Closed;
+        }
+    }
+}
+
+fn unusable_board(cause: &Error) -> Error {
+    Error::BoardUnusable {
+        cause: Box::new(cause.clone()),
     }
 }
 

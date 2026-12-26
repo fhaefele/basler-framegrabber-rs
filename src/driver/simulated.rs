@@ -7,7 +7,7 @@ use crate::parameter::Raw;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::num::NonZero;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 const GRABBER: usize = 1;
@@ -80,6 +80,8 @@ pub struct State {
     violations: Vec<String>,
     libraries: bool,
     grabber: bool,
+    /// The grabber was open at some time.
+    opened: bool,
     control: bool,
     rings: HashMap<usize, Ring>,
     next_ring: usize,
@@ -207,6 +209,7 @@ impl Simulated {
                 violations: vec![],
                 libraries: false,
                 grabber: false,
+                opened: false,
                 control: false,
                 rings: HashMap::new(),
                 next_ring: FIRST_RING,
@@ -338,8 +341,8 @@ impl Simulated {
         assert!(state.rings.is_empty(), "buffers are still allocated");
         assert!(state.cameras.iter().all(|c| !c.connected && !c.acquiring));
         assert_eq!((state.registered, state.enabled), (0, 0));
-        assert!(self.ownership.take(), "the board still has an owner");
-        self.ownership.give_back();
+        let reopened = self.ownership.take();
+        assert!(reopened != Err(Error::BoardInUse), "the board has an owner");
     }
 
     fn call(
@@ -520,7 +523,11 @@ impl Driver for Simulated {
     }
 
     fn open_grabber(&self) -> Call<Grabber> {
-        self.call(Operation::OpenGrabber, None, "")?.grabber = true;
+        let operation = Operation::OpenGrabber;
+        let mut state = self.call(operation, None, "")?;
+        let first = !std::mem::replace(&mut state.opened, true);
+        state.require(first, operation, "opened twice in one process");
+        state.grabber = true;
         Ok(Grabber::new(address(GRABBER)))
     }
     unsafe fn free_grabber(&self, _: Grabber) -> Call<()> {

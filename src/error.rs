@@ -15,6 +15,14 @@ pub enum Error {
     InvalidSelection,
     /// This process already holds the board.
     BoardInUse,
+    /// This process opened the board before. Each process can do so only once, because a
+    /// second opening crashed inside the vendor's library. Start a new process.
+    BoardClosed,
+    /// After `cause` the board cannot be used until this process ends. Buffers stay
+    /// allocated and the board stays open if images could still be written.
+    BoardUnusable {
+        cause: Box<Error>,
+    },
     UnsupportedSdk {
         version: String,
     },
@@ -33,7 +41,7 @@ pub enum Error {
     UnsupportedApplet {
         found: String,
     },
-    /// Required cameras that did not answer. A later open may find them.
+    /// Required cameras that did not answer. A new process may find them.
     MissingCameras {
         missing: Vec<String>,
         found: Vec<String>,
@@ -318,6 +326,13 @@ impl fmt::Display for Error {
                 f.write_str("select up to four distinct camera serial numbers")
             }
             Self::BoardInUse => f.write_str("this process already uses the frame grabber"),
+            Self::BoardClosed => {
+                f.write_str("this process already used the frame grabber once, start a new process")
+            }
+            Self::BoardUnusable { cause } => write!(
+                f,
+                "the frame grabber is unusable until this process ends: {cause}"
+            ),
             Self::UnsupportedSdk { version } => {
                 write!(f, "unsupported Framegrabber SDK {version}, need 5.11")
             }
