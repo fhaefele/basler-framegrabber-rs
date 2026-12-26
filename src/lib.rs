@@ -8,7 +8,8 @@
 //!
 //! Keep triggers stopped until every channel has started. A frame number is local to
 //! one acquisition of one channel, and a timestamp describes a transfer. Neither proves
-//! that images were exposed together. [`Board::lost`] counts the
+//! that images were exposed together. [`Frame::session`] tells whether two channels were
+//! started together, so that their numbers can be compared. [`Board::lost`] counts the
 //! images that arrived while every buffer was occupied, and [`Frame::missing_before`] also
 //! those that were refused with an error.
 //!

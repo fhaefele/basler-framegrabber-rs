@@ -71,6 +71,39 @@ pub(crate) struct GeneratorState {
     pub starts: u32,
 }
 
+/// Tells which channels started without a pulse in between, see [`Frame::session`].
+///
+/// [`Frame::session`]: crate::Frame::session
+pub(crate) struct Session {
+    number: u64,
+    /// Pulses may have come since the first start of this session.
+    pulsed: bool,
+}
+
+impl Session {
+    /// Call this before a generator starts, and when an image shows that pulses came.
+    pub fn pulse(&mut self) {
+        self.pulsed = true;
+    }
+
+    /// The session of a channel that starts now, with its triggers stopped.
+    pub fn join(&mut self) -> u64 {
+        if std::mem::take(&mut self.pulsed) {
+            self.number += 1;
+        }
+        self.number
+    }
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            number: 1,
+            pulsed: false,
+        }
+    }
+}
+
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Every change is recorded before the call that makes it, so the state is usable
     // even after a panic elsewhere.
@@ -101,6 +134,8 @@ pub struct Board {
     /// It can be taken while the locks of a channel are held, and no camera is called and no
     /// other lock is taken under it.
     generators: [Mutex<GeneratorState>; CHANNELS as usize],
+    /// Locked only for a moment. Any other lock can be held meanwhile.
+    pub(crate) session: Mutex<Session>,
     pub serial: String,
     pub model: String,
     /// Version of the Framegrabber SDK.
@@ -153,6 +188,7 @@ impl Board {
             released: false,
             not_grounded: Mutex::default(),
             generators: Default::default(),
+            session: Mutex::default(),
             serial: String::new(),
             model: String::new(),
             version: String::new(),

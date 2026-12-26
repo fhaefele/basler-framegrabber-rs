@@ -19,6 +19,8 @@ pub(crate) struct Stream {
     phase: Phase,
     /// Tells this acquisition from later ones on the same channel.
     start: u64,
+    /// See [`Frame::session`].
+    session: u64,
     /// Images that the caller holds. They read the buffers without a lock.
     borrowed: usize,
     /// What failed while images were dropped, until a call can return it.
@@ -45,12 +47,13 @@ enum Dma {
 
 impl Stream {
     /// Before anything runs. `start` is the number of the acquisition.
-    fn new(memory: Memory, start: u64) -> Self {
+    fn new(memory: Memory, start: u64, session: u64) -> Self {
         Self {
             memory,
             last: 0,
             phase: Phase::Starting,
             start,
+            session,
             borrowed: 0,
             unreported: vec![],
             dma: Dma::Stopped(Instant::now()),
@@ -85,6 +88,14 @@ const POLL_INTERVAL: Duration = Duration::from_micros(250);
 pub struct Frame {
     /// Counts the images of this acquisition from 1, with 64 bits. Lost images count too.
     pub number: u64,
+    /// The same for all channels that were started without a pulse in between, and larger
+    /// after each later start. So the images of two channels can belong to the same pulse
+    /// only if both `session` and `number` are equal. If only one of the channels was
+    /// restarted, they differ from then on until both are started again.
+    ///
+    /// Pulses are assumed to have come if any generator of the board was started or an image
+    /// was taken from any channel.
+    pub session: u64,
     /// Images between the previous delivered one and this one that were not delivered.
     /// They were lost because every buffer was occupied, or refused with an error such as
     /// [`Error::TransferSize`].
@@ -309,7 +320,9 @@ impl Board {
             }
         };
         control.starts += 1;
-        let stream = stream.insert(Stream::new(memory, control.starts));
+        // The generators cannot start until this channel has.
+        let session = lock(&self.session).join();
+        let stream = stream.insert(Stream::new(memory, control.starts, session));
         // The grabber must listen before the camera sends, or it may start in the
         // middle of an image.
         let permit = ownership.permit()?;
@@ -602,9 +615,10 @@ impl Board {
     /// # Two cameras
     ///
     /// An image can come after the deadline or not at all, so the images of two calls need
-    /// not belong together. Compare their numbers. They count from the start of each channel,
-    /// so equal numbers belong to the same pulse if both channels were started before the
-    /// first one and nothing was lost without a number, see [`Board::lost`].
+    /// not belong together. Compare [`Frame::session`] and [`Frame::number`]. The numbers count
+    /// from the start of each channel, and the sessions tell whether both were started before
+    /// the first pulse. If both are equal, the images belong to the same pulse, unless a
+    /// camera skipped one or an image was lost without a number, see [`Board::lost`].
     ///
     /// ```no_run
     /// # use basler_framegrabber::{Board, Image, Result, Wait};
@@ -652,6 +666,7 @@ impl Board {
             .driver
             .take_image(self.grabber(), dma, stream.memory.buffers())
             .map_err(|fault| fault.on(dma))?;
+        lock(&self.session).pulse();
         match self.inspect(channel, stream, index) {
             Ok((frame, pixels)) => {
                 stream.last = frame.number;
@@ -718,6 +733,7 @@ impl Board {
             .map_err(|fault| fault.on(dma))?;
         let frame = Frame {
             number,
+            session: stream.session,
             missing_before: number - stream.last - 1,
             lost_since_start: lost,
             ticks,
@@ -817,6 +833,7 @@ mod tests {
                 image.frame(),
                 Frame {
                     number: round,
+                    session: 1,
                     missing_before: 0,
                     lost_since_start: 0,
                     ticks: 1000 * round,
@@ -963,6 +980,74 @@ mod tests {
         board.stop(1).unwrap();
         assert_eq!(receive(), None);
         board.stop(0).unwrap();
+    }
+
+    #[test]
+    fn a_pair_does_not_cross_a_restart() {
+        for restarted in [0, 1] {
+            let other = 1 - restarted;
+            let (sim, board) = board();
+            for channel in [0, 1] {
+                board.start(channel, BUFFERS).unwrap();
+            }
+            let mut held = [None, None];
+            let mut receive = || {
+                let pair = example::receive_pair(&board, &mut held).unwrap();
+                pair.map(|pair| pair.map(|image| image.raw()[0]))
+            };
+            let restart = |channel| {
+                board.stop(channel).unwrap();
+                board.start(channel, BUFFERS).unwrap();
+            };
+            for state in [TriggerState::Active, TriggerState::SyncStop] {
+                board.write(0, TRIGGER_STATE, state).unwrap();
+            }
+            sim.deliver(other, &[1; 8]);
+            assert_eq!(receive(), None);
+            restart(restarted);
+            sim.deliver(restarted, &[2; 8]);
+            assert_eq!(receive(), None, "both have the number 1");
+            // Later images do not fit either.
+            sim.deliver(0, &[3; 8]);
+            sim.deliver(1, &[3; 8]);
+            assert_eq!(receive(), None);
+            // Not even if the other channel follows, because images came in between.
+            restart(other);
+            sim.deliver(other, &[4; 8]);
+            assert_eq!(receive(), None);
+        }
+    }
+
+    #[test]
+    fn channels_that_start_without_a_pulse_in_between_share_a_session() {
+        let (sim, board) = board();
+        let session = |channel| {
+            sim.deliver(channel, &IMAGE);
+            image(&board, channel).frame().session
+        };
+        let restart = |channel| {
+            board.stop(channel).unwrap();
+            board.start(channel, BUFFERS).unwrap();
+        };
+        board.start(0, BUFFERS).unwrap();
+        // Neither a failed start nor another one makes a difference.
+        sim.fail(Operation::StartCamera, 1, -1015);
+        board.start(1, BUFFERS).unwrap_err();
+        sim.heal();
+        restart(1);
+        restart(1);
+        assert_eq!([0, 1].map(session), [1, 1]);
+        restart(1);
+        restart(0);
+        assert_eq!([0, 1].map(session), [2, 2]);
+
+        // Pulses can also come without an image that is taken.
+        restart(1);
+        for state in [TriggerState::Active, TriggerState::SyncStop] {
+            board.write(1, TRIGGER_STATE, state).unwrap();
+        }
+        restart(0);
+        assert_eq!([0, 1].map(session), [4, 3]);
     }
 
     #[test]

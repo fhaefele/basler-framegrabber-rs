@@ -162,6 +162,7 @@ impl Board {
             // Remember what to undo before the write, because a failed write may still
             // have an effect.
             generator.may_run = true;
+            lock(&self.session).pulse();
         }
         let applied = self.store(channel, parameter, value);
         // After an error the generator may run, even if this was a stop.
