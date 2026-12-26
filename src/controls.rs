@@ -32,6 +32,10 @@ impl Source {
         }
     }
 
+    fn is_trigger(self) -> bool {
+        matches!(self, Self::AppletWord(Applet::TriggerState))
+    }
+
     /// The front connector exists once per board, whichever channel reaches it.
     fn is_board_wide(self) -> bool {
         self.front_output().is_some() || matches!(self, Self::AppletWord(Applet::FrontInputs))
@@ -88,7 +92,9 @@ impl Board {
     /// [`Parameter::tolerance`].
     ///
     /// While a channel acquires, only its trigger state and the front outputs can be
-    /// written.
+    /// written. These writes wait neither for a camera nor for a start or stop of a channel.
+    /// A generator does not start while [`Board::start`] needs it stopped, see
+    /// [`Error::StartInProgress`].
     ///
     /// After [`Error::BoardUnusable`] the generators can still be stopped and the outputs set
     /// to ground. Every other write is refused.
@@ -116,31 +122,45 @@ impl Board {
         }
         let channel = self.channel(channel)?;
         let value = value.into();
-        let mut control = lock(&channel.control);
-        if !parameter.spec.live && self.may_acquire(channel) {
+        if parameter.spec.source.is_trigger() {
+            return self.switch_generator(channel, parameter, value);
+        }
+        let _serialized = lock(&channel.control);
+        if self.may_acquire(channel) {
             return Err(Error::Acquiring {
                 channel: channel.camera.dma,
             });
         }
-        let is_trigger = matches!(
-            parameter.spec.source,
-            Source::AppletWord(Applet::TriggerState)
-        );
+        self.driver.ownership().usable()?;
+        self.store(channel, parameter, value)
+    }
+
+    /// Writes the trigger state. Waits for no call to a camera, so that pulses can be
+    /// stopped at any time.
+    fn switch_generator<T: Setting>(
+        &self,
+        channel: &Channel,
+        parameter: Parameter<T, ReadWrite>,
+        value: T,
+    ) -> Result<T> {
         let active = Symbol::TriggerState(TriggerState::Active);
-        let activates =
-            is_trigger && value.encode(&*self.driver) == Raw::Word(self.driver.code(active));
-        if activates || !is_trigger {
+        let activates = value.encode(&*self.driver) == Raw::Word(self.driver.code(active));
+        let mut generator = lock(self.generator(channel.camera.dma));
+        if activates {
             // Stopping a generator is allowed on every board.
             self.driver.ownership().usable()?;
+            if generator.starts > 0 {
+                return Err(Error::StartInProgress {
+                    channel: channel.camera.dma,
+                });
+            }
+            // Remember what to undo before the write, because a failed write may still
+            // have an effect.
+            generator.may_run = true;
         }
-        // Remember what to undo before the write, because a failed write may still
-        // have an effect.
-        control.triggers |= activates;
         let applied = self.store(channel, parameter, value);
-        if is_trigger {
-            // After an error the generator may run, even if this was a stop.
-            control.triggers = activates || applied.is_err();
-        }
+        // After an error the generator may run, even if this was a stop.
+        generator.may_run = activates || applied.is_err();
         applied
     }
 

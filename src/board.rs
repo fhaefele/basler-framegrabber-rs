@@ -25,8 +25,8 @@ pub struct Camera {
 
 /// One connected camera with its DMA channel.
 ///
-/// Take `control` before `stream`. Only `stream` is held while an image is taken, so that
-/// a trigger can be switched meanwhile, and none while images are read or waited for.
+/// Take `control` before `stream`. Only `stream` is held while an image is taken, and none
+/// while images are read or waited for.
 pub(crate) struct Channel {
     pub camera: Camera,
     pub handle: CameraHandle,
@@ -40,8 +40,6 @@ pub(crate) struct Channel {
 /// What this board changed on a channel and has to undo.
 #[derive(Default)]
 pub(crate) struct Control {
-    /// The trigger system may be running.
-    pub triggers: bool,
     /// The camera may be sending images. Independent of the buffers, because a camera
     /// that lost its link never confirms a stop.
     pub camera_running: bool,
@@ -50,6 +48,15 @@ pub(crate) struct Control {
     /// The event for missing camera responses while the driver may still have its
     /// callback, or 0. Tells what to remove, not whether counting works.
     pub registered_event: u64,
+}
+
+/// The generator of one channel.
+#[derive(Default)]
+pub(crate) struct GeneratorState {
+    /// Has to be stopped at the release.
+    pub may_run: bool,
+    /// How many starts of channels are in progress that need it stopped.
+    pub starts: u32,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,6 +84,11 @@ pub struct Board {
     /// register for each, which every channel reaches, so this lock is held while one is
     /// written and read back. It is never held together with a lock of a channel.
     pub(crate) not_grounded: Mutex<[bool; 2]>,
+    /// By DMA channel, because a camera can listen to the generator of any channel. The
+    /// trigger state of a channel is written, and read before a start, only under its lock.
+    /// It can be taken while the locks of a channel are held, and no camera is called and no
+    /// other lock is taken under it.
+    generators: [Mutex<GeneratorState>; CHANNELS as usize],
     pub serial: String,
     pub model: String,
     /// Version of the Framegrabber SDK.
@@ -128,6 +140,7 @@ impl Board {
             touched: false,
             released: false,
             not_grounded: Mutex::default(),
+            generators: Default::default(),
             serial: String::new(),
             model: String::new(),
             version: String::new(),
@@ -230,6 +243,11 @@ impl Board {
             .ok_or(Error::UnknownChannel { channel: dma })
     }
 
+    /// `channel` is one of the four of the board, with or without a camera.
+    pub(crate) fn generator(&self, channel: u32) -> &Mutex<GeneratorState> {
+        &self.generators[channel as usize]
+    }
+
     pub(crate) fn grabber(&self) -> &Grabber {
         self.grabber
             .as_ref()
@@ -269,7 +287,7 @@ impl Board {
         // Any channel can use the generator of any other. Stop all of them before the
         // first channel loses its buffers.
         for channel in &self.channels {
-            if lock(&channel.control).triggers {
+            if lock(self.generator(channel.camera.dma)).may_run {
                 let stopped = self.store(channel, parameter::TRIGGER_STATE, TriggerState::SyncStop);
                 failures.extend(stopped.err());
             }

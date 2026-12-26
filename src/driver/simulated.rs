@@ -75,6 +75,8 @@ pub struct State {
     pub xml: Vec<u8>,
     /// How long a camera takes to stop.
     pub camera_stop_delay: Duration,
+    /// How often a camera was told to stop.
+    pub camera_stops: usize,
     /// How long the board may write after DMA was told to stop.
     pub dma_stop_delay: Duration,
     /// Values that a device keeps whatever is written, by channel and parameter.
@@ -222,6 +224,7 @@ impl Simulated {
                 events_exist: true,
                 read_delay: Duration::ZERO,
                 camera_stop_delay: Duration::ZERO,
+                camera_stops: 0,
                 dma_stop_delay: Duration::from_millis(100),
                 symbols: vec![],
                 faults: vec![],
@@ -682,7 +685,10 @@ impl Driver for Simulated {
         Ok(())
     }
     fn stop_camera(&self, camera: &CameraHandle) -> Call<()> {
-        let delay = self.state().camera_stop_delay;
+        let mut state = self.state();
+        state.camera_stops += 1;
+        let delay = state.camera_stop_delay;
+        drop(state);
         std::thread::sleep(delay);
         let (mut state, position) = self.camera_call(Operation::StopCamera, camera, "")?;
         state.cameras[position].acquiring = false;

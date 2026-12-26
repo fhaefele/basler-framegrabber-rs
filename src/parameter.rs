@@ -30,8 +30,6 @@ pub enum ReadOnly {}
 pub(crate) struct Spec {
     pub name: &'static str,
     pub source: Source,
-    /// Can be written while images arrive.
-    pub live: bool,
     /// `None` if only an equal value is accepted.
     pub tolerance: Option<Tolerance>,
 }
@@ -53,16 +51,10 @@ impl<T, A> Parameter<T, A> {
             spec: Spec {
                 name,
                 source,
-                live: false,
                 tolerance: None,
             },
             marker: PhantomData,
         }
-    }
-
-    const fn live(mut self) -> Self {
-        self.spec.live = true;
-        self
     }
 
     const fn within(mut self, absolute: f64) -> Self {
@@ -177,7 +169,7 @@ pub const TEST_PATTERN: Parameter<String> = Parameter::new("TestPattern", Camera
 /// Runs or stops the channel's trigger system. Activate it only after acquisition
 /// has started. Can be written while images arrive.
 pub const TRIGGER_STATE: Parameter<TriggerState> =
-    Parameter::new("TriggerState", AppletWord(Applet::TriggerState)).live();
+    Parameter::new("TriggerState", AppletWord(Applet::TriggerState));
 pub const AREA_TRIGGER_MODE: Parameter<AreaTriggerMode> =
     Parameter::new("AreaTriggerMode", AppletWord(Applet::AreaTriggerMode));
 /// Rate of the channel's generator in hertz.
@@ -211,14 +203,12 @@ pub const OVERFLOW_EVENT_SELECT: Parameter<OverflowEvents> =
 pub const FRONT_OUTPUT_0: Parameter<FrontOutput> = Parameter::new(
     "TriggerOutSelectFrontGPO0",
     AppletWord(Applet::FrontOutput0),
-)
-.live();
+);
 /// Signal on front output 1, otherwise like [`FRONT_OUTPUT_0`].
 pub const FRONT_OUTPUT_1: Parameter<FrontOutput> = Parameter::new(
     "TriggerOutSelectFrontGPO1",
     AppletWord(Applet::FrontOutput1),
-)
-.live();
+);
 /// Levels of the four front inputs, bit 0 for input 0.
 pub const FRONT_INPUTS: Parameter<u32, ReadOnly> =
     Parameter::new("FrontGPI", AppletWord(Applet::FrontInputs));

@@ -107,6 +107,11 @@ pub enum Error {
         channel: u32,
         generator: u32,
     },
+    /// The generator of this channel cannot run while a channel that listens to it starts.
+    /// Try again after [`Board::start`](crate::Board::start) has returned.
+    StartInProgress {
+        channel: u32,
+    },
     /// The image size and buffer count cannot be allocated.
     InvalidLayout {
         channel: u32,
@@ -455,6 +460,10 @@ impl fmt::Display for Error {
             Self::TriggersRunning { channel, generator } => write!(
                 f,
                 "DMA channel {channel}: stop the triggers of channel {generator} before starting"
+            ),
+            Self::StartInProgress { channel } => write!(
+                f,
+                "DMA channel {channel}: the triggers cannot run while acquisition starts"
             ),
             Self::InvalidLayout {
                 channel,

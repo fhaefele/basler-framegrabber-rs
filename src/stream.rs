@@ -242,12 +242,26 @@ impl Layout {
     }
 }
 
+/// Generators that do not start as long as this exists.
+struct StoppedGenerators<'a> {
+    board: &'a Board,
+    channels: Vec<u32>,
+}
+
+impl Drop for StoppedGenerators<'_> {
+    fn drop(&mut self) {
+        for channel in &self.channels {
+            lock(self.board.generator(*channel)).starts -= 1;
+        }
+    }
+}
+
 impl Board {
     /// Starts endless acquisition into `buffers` images of DMA memory.
     ///
     /// Triggers must be stopped, on this channel and on the one whose generator the
-    /// camera listens to, and stay stopped during the call. After an error call
-    /// [`Board::stop`], which undoes a partial start.
+    /// camera listens to. During the call this library does not start them. After an error
+    /// call [`Board::stop`], which undoes a partial start.
     pub fn start(&self, channel: u32, buffers: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let dma = channel.camera.dma;
@@ -257,7 +271,7 @@ impl Board {
         if stream.as_ref().is_some_and(Stream::may_run) {
             return Err(Error::Acquiring { channel: dma });
         }
-        self.require_stopped_triggers(channel)?;
+        let _stopped = self.keep_triggers_stopped(channel)?;
         // A camera that still sends would start in the middle of an image.
         self.stop_camera(channel, &mut control)?;
         let width = self.load(channel, parameter::WIDTH)?;
@@ -326,15 +340,21 @@ impl Board {
         lock(&channel.stream).as_ref().is_some_and(Stream::may_run)
     }
 
-    /// Checks the channel's own generator and the one that its camera listens to.
-    fn require_stopped_triggers(&self, channel: &Channel) -> Result<()> {
+    /// Checks the channel's own generator and the one that its camera listens to, and lets
+    /// neither start until the result is dropped. They can still be stopped meanwhile.
+    fn keep_triggers_stopped(&self, channel: &Channel) -> Result<StoppedGenerators<'_>> {
         let dma = channel.camera.dma;
         let source = self.load(channel, parameter::LINK_TRIGGER_SOURCE)?;
         let feeding = source.known().map(|source| source.0.channel());
         let stopped = self
             .driver
             .code(Symbol::TriggerState(TriggerState::SyncStop));
+        let mut kept = StoppedGenerators {
+            board: self,
+            channels: vec![],
+        };
         for generator in [Some(dma), feeding].into_iter().flatten() {
+            let mut locked = lock(self.generator(generator));
             let state = self
                 .driver
                 .word(self.grabber(), generator, Applet::TriggerState)
@@ -349,8 +369,10 @@ impl Board {
                     generator,
                 });
             }
+            locked.starts += 1;
+            kept.channels.push(generator);
         }
-        Ok(())
+        Ok(kept)
     }
 
     fn configure_buffers(&self, channel: &Channel, layout: &Layout) -> Result<()> {
@@ -1076,6 +1098,75 @@ mod tests {
             board.start(1, BUFFERS),
             Err(Error::Acquiring { channel: 1 })
         );
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    /// Makes calls while another thread waits for a camera that needs two seconds.
+    fn while_a_camera_is_slow(
+        sim: &Simulated,
+        board: &Board,
+        slow: impl FnOnce() -> Result<()> + Send,
+        meanwhile: impl FnOnce(),
+    ) {
+        sim.state().camera_stop_delay = Duration::from_secs(2);
+        let calls = sim.state().camera_stops;
+        std::thread::scope(|scope| {
+            let slow = scope.spawn(slow);
+            let limit = late();
+            while sim.state().camera_stops == calls {
+                assert!(Instant::now() < limit, "the camera was not called");
+                std::thread::yield_now();
+            }
+            assert!(board.channel(1).unwrap().control.try_lock().is_err());
+            let begin = Instant::now();
+            meanwhile();
+            assert!(begin.elapsed() < Duration::from_millis(100));
+            assert!(!slow.is_finished());
+            slow.join().unwrap().unwrap();
+        });
+        sim.state().camera_stop_delay = Duration::ZERO;
+    }
+
+    #[test]
+    fn triggers_can_be_stopped_while_a_camera_stops() {
+        let (sim, board) = running_board();
+        board.write(1, TRIGGER_STATE, TriggerState::Active).unwrap();
+        let stop = || {
+            let state = TriggerState::SyncStop;
+            assert_eq!(board.write(1, TRIGGER_STATE, state), Ok(state));
+        };
+        while_a_camera_is_slow(&sim, &board, || board.stop(1), stop);
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn triggers_can_be_stopped_but_not_started_while_a_channel_starts() {
+        let (sim, board) = running_board();
+        let source = LinkTriggerSource(Generator::A);
+        sim.fail(Operation::StopCamera, 1, -1015);
+        board.stop(1).unwrap_err();
+        sim.heal();
+        board.write(1, LINK_TRIGGER_SOURCE, source).unwrap();
+        let switch = |channel, state| board.write(channel, TRIGGER_STATE, state).map(drop);
+        // The start has to stop the camera first.
+        let meanwhile = || {
+            for channel in [0, 1] {
+                let refused = Err(Error::StartInProgress { channel });
+                assert_eq!(switch(channel, TriggerState::Active), refused);
+                assert_eq!(switch(channel, TriggerState::SyncStop), Ok(()));
+            }
+        };
+        while_a_camera_is_slow(&sim, &board, || board.start(1, BUFFERS), meanwhile);
+        switch(0, TriggerState::Active).unwrap();
+
+        // A start that fails does not block them for longer.
+        switch(0, TriggerState::SyncStop).unwrap();
+        board.stop(1).unwrap();
+        sim.fail(Operation::StartDma, 1, -2040);
+        board.start(1, BUFFERS).unwrap_err();
+        switch(1, TriggerState::Active).unwrap();
         board.close().unwrap();
         sim.assert_released();
     }

@@ -6,8 +6,9 @@
 //! Methods take `&self` because the vendor states that the API may be used from several
 //! threads as long as no two of them control the same feature or DMA channel.
 //! [`Board`](crate::Board) keeps that rule. Settings of a camera or an applet channel are
-//! written under the lock of that channel, its images are handled under a second one, and
-//! the front outputs, which belong to the whole board, have their own.
+//! written under the lock of that channel, and its images are handled under a second one.
+//! The trigger state of each channel and the front outputs, which belong to the whole
+//! board, have their own.
 
 use crate::Counter;
 use crate::error::{Error, Fault};
@@ -60,7 +61,13 @@ macro_rules! handles {
         // at the same time. The vendor's one condition is that no two threads control the
         // same feature or DMA channel, and `Board` meets it for all state behind a handle:
         // - Applet registers of a channel, its event callback, and the settings and
-        //   acquisition of its camera change only under that channel's `control` lock.
+        //   acquisition of its camera change only under that channel's `control` lock,
+        //   except for its trigger state.
+        // - The trigger state of a channel changes only under the lock of its generator. It
+        //   can change while another thread starts or stops acquisition on that channel.
+        //   The vendor's text does not say whether both count as controlling the channel.
+        //   We assume that they do not, because the trigger state is a register of its own
+        //   that DMA does not use.
         // - The text cache of a camera, whose pointers the next call may invalidate, is
         //   used and copied under the same lock.
         // - The registers of the front outputs change only under `not_grounded`.
