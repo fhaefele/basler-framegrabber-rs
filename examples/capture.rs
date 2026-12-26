@@ -322,8 +322,8 @@ impl<'a> Rig<'a> {
             times.report();
         }
         println!(
-            "measurement: longest copy step of the receiving thread {:?}",
-            steps.iter().max()
+            "measurement: longest copy step of the receiving thread {}",
+            longest(&steps)
         );
         for times in &times {
             let channel = times.channel;
@@ -729,6 +729,14 @@ fn last(times: &[Duration]) -> String {
     }
 }
 
+/// `times` has one entry for each image from the first.
+pub fn longest(times: &[Duration]) -> String {
+    match (0..times.len()).max_by_key(|index| times[*index]) {
+        Some(index) => format!("{:?} at image {}", times[index], index + 1),
+        None => "none".into(),
+    }
+}
+
 /// When the images of one channel were transferred and taken, and what the program did in
 /// between.
 pub struct Times {
@@ -809,10 +817,10 @@ impl Times {
         // An image is also received late if the copy before it took long.
         let before = slowest.checked_sub(1).map(|before| copies[before]);
         println!(
-            "measurement: DMA {channel}: slowest image {}, its copy took {:?}, the copy before {before:?}, longest copy {:?}",
+            "measurement: DMA {channel}: slowest image {}, its copy took {:?}, the copy before {before:?}, longest copy {}",
             slowest + 1,
             copies[slowest],
-            copies.iter().max()
+            longest(copies)
         );
     }
 }

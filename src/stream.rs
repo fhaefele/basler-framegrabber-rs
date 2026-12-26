@@ -474,7 +474,8 @@ impl Board {
     /// can still end after this call, but moves no memory, and the start ends after it.
     ///
     /// All this goes for every later call as well, whichever channel it stops and whether that
-    /// succeeds, because each returns [`Error::BoardUnusable`].
+    /// succeeds, because each returns [`Error::BoardUnusable`], unless images of its channel
+    /// are held. Then it returns [`Error::ImagesBorrowed`] at once.
     pub fn stop(&self, channel: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let mut control = lock(&channel.control);
@@ -1764,6 +1765,28 @@ mod tests {
             board.close().unwrap_err();
             assert_eq!(sim.allocated(), 2, "nothing is freed any more");
         }
+    }
+
+    #[test]
+    fn a_start_checks_the_board_before_its_last_setting_too() {
+        let (sim, board) = board_that_cannot_stop();
+        sim.take_steps();
+        std::thread::scope(|scope| {
+            let mut hold = sim.hold(Operation::WriteParameter);
+            let start = scope.spawn(|| board.start(1, BUFFERS + 1));
+            hold.reached();
+            for _ in 1..5 {
+                let next = sim.hold(Operation::WriteParameter);
+                drop(std::mem::replace(&mut hold, next));
+                hold.reached();
+            }
+            // During the fifth write. Only that of `FG_TIMEOUT` is left.
+            board.stop(0).unwrap_err();
+            drop(hold);
+            assert_eq!(start.join().unwrap(), Err(unusable()));
+        });
+        assert_eq!(sim.count_steps(Operation::WriteParameter), 5);
+        board.close().unwrap_err();
     }
 
     #[test]
