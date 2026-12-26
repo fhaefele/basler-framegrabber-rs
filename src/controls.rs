@@ -1,9 +1,9 @@
-use crate::board::{Board, Channel, lock};
-use crate::driver::{Applet, Bound, Driver, Symbol};
+use crate::board::{Board, CHANNELS, Channel, lock};
+use crate::driver::{Applet, Bound, CameraHandle, Driver, Symbol};
 use crate::error::{Error, Result, Value};
 use crate::parameter::{
-    self, Codec, Limits, Number, Parameter, Raw, ReadWrite, Setting, Source, Spec, TriggerState,
-    describe,
+    self, Codec, FrontOutput, Limits, Number, Parameter, Raw, ReadWrite, Setting, Source, Spec,
+    TriggerState, describe,
 };
 use crate::{Count, Counter};
 
@@ -31,22 +31,58 @@ impl Source {
             _ => None,
         }
     }
+
+    fn is_trigger(self) -> bool {
+        matches!(self, Self::AppletWord(Applet::TriggerState))
+    }
+
+    /// The front connector exists once per board, whichever channel reaches it.
+    fn is_board_wide(self) -> bool {
+        self.front_output().is_some() || matches!(self, Self::AppletWord(Applet::FrontInputs))
+    }
+}
+
+/// Where a parameter is accessed.
+#[derive(Clone, Copy)]
+pub(crate) struct Place<'a> {
+    dma: u32,
+    /// `None` for what belongs to the whole board.
+    camera: Option<&'a CameraHandle>,
+}
+
+impl Place<'_> {
+    pub(crate) const BOARD: Self = Self {
+        dma: 0,
+        camera: None,
+    };
+}
+
+impl<'a> From<&'a Channel> for Place<'a> {
+    fn from(channel: &'a Channel) -> Self {
+        Self {
+            dma: channel.camera.dma,
+            camera: Some(&channel.handle),
+        }
+    }
 }
 
 impl Board {
     /// Reads a setting. An enumeration can have a value that this crate cannot write,
     /// see [`Reading`](parameter::Reading).
+    ///
+    /// The front inputs and outputs belong to the whole board. They can be read, and the
+    /// outputs written, through each of the four channels, even if it has no camera.
     pub fn read<T: Setting, A>(
         &self,
         channel: u32,
         parameter: Parameter<T, A>,
     ) -> Result<T::Reading> {
+        let source = parameter.spec.source;
+        if source.is_board_wide() {
+            return self.load(board_place(channel)?, parameter);
+        }
         let channel = self.channel(channel)?;
-        let _serialized = parameter
-            .spec
-            .source
-            .is_camera()
-            .then(|| lock(&channel.control));
+        let _serialized = source.is_camera().then(|| lock(&channel.control));
         self.load(channel, parameter)
     }
 
@@ -56,7 +92,12 @@ impl Board {
     /// [`Parameter::tolerance`].
     ///
     /// While a channel acquires, only its trigger state and the front outputs can be
-    /// written.
+    /// written. These writes wait neither for a camera nor for a start or stop of a channel.
+    /// A generator does not start while [`Board::start`] needs it stopped, see
+    /// [`Error::StartInProgress`].
+    ///
+    /// After [`Error::BoardUnusable`] the generators can still be stopped and the outputs set
+    /// to ground. Every other write is refused.
     ///
     /// The value is converted first, so the conversion may use the board.
     pub fn write<T: Setting>(
@@ -65,34 +106,68 @@ impl Board {
         parameter: Parameter<T, ReadWrite>,
         value: impl Into<T>,
     ) -> Result<T> {
+        if let Some(output) = parameter.spec.source.front_output() {
+            let place = board_place(channel)?;
+            let value = value.into();
+            let ground = Symbol::FrontOutput(FrontOutput::Ground);
+            let grounds = value.encode(&*self.driver) == Raw::Word(self.driver.code(ground));
+            let mut not_grounded = lock(&self.not_grounded);
+            // Until this write is over, a failed stop on another channel does not return.
+            let _permit = match grounds {
+                true => None,
+                false => Some(self.driver.ownership().permit()?),
+            };
+            not_grounded[output] = true;
+            let applied = self.store(place, parameter, value)?;
+            not_grounded[output] = !grounds;
+            return Ok(applied);
+        }
         let channel = self.channel(channel)?;
         let value = value.into();
-        if let Some(output) = parameter.spec.source.front_output() {
-            let mut used = lock(&self.front_outputs);
-            used[output] = true;
-            return self.store(channel, parameter, value);
+        if parameter.spec.source.is_trigger() {
+            return self.switch_generator(channel, parameter, value);
         }
-        let mut control = lock(&channel.control);
-        if !parameter.spec.live && lock(&channel.stream).is_some() {
+        let _serialized = lock(&channel.control);
+        if self.may_acquire(channel) {
             return Err(Error::Acquiring {
                 channel: channel.camera.dma,
             });
         }
-        let is_trigger = matches!(
-            parameter.spec.source,
-            Source::AppletWord(Applet::TriggerState)
-        );
+        self.driver.ownership().usable()?;
+        self.store(channel, parameter, value)
+    }
+
+    /// Writes the trigger state. Waits for no call to a camera, so that pulses can be
+    /// stopped at any time.
+    fn switch_generator<T: Setting>(
+        &self,
+        channel: &Channel,
+        parameter: Parameter<T, ReadWrite>,
+        value: T,
+    ) -> Result<T> {
         let active = Symbol::TriggerState(TriggerState::Active);
-        let activates =
-            is_trigger && value.encode(&*self.driver) == Raw::Word(self.driver.code(active));
-        // Remember what to undo before the write, because a failed write may still
-        // have an effect.
-        control.triggers |= activates;
-        let applied = self.store(channel, parameter, value)?;
-        if is_trigger {
-            control.triggers = activates;
+        let activates = value.encode(&*self.driver) == Raw::Word(self.driver.code(active));
+        let mut generator = lock(self.generator(channel.camera.dma));
+        // Stopping a generator is allowed on every board.
+        let _permit = match activates {
+            true => Some(self.driver.ownership().permit()?),
+            false => None,
+        };
+        if activates {
+            if generator.starts > 0 {
+                return Err(Error::StartInProgress {
+                    channel: channel.camera.dma,
+                });
+            }
+            // Remember what to undo before the write, because a failed write may still
+            // have an effect.
+            generator.may_run = true;
+            lock(&self.session).pulse();
         }
-        Ok(applied)
+        let applied = self.store(channel, parameter, value);
+        // After an error the generator may run, even if this was a stop.
+        generator.may_run = activates || applied.is_err();
+        applied
     }
 
     /// The range that a numeric setting accepts at the moment.
@@ -108,15 +183,19 @@ impl Board {
             .is_camera()
             .then(|| lock(&channel.control));
         let [min, max, step] = self.load_limits(channel, &parameter.spec)?;
-        let unexpected = |raw| unexpected::<T>(channel, &parameter.spec, raw, &*self.driver);
+        let unexpected = |raw| unexpected::<T>(channel.into(), &parameter.spec, raw, &*self.driver);
         let bound = |raw| T::decode(raw, &*self.driver).ok_or_else(|| unexpected(raw));
         let increment = bound(&step)?;
         if increment < T::ZERO {
             return Err(unexpected(&step));
         }
+        let (lowest, highest) = (bound(&min)?, bound(&max)?);
+        if lowest > highest {
+            return Err(unexpected(&max));
+        }
         Ok(Limits {
-            min: bound(&min)?,
-            max: bound(&max)?,
+            min: lowest,
+            max: highest,
             increment: Some(increment).filter(|step| *step > T::ZERO),
         })
     }
@@ -214,26 +293,43 @@ impl Board {
         Ok(xml)
     }
 
-    /// Reads without taking the channel's lock.
-    pub(crate) fn load<T: Setting, A>(
-        &self,
-        channel: &Channel,
-        parameter: Parameter<T, A>,
-    ) -> Result<T::Reading> {
-        let spec = parameter.spec;
-        let raw = self.load_raw(channel, &spec)?;
-        T::reading(&raw, &*self.driver)
-            .ok_or_else(|| unexpected::<T>(channel, &spec, &raw, &*self.driver))
+    /// Writes ground to every front output that may be at another level, and reads it
+    /// back.
+    pub(crate) fn ground_outputs(&self) -> Vec<Error> {
+        let mut not_grounded = lock(&self.not_grounded);
+        let outputs = [parameter::FRONT_OUTPUT_0, parameter::FRONT_OUTPUT_1];
+        let mut failures = vec![];
+        for (not_grounded, output) in not_grounded.iter_mut().zip(outputs) {
+            if *not_grounded {
+                match self.store(Place::BOARD, output, FrontOutput::Ground) {
+                    Ok(_) => *not_grounded = false,
+                    Err(error) => failures.push(error),
+                }
+            }
+        }
+        failures
     }
 
-    /// Writes and verifies without taking the channel's lock or noting what to undo.
-    pub(crate) fn store<T: Setting>(
+    /// Reads without taking a lock.
+    pub(crate) fn load<'a, T: Setting, A>(
         &self,
-        channel: &Channel,
+        place: impl Into<Place<'a>>,
+        parameter: Parameter<T, A>,
+    ) -> Result<T::Reading> {
+        let (place, spec) = (place.into(), parameter.spec);
+        let raw = self.load_raw(place, &spec)?;
+        T::reading(&raw, &*self.driver)
+            .ok_or_else(|| unexpected::<T>(place, &spec, &raw, &*self.driver))
+    }
+
+    /// Writes and verifies without taking a lock or noting what to undo.
+    pub(crate) fn store<'a, T: Setting>(
+        &self,
+        place: impl Into<Place<'a>>,
         parameter: Parameter<T, ReadWrite>,
         value: T,
     ) -> Result<T> {
-        let spec = parameter.spec;
+        let (place, spec) = (place.into(), parameter.spec);
         let requested = value.encode(&*self.driver);
         let valid = match &requested {
             Raw::Float(number) => number.is_finite(),
@@ -243,23 +339,23 @@ impl Board {
         };
         if !valid {
             return Err(Error::InvalidValue {
-                channel: channel.camera.dma,
+                channel: place.dma,
                 parameter: spec.name,
                 value: value.value(),
             });
         }
-        self.store_raw(channel, &spec, &requested)
+        self.store_raw(place, &spec, &requested)
             .map_err(|fault| Error::Rejected {
-                channel: channel.camera.dma,
+                channel: place.dma,
                 parameter: spec.name,
                 requested: value.value(),
                 fault,
             })?;
-        let actual = self.load_raw(channel, &spec)?;
+        let actual = self.load_raw(place, &spec)?;
         match T::decode(&actual, &*self.driver) {
             Some(applied) if spec.accepts(&requested, &actual) => Ok(applied),
             _ => Err(Error::Readback {
-                channel: channel.camera.dma,
+                channel: place.dma,
                 parameter: spec.name,
                 requested: value.value(),
                 actual: describe::<T>(&actual, &*self.driver),
@@ -268,14 +364,14 @@ impl Board {
         }
     }
 
-    fn load_raw(&self, channel: &Channel, spec: &Spec) -> Result<Raw> {
-        let (driver, camera, name) = (&self.driver, &channel.handle, spec.name);
-        let dma = channel.camera.dma;
+    fn load_raw(&self, Place { dma, camera }: Place, spec: &Spec) -> Result<Raw> {
+        let (driver, name) = (&self.driver, spec.name);
+        let camera = || camera.expect("camera settings are read through their channel");
         match spec.source {
-            Source::CameraInteger => driver.integer(camera, name).map(Raw::Int),
-            Source::CameraFloat => driver.float(camera, name).map(Raw::Float),
-            Source::CameraBoolean => driver.boolean(camera, name).map(Raw::Bool),
-            Source::CameraEnumeration => driver.enumeration(camera, name).map(Raw::Text),
+            Source::CameraInteger => driver.integer(camera(), name).map(Raw::Int),
+            Source::CameraFloat => driver.float(camera(), name).map(Raw::Float),
+            Source::CameraBoolean => driver.boolean(camera(), name).map(Raw::Bool),
+            Source::CameraEnumeration => driver.enumeration(camera(), name).map(Raw::Text),
             Source::AppletWord(id) => driver.word(self.grabber(), dma, id).map(Raw::Word),
             Source::AppletFloat(id) => driver.real(self.grabber(), dma, id).map(Raw::Float),
         }
@@ -286,14 +382,19 @@ impl Board {
         })
     }
 
-    fn store_raw(&self, channel: &Channel, spec: &Spec, value: &Raw) -> crate::driver::Call<()> {
-        let (driver, camera, name) = (&self.driver, &channel.handle, spec.name);
-        let dma = channel.camera.dma;
+    fn store_raw(
+        &self,
+        Place { dma, camera }: Place,
+        spec: &Spec,
+        value: &Raw,
+    ) -> crate::driver::Call<()> {
+        let (driver, name) = (&self.driver, spec.name);
+        let camera = || camera.expect("camera settings are written through their channel");
         match (spec.source, value) {
-            (Source::CameraInteger, Raw::Int(v)) => driver.set_integer(camera, name, *v),
-            (Source::CameraFloat, Raw::Float(v)) => driver.set_float(camera, name, *v),
-            (Source::CameraBoolean, Raw::Bool(v)) => driver.set_boolean(camera, name, *v),
-            (Source::CameraEnumeration, Raw::Text(v)) => driver.set_enumeration(camera, name, v),
+            (Source::CameraInteger, Raw::Int(v)) => driver.set_integer(camera(), name, *v),
+            (Source::CameraFloat, Raw::Float(v)) => driver.set_float(camera(), name, *v),
+            (Source::CameraBoolean, Raw::Bool(v)) => driver.set_boolean(camera(), name, *v),
+            (Source::CameraEnumeration, Raw::Text(v)) => driver.set_enumeration(camera(), name, v),
             (Source::AppletWord(id), Raw::Word(v)) => driver.set_word(self.grabber(), dma, id, *v),
             (Source::AppletFloat(id), Raw::Float(v)) => {
                 driver.set_real(self.grabber(), dma, id, *v)
@@ -362,9 +463,20 @@ impl Board {
     }
 }
 
-fn unexpected<T: Codec>(channel: &Channel, spec: &Spec, raw: &Raw, driver: &dyn Driver) -> Error {
+/// Accepts every channel of the board, with or without a camera.
+fn board_place(channel: u32) -> Result<Place<'static>> {
+    if channel >= CHANNELS {
+        return Err(Error::UnknownChannel { channel });
+    }
+    Ok(Place {
+        dma: channel,
+        camera: None,
+    })
+}
+
+fn unexpected<T: Codec>(place: Place, spec: &Spec, raw: &Raw, driver: &dyn Driver) -> Error {
     Error::UnexpectedValue {
-        channel: channel.camera.dma,
+        channel: place.dma,
         parameter: spec.name,
         value: describe::<T>(raw, driver),
     }
@@ -373,6 +485,7 @@ fn unexpected<T: Codec>(channel: &Channel, spec: &Spec, raw: &Raw, driver: &dyn 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::FloatLimits;
     use crate::driver::simulated::{Simulated, camera, fault, summary};
     use crate::parameter::*;
     use crate::{Library, Operation};
@@ -680,14 +793,10 @@ mod tests {
             board.read(2, LINK_TRIGGER_SOURCE),
             Ok(Reading::Unlisted(Value::Int(0)))
         );
-        assert_eq!(
-            board.read(2, FRONT_OUTPUT_0),
-            Ok(Reading::Unlisted(Value::Int(60)))
-        );
-        assert_eq!(
-            board.read(2, FRONT_OUTPUT_1),
-            Ok(Reading::Unlisted(Value::Int(64)))
-        );
+        for output in [FRONT_OUTPUT_0, FRONT_OUTPUT_1] {
+            let ground = Ok(Reading::Known(FrontOutput::Ground));
+            assert_eq!(board.read(2, output), ground);
+        }
         board
             .write(2, FRONT_OUTPUT_1, FrontOutput::FrontInput1)
             .unwrap();
@@ -695,7 +804,7 @@ mod tests {
         sim.assert_released();
         let ground = sim.code(Symbol::FrontOutput(FrontOutput::Ground));
         let state = sim.state();
-        assert_eq!(state.words[&(0, Applet::FrontOutput0)], 60);
+        assert_eq!(state.words[&(0, Applet::FrontOutput0)], ground);
         assert_eq!(state.words[&(0, Applet::FrontOutput1)], ground);
     }
 
@@ -799,6 +908,39 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_trigger_stop_is_repeated_at_release() {
+        let stop = "write a parameter 2: TriggerState TriggerState(SyncStop)";
+        for keeps_running in [false, true] {
+            let (sim, board) = board();
+            let active = sim.code(Symbol::TriggerState(TriggerState::Active));
+            stick(&sim, "TriggerState", Raw::Word(active));
+            let still_running = Error::Readback {
+                channel: 2,
+                parameter: "TriggerState",
+                requested: Value::Text("SyncStop".into()),
+                actual: Value::Text("Active".into()),
+                tolerance: None,
+            };
+            // This board never activated the generator itself.
+            assert_eq!(
+                board.write(2, TRIGGER_STATE, TriggerState::SyncStop),
+                Err(still_running.clone())
+            );
+            if !keeps_running {
+                sim.state().stuck.clear();
+            }
+            sim.take_steps();
+            let closed = board.close();
+            assert!(summary(&sim.take_steps()).iter().any(|step| step == stop));
+            let expected = Error::Cleanup {
+                cause: None,
+                failures: vec![still_running],
+            };
+            assert_eq!(closed, if keeps_running { Err(expected) } else { Ok(()) });
+        }
+    }
+
+    #[test]
     fn an_output_whose_write_or_readback_failed_is_still_grounded() {
         for failing in [Operation::WriteParameter, Operation::ReadParameter] {
             let (sim, board) = board();
@@ -809,7 +951,7 @@ mod tests {
             sim.heal();
             sim.take_steps();
             board.close().unwrap();
-            let grounded = "write a parameter 2: FrontOutput1 FrontOutput(Ground)";
+            let grounded = "write a parameter 0: FrontOutput1 FrontOutput(Ground)";
             let steps = summary(&sim.take_steps());
             assert!(steps.iter().any(|step| step == grounded), "{failing}");
             let ground = sim.code(Symbol::FrontOutput(FrontOutput::Ground));
@@ -972,6 +1114,24 @@ mod tests {
                 min: 0.03,
                 max: 1500.5,
                 increment: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_minimum_above_the_maximum_is_an_error() {
+        let (sim, board) = board();
+        sim.state().float_limits = FloatLimits {
+            min: 36.,
+            max: 0.,
+            step: 0.5,
+        };
+        assert_eq!(
+            board.limits(2, GAIN),
+            Err(Error::UnexpectedValue {
+                channel: 2,
+                parameter: "Gain",
+                value: Value::Float(0.),
             })
         );
     }

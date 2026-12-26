@@ -20,6 +20,10 @@ use std::fmt;
 pub enum Counter {
     /// Pulses of the source selected by
     /// [`TRIGGER_OUT_STATISTICS_SOURCE`](crate::parameter::TRIGGER_OUT_STATISTICS_SOURCE).
+    ///
+    /// On a board that had sent pulses before, opening it raised the count by two. Later
+    /// steps up to the start of the generator, and closing, added none. Take the first
+    /// reading after acquisition has started and before the generator runs.
     PulsesOut,
     /// Pulses at the trigger input.
     PulsesIn,
@@ -29,6 +33,14 @@ pub enum Counter {
     /// Frames delivered with damaged pixels.
     FramesCorrupt,
     /// Trigger packets that the camera did not acknowledge in time.
+    ///
+    /// A camera that never got the packet sends no image for this pulse. The next image has
+    /// the next [`Frame::number`](crate::Frame::number) without a gap, so the numbers of two
+    /// cameras no longer belong to the same pulses.
+    ///
+    /// This count alone does not tell that an image is missing, because it also rose when
+    /// none was. Compare the number of images with `PulsesOut`, and see
+    /// [`Board::missed_events`](crate::Board::missed_events).
     TriggerAcksMissing,
 }
 

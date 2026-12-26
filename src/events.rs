@@ -10,6 +10,7 @@ impl Board {
         let channel = self.channel(channel)?;
         let dma = channel.camera.dma;
         let mut control = lock(&channel.control);
+        self.driver.ownership().usable()?;
         if channel.counted_event.load(Ordering::Relaxed) != 0 {
             return Ok(());
         }
@@ -21,17 +22,24 @@ impl Board {
             return Err(Error::MissedEventsUnavailable { channel: dma });
         }
         self.driver.events().reset(event);
+        // Only now, because a failed stop of another channel waits for it.
+        let permit = self.driver.ownership().permit()?;
         self.driver
-            .register_event(self.grabber(), event)
+            .register_event(permit, self.grabber(), event)
             .map_err(|fault| fault.on(dma))?;
         control.registered_event = event;
-        if let Err(fault) = self.driver.enable_event(self.grabber(), event) {
+        let enabled = self.driver.ownership().permit().and_then(|permit| {
+            self.driver
+                .enable_event(permit, self.grabber(), event)
+                .map_err(|fault| fault.on(dma))
+        });
+        if let Err(error) = enabled {
             let removed = self.driver.remove_event(self.grabber(), event);
             if removed.is_ok() {
                 control.registered_event = 0;
             }
             let failures = removed.err().map(|fault| fault.on(dma));
-            return Err(fault.on(dma).with_failures(failures.into_iter().collect()));
+            return Err(error.with_failures(failures.into_iter().collect()));
         }
         channel.counted_event.store(event, Ordering::Release);
         Ok(())
@@ -39,6 +47,12 @@ impl Board {
 
     /// Unanswered pulses since [`Board::enable_missed_events`]. Counted in software
     /// with 64 bits. Never waits for another thread.
+    ///
+    /// For the channel whose generator runs, this shows pulses for which its camera sent no
+    /// image. In 20 runs on a board it was equal to the number of missing images. For a
+    /// camera that listens to the generator of another channel it says nothing. There,
+    /// compare the number of images with [`Counter::PulsesOut`](crate::Counter::PulsesOut)
+    /// of the channel that sends the pulses.
     pub fn missed_events(&self, channel: u32) -> Result<u64> {
         let channel = self.channel(channel)?;
         match channel.counted_event.load(Ordering::Acquire) {
@@ -56,17 +70,13 @@ impl Board {
             return vec![];
         }
         channel.counted_event.store(0, Ordering::Release);
-        let failures: Vec<_> = [
-            self.driver.disable_event(self.grabber(), event),
-            self.driver.remove_event(self.grabber(), event),
-        ]
-        .into_iter()
-        .filter_map(|result| result.err().map(|fault| fault.on(channel.camera.dma)))
-        .collect();
-        if failures.is_empty() {
+        let disabled = self.driver.disable_event(self.grabber(), event);
+        let removed = self.driver.remove_event(self.grabber(), event);
+        if removed.is_ok() {
             control.registered_event = 0;
         }
-        failures
+        let faults = [disabled.err(), removed.err()].into_iter().flatten();
+        faults.map(|fault| fault.on(channel.camera.dma)).collect()
     }
 }
 
@@ -76,6 +86,7 @@ mod tests {
     use crate::driver::simulated::{Simulated, camera, fault, summary};
     use crate::{Library, Operation};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     fn board() -> (Arc<Simulated>, Board) {
         let sim = Simulated::new(vec![camera("cam-x", 1, 0), camera("cam-y", 0, 3)]);
@@ -106,10 +117,6 @@ mod tests {
         );
         board.close().unwrap();
         sim.assert_released();
-
-        let board = Board::open_with(sim.clone(), None, &[]).unwrap();
-        board.enable_missed_events(1).unwrap();
-        assert_eq!(board.missed_events(1), Ok(0));
     }
 
     #[test]
@@ -120,6 +127,34 @@ mod tests {
             board.enable_missed_events(1),
             Err(Error::MissedEventsUnavailable { channel: 1 })
         );
+    }
+
+    #[test]
+    fn nothing_is_registered_after_another_channel_failed_to_stop() {
+        let (sim, board) = board();
+        board.start(0, 3).unwrap();
+        sim.fail(Operation::StopDma, 0, -2042);
+        std::thread::scope(|scope| {
+            let hold = sim.hold(Operation::RegisterEvent);
+            let enable = scope.spawn(|| board.enable_missed_events(1));
+            hold.reached();
+            // Does not wait for the slow lookup of the event.
+            let stop = scope.spawn(|| board.stop(0));
+            let limit = Instant::now() + Duration::from_secs(10);
+            while !stop.is_finished() {
+                assert!(Instant::now() < limit, "the stop waits for the lookup");
+                std::thread::yield_now();
+            }
+            stop.join().unwrap().unwrap_err();
+            drop(hold);
+            let enabled = enable.join().unwrap();
+            assert!(
+                matches!(enabled, Err(Error::BoardUnusable { .. })),
+                "{enabled:?}"
+            );
+        });
+        assert_eq!(sim.count_steps(Operation::RegisterEvent), 0);
+        board.close().unwrap_err();
     }
 
     #[test]
@@ -178,6 +213,7 @@ mod tests {
         let (sim, board) = board();
         board.enable_missed_events(1).unwrap();
         sim.fail(Operation::RemoveEvent, None, -6);
+        sim.take_steps();
         assert_eq!(
             board.close(),
             Err(Error::Cleanup {
@@ -188,5 +224,16 @@ mod tests {
                 }],
             })
         );
+        // The driver can still call it, so the grabber stays. The cameras do not need it.
+        assert_eq!(
+            summary(&sim.take_steps()),
+            [
+                "disable an event",
+                "remove an event",
+                "disconnect the camera 1",
+                "disconnect the camera 0",
+            ]
+        );
+        assert_eq!(sim.state().violations, Vec::<String>::new());
     }
 }

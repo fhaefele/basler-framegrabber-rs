@@ -8,6 +8,14 @@ use crate::error::Value;
 use std::{fmt, marker::PhantomData};
 
 /// A setting with values of type `T`.
+///
+/// Only the constants in this module exist. In particular there is none for `FG_TIMEOUT`,
+/// which can hang the machine, and no way to make one:
+///
+/// ```compile_fail,E0624
+/// use basler_framegrabber::parameter::Parameter;
+/// let timeout: Parameter<u32> = Parameter::new("FG_TIMEOUT", todo!());
+/// ```
 pub struct Parameter<T, A = ReadWrite> {
     pub(crate) spec: Spec,
     marker: PhantomData<fn() -> (T, A)>,
@@ -22,8 +30,6 @@ pub enum ReadOnly {}
 pub(crate) struct Spec {
     pub name: &'static str,
     pub source: Source,
-    /// Can be written while images arrive.
-    pub live: bool,
     /// `None` if only an equal value is accepted.
     pub tolerance: Option<Tolerance>,
 }
@@ -45,16 +51,10 @@ impl<T, A> Parameter<T, A> {
             spec: Spec {
                 name,
                 source,
-                live: false,
                 tolerance: None,
             },
             marker: PhantomData,
         }
-    }
-
-    const fn live(mut self) -> Self {
-        self.spec.live = true;
-        self
     }
 
     const fn within(mut self, absolute: f64) -> Self {
@@ -169,7 +169,7 @@ pub const TEST_PATTERN: Parameter<String> = Parameter::new("TestPattern", Camera
 /// Runs or stops the channel's trigger system. Activate it only after acquisition
 /// has started. Can be written while images arrive.
 pub const TRIGGER_STATE: Parameter<TriggerState> =
-    Parameter::new("TriggerState", AppletWord(Applet::TriggerState)).live();
+    Parameter::new("TriggerState", AppletWord(Applet::TriggerState));
 pub const AREA_TRIGGER_MODE: Parameter<AreaTriggerMode> =
     Parameter::new("AreaTriggerMode", AppletWord(Applet::AreaTriggerMode));
 /// Rate of the channel's generator in hertz.
@@ -198,18 +198,17 @@ pub const TRIGGER_OUT_STATISTICS_SOURCE: Parameter<StatisticsSource> = Parameter
 pub const OVERFLOW_EVENT_SELECT: Parameter<OverflowEvents> =
     Parameter::new("OverflowEventSelect", AppletWord(Applet::OverflowEvents));
 /// Signal on front output 0. The board has one such output, whichever channel is
-/// used to set it. Can be written while images arrive.
+/// used to set it, with or without a camera. Can be written while images arrive.
+/// [`Board::open`](crate::Board::open) sets it to ground.
 pub const FRONT_OUTPUT_0: Parameter<FrontOutput> = Parameter::new(
     "TriggerOutSelectFrontGPO0",
     AppletWord(Applet::FrontOutput0),
-)
-.live();
+);
 /// Signal on front output 1, otherwise like [`FRONT_OUTPUT_0`].
 pub const FRONT_OUTPUT_1: Parameter<FrontOutput> = Parameter::new(
     "TriggerOutSelectFrontGPO1",
     AppletWord(Applet::FrontOutput1),
-)
-.live();
+);
 /// Levels of the four front inputs, bit 0 for input 0.
 pub const FRONT_INPUTS: Parameter<u32, ReadOnly> =
     Parameter::new("FrontGPI", AppletWord(Applet::FrontInputs));
@@ -601,6 +600,11 @@ impl Generator {
     /// The generator that belongs to a DMA channel.
     pub fn of_channel(channel: u32) -> Option<Self> {
         Self::ALL.get(usize::try_from(channel).ok()?).copied()
+    }
+
+    /// The DMA channel that this generator belongs to.
+    pub const fn channel(self) -> u32 {
+        self as u32
     }
 }
 impl fmt::Display for Generator {

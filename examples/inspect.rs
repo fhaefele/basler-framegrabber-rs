@@ -1,4 +1,5 @@
-//! Prints the live settings and counters of an idle board. Changes nothing.
+//! Prints the settings and counters of an idle board. Writes no setting, but opening the
+//! board stops its generators and sets both front outputs to ground.
 use basler_framegrabber::parameter::*;
 use basler_framegrabber::{Board, Counter, Result};
 use std::fmt::Debug;

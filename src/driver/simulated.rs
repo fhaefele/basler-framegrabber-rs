@@ -7,14 +7,19 @@ use crate::parameter::Raw;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::num::NonZero;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 const GRABBER: usize = 1;
 const CONTROL: usize = 2;
 const FIRST_CAMERA: usize = 16;
 const FIRST_RING: usize = 1024;
-const TRANSFER_NOT_ACTIVE: i32 = -3010;
+const INVALID_PARAMETER: i32 = -2070;
+const NOT_AVAILABLE: i32 = -12;
+const TIMEOUT: &str = "FG_TIMEOUT";
+/// Seconds, on every freshly opened board.
+const DEFAULT_TIMEOUT: i32 = 1_000_000;
 pub const ERROR_TEXT: &str = "simulated failure";
 
 pub struct Simulated {
@@ -46,6 +51,7 @@ pub struct SimulatedCamera {
     pub features: HashMap<String, Raw>,
     connected: bool,
     acquiring: bool,
+    stopped: Option<Instant>,
 }
 
 pub struct State {
@@ -60,6 +66,8 @@ pub struct State {
     pub blind_scans: u32,
     pub cameras: Vec<SimulatedCamera>,
     pub words: HashMap<(u32, Applet), u32>,
+    /// By channel. A missing entry stands for the default.
+    timeouts: HashMap<u32, i32>,
     pub reals: HashMap<(u32, Applet), f64>,
     /// One entry per connector.
     pub fields: HashMap<(Applet, u32), u32>,
@@ -67,6 +75,12 @@ pub struct State {
     pub float_limits: FloatLimits,
     pub clock: u64,
     pub xml: Vec<u8>,
+    /// How long a camera takes to stop.
+    pub camera_stop_delay: Duration,
+    /// How often a camera was told to stop.
+    pub camera_stops: usize,
+    /// How long the board may write after DMA was told to stop.
+    pub dma_stop_delay: Duration,
     /// Values that a device keeps whatever is written, by channel and parameter.
     pub stuck: HashMap<(u32, String), Raw>,
     pub events_exist: bool,
@@ -75,24 +89,53 @@ pub struct State {
     /// Symbols in the order of their codes.
     symbols: Vec<Symbol>,
     faults: Vec<InjectedFault>,
+    /// Calls until the one that fails once, and its code.
+    failing_call: Option<(usize, i32)>,
     steps: Vec<Step>,
-    violations: Vec<String>,
+    pub violations: Vec<String>,
     libraries: bool,
     grabber: bool,
+    /// The grabber was open at some time.
+    opened: bool,
     control: bool,
     rings: HashMap<usize, Ring>,
     next_ring: usize,
     registered: u64,
     enabled: u64,
+    /// Runs after each start of a generator.
+    pub on_trigger: Option<OnTrigger>,
+    /// Calls that wait for the end of a [`Hold`].
+    held: Vec<(Operation, Sender<()>, Receiver<()>)>,
+}
+
+pub type OnTrigger = Box<dyn FnMut(&Simulated) + Send>;
+
+/// Keeps the next call of one operation from doing anything until this is dropped.
+pub struct Hold {
+    reached: Receiver<()>,
+    _resume: Sender<()>,
+}
+
+impl Hold {
+    /// Waits until the call has begun.
+    pub fn reached(&self) {
+        let limit = Duration::from_secs(10);
+        self.reached.recv_timeout(limit).expect("no such call");
+    }
 }
 
 struct Ring {
+    /// Where DMA runs.
     channel: Option<u32>,
+    /// Where DMA ran last, and since when it is stopping.
+    stopped: Option<(u32, Instant)>,
     images: Vec<Image>,
     /// Positions in `images` that wait to be taken, oldest first.
     waiting: VecDeque<usize>,
     delivered: u64,
     lost: u64,
+    /// The next image was already directed to the driver's spare buffer.
+    spare_next: bool,
 }
 
 struct Image {
@@ -100,7 +143,10 @@ struct Image {
     number: u64,
     ticks: u64,
     bytes: u64,
+    /// The driver must not write to it.
     taken: bool,
+    /// The library may read it.
+    readable: bool,
 }
 
 /// What the grabber says about an image. The default is a correct image.
@@ -129,13 +175,7 @@ fn library(operation: Operation) -> Library {
         Operation::InitializeCameraControl
         | Operation::ScanPorts
         | Operation::CountCameras
-        | Operation::GetCamera
-        | Operation::IdentifyCamera
-        | Operation::ConnectCamera
-        | Operation::DisconnectCamera
-        | Operation::ReadCameraXml
-        | Operation::StartCamera
-        | Operation::StopCamera => Library::SisoGenicam,
+        | Operation::GetCamera => Library::SisoGenicam,
         _ => Library::Fglib5,
     }
 }
@@ -175,6 +215,7 @@ pub fn camera(serial: &str, channel: u32, connector: u32) -> SimulatedCamera {
         features: features.map(|(name, v)| (name.into(), v)).into(),
         connected: false,
         acquiring: false,
+        stopped: None,
     }
 }
 
@@ -193,6 +234,7 @@ impl Simulated {
                 blind_scans: 0,
                 cameras,
                 words: HashMap::new(),
+                timeouts: HashMap::new(),
                 reals: HashMap::new(),
                 fields: HashMap::new(),
                 bounds: HashMap::new(),
@@ -206,17 +248,24 @@ impl Simulated {
                 stuck: HashMap::new(),
                 events_exist: true,
                 read_delay: Duration::ZERO,
+                camera_stop_delay: Duration::ZERO,
+                camera_stops: 0,
+                dma_stop_delay: Duration::from_millis(100),
                 symbols: vec![],
                 faults: vec![],
+                failing_call: None,
                 steps: vec![],
                 violations: vec![],
                 libraries: false,
                 grabber: false,
+                opened: false,
                 control: false,
                 rings: HashMap::new(),
                 next_ring: FIRST_RING,
                 registered: 0,
                 enabled: 0,
+                on_trigger: None,
+                held: vec![],
             }),
         };
         simulated.power_on();
@@ -285,14 +334,42 @@ impl Simulated {
         });
     }
 
+    /// Lets one call fail, whichever it is, after `index` others.
+    pub fn fail_call(&self, index: usize, code: i32) {
+        self.state().failing_call = Some((index, code));
+    }
+
     /// Ends all failures.
     pub fn heal(&self) {
         self.state().faults.clear();
     }
 
+    pub fn hold(&self, operation: Operation) -> Hold {
+        let (begin, reached) = channel();
+        let (resume, end) = channel();
+        self.state().held.push((operation, begin, end));
+        Hold {
+            reached,
+            _resume: resume,
+        }
+    }
+
+    /// Where a call can be held.
+    fn pause(&self, operation: Operation) {
+        let mut state = self.state();
+        let position = state.held.iter().position(|held| held.0 == operation);
+        let held = position.map(|position| state.held.remove(position));
+        drop(state);
+        if let Some((_, begin, end)) = held {
+            let _ = begin.send(());
+            // Ends with an error when the other side is dropped.
+            let _ = end.recv();
+        }
+    }
+
     /// The calls since the last time, without those that only read.
     pub fn take_steps(&self) -> Vec<Step> {
-        let mut steps = std::mem::take(&mut self.state().steps);
+        let mut steps = self.take_all_steps();
         steps.retain(|step| {
             !matches!(
                 step.operation,
@@ -302,10 +379,51 @@ impl Simulated {
         steps
     }
 
+    pub fn take_all_steps(&self) -> Vec<Step> {
+        std::mem::take(&mut self.state().steps)
+    }
+
+    /// How often an operation was called since the steps were last taken.
+    pub fn count_steps(&self, operation: Operation) -> usize {
+        let state = self.state();
+        let same = |step: &&Step| step.operation == operation;
+        state.steps.iter().filter(same).count()
+    }
+
+    /// Waits until other threads have called an operation `count` times.
+    pub fn await_steps(&self, operation: Operation, count: usize) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while self.count_steps(operation) < count {
+            assert!(Instant::now() < limit, "too few calls to {operation}");
+            std::thread::yield_now();
+        }
+    }
+
     /// An event of the running board. Ignored unless registered and enabled.
     pub fn raise(&self, event: u64) {
         let state = self.state();
         self.events.record(event & state.registered & state.enabled);
+    }
+
+    /// The driver ends a transfer without being asked.
+    pub fn end_dma(&self, channel: u32) {
+        let mut state = self.state();
+        let mut rings = state.rings.values_mut();
+        let ring = rings.find(|ring| ring.channel == Some(channel));
+        ring.expect("DMA runs on this channel").stop();
+    }
+
+    /// The ring in which DMA runs on a channel, and how many images it was sent.
+    pub fn ring(&self, channel: u32) -> Option<(usize, u64)> {
+        let state = self.state();
+        let ring = state.rings.iter();
+        let mut running = ring.filter(|(_, ring)| ring.channel == Some(channel));
+        running.next().map(|(id, ring)| (*id, ring.delivered))
+    }
+
+    /// The number of rings that were not freed.
+    pub fn allocated(&self) -> usize {
+        self.state().rings.len()
     }
 
     /// A camera sends an image.
@@ -323,7 +441,10 @@ impl Simulated {
         ring.delivered += 1;
         let free =
             (0..ring.images.len()).find(|i| !ring.images[*i].taken && !ring.waiting.contains(i));
-        let Some(position) = free else {
+        // As measured on a board: the image after an overflow is lost as well, even if
+        // buffers were returned in between.
+        let spare = std::mem::replace(&mut ring.spare_next, free.is_none());
+        let Some(position) = free.filter(|_| !spare) else {
             ring.lost += 1;
             return;
         };
@@ -343,8 +464,8 @@ impl Simulated {
         assert!(state.rings.is_empty(), "buffers are still allocated");
         assert!(state.cameras.iter().all(|c| !c.connected && !c.acquiring));
         assert_eq!((state.registered, state.enabled), (0, 0));
-        assert!(self.ownership.take(), "the board still has an owner");
-        self.ownership.give_back();
+        let reopened = self.ownership.take();
+        assert!(reopened != Err(Error::BoardInUse), "the board has an owner");
     }
 
     fn call(
@@ -372,6 +493,12 @@ impl Simulated {
             channel,
             detail,
         });
+        if let Some((index, code)) = state.failing_call.take() {
+            if index == 0 {
+                return Err(fault(operation, library, code));
+            }
+            state.failing_call = Some((index - 1, code));
+        }
         let injected = state.faults.iter().find(|injected| {
             injected.operation == operation
                 && (injected.channel.is_none() || injected.channel == channel)
@@ -438,9 +565,10 @@ impl Simulated {
         operation: Operation,
         channel: Option<u32>,
         buffers: &Buffers,
+        detail: impl Into<String>,
         act: impl FnOnce(&mut Ring) -> Call<T>,
     ) -> Call<T> {
-        let mut state = self.grabber_call(operation, channel, "")?;
+        let mut state = self.grabber_call(operation, channel, detail)?;
         match state.rings.get_mut(&buffers.0.addr().get()) {
             Some(ring) => act(ring),
             None => {
@@ -451,10 +579,26 @@ impl Simulated {
     }
 }
 
+impl Ring {
+    /// Returns the channel that DMA ran on.
+    fn stop(&mut self) -> Option<u32> {
+        let channel = self.channel.take()?;
+        self.stopped = Some((channel, Instant::now()));
+        Some(channel)
+    }
+}
+
 impl State {
     fn require(&mut self, rule: bool, operation: Operation, violation: &str) {
         if !rule {
             self.violations.push(format!("{operation}: {violation}"));
+        }
+    }
+
+    fn timeout(&self, channel: u32) -> i32 {
+        match self.stuck.get(&(channel, TIMEOUT.into())) {
+            Some(Raw::Int(stuck)) => *stuck as i32,
+            _ => *self.timeouts.get(&channel).unwrap_or(&DEFAULT_TIMEOUT),
         }
     }
 
@@ -525,7 +669,11 @@ impl Driver for Simulated {
     }
 
     fn open_grabber(&self) -> Call<Grabber> {
-        self.call(Operation::OpenGrabber, None, "")?.grabber = true;
+        let operation = Operation::OpenGrabber;
+        let mut state = self.call(operation, None, "")?;
+        let first = !std::mem::replace(&mut state.opened, true);
+        state.require(first, operation, "opened twice in one process");
+        state.grabber = true;
         Ok(Grabber::new(address(GRABBER)))
     }
     unsafe fn free_grabber(&self, _: Grabber) -> Call<()> {
@@ -601,8 +749,9 @@ impl Driver for Simulated {
         state.cameras[position].connected = false;
         Ok(())
     }
-    fn start_camera(&self, camera: &CameraHandle) -> Call<()> {
+    fn start_camera(&self, _: Permit, camera: &CameraHandle) -> Call<()> {
         let operation = Operation::StartCamera;
+        self.pause(operation);
         let (mut state, position) = self.camera_call(operation, camera, "")?;
         let channel = Some(state.cameras[position].channel);
         let listening = state.rings.values().any(|ring| ring.channel == channel);
@@ -611,8 +760,17 @@ impl Driver for Simulated {
         Ok(())
     }
     fn stop_camera(&self, camera: &CameraHandle) -> Call<()> {
+        self.pause(Operation::StopCamera);
+        let mut state = self.state();
+        state.camera_stops += 1;
+        let delay = state.camera_stop_delay;
+        drop(state);
+        std::thread::sleep(delay);
         let (mut state, position) = self.camera_call(Operation::StopCamera, camera, "")?;
-        state.cameras[position].acquiring = false;
+        let camera = &mut state.cameras[position];
+        if std::mem::take(&mut camera.acquiring) {
+            camera.stopped = Some(Instant::now());
+        }
         Ok(())
     }
 
@@ -685,10 +843,18 @@ impl Driver for Simulated {
             .unwrap_or(0))
     }
     fn set_word(&self, _: &Grabber, channel: u32, parameter: Applet, value: u32) -> Call<()> {
+        self.pause(Operation::WriteParameter);
         let detail = format!("{parameter:?} {}", self.state().meaning(value));
-        self.grabber_call(Operation::WriteParameter, channel, detail)?
-            .words
-            .insert(register(channel, parameter), value);
+        let mut state = self.grabber_call(Operation::WriteParameter, channel, detail)?;
+        state.words.insert(register(channel, parameter), value);
+        let active = state.code(Symbol::TriggerState(TriggerState::Active));
+        if (parameter, value) == (Applet::TriggerState, active)
+            && let Some(mut on_trigger) = state.on_trigger.take()
+        {
+            drop(state);
+            on_trigger(self);
+            self.state().on_trigger = Some(on_trigger);
+        }
         Ok(())
     }
     fn real(&self, _: &Grabber, channel: u32, parameter: Applet) -> Call<f64> {
@@ -724,8 +890,26 @@ impl Driver for Simulated {
         Ok(self.grabber_call(Operation::ReadClock, channel, "")?.clock)
     }
 
-    fn allocate_buffers(&self, _: &Grabber, bytes: usize, count: u32) -> Call<Buffers> {
+    fn disable_timeout(&self, _: &Grabber, channel: u32) -> Call<()> {
+        self.grabber_call(Operation::WriteParameter, channel, TIMEOUT)?
+            .timeouts
+            .insert(channel, NO_TIMEOUT);
+        Ok(())
+    }
+    fn timeout(&self, _: &Grabber, channel: u32) -> Call<i32> {
+        let state = self.grabber_call(Operation::ReadParameter, channel, TIMEOUT)?;
+        Ok(state.timeout(channel))
+    }
+
+    fn allocate_buffers(
+        &self,
+        _: AllocationPermit,
+        _: &Grabber,
+        bytes: usize,
+        count: u32,
+    ) -> Call<Buffers> {
         let operation = Operation::AllocateBuffers;
+        self.pause(operation);
         let mut state = self.grabber_call(operation, None, "")?;
         let image = || Image {
             pixels: vec![0; bytes / count as usize].into(),
@@ -733,21 +917,25 @@ impl Driver for Simulated {
             ticks: 0,
             bytes: 0,
             taken: false,
+            readable: false,
         };
         let ring = Ring {
             channel: None,
+            stopped: None,
             images: (0..count).map(|_| image()).collect(),
             waiting: VecDeque::new(),
             delivered: 0,
             lost: 0,
+            spare_next: false,
         };
         let id = state.next_ring;
         state.next_ring += 1;
         state.rings.insert(id, ring);
         Ok(Buffers::new(address(id)))
     }
-    unsafe fn free_buffers(&self, _: &Grabber, buffers: &Buffers) -> Call<()> {
+    unsafe fn free_buffers(&self, _: Permit, _: &Grabber, buffers: &Buffers) -> Call<()> {
         let operation = Operation::FreeBuffers;
+        self.pause(operation);
         let mut state = self.grabber_call(operation, None, "")?;
         let ring = state.rings.remove(&buffers.0.addr().get());
         let Some(ring) = ring else {
@@ -755,39 +943,83 @@ impl Driver for Simulated {
             return Ok(());
         };
         state.require(ring.channel.is_none(), operation, "DMA is running");
-        let borrowed = ring.images.iter().any(|image| image.taken);
-        state.require(!borrowed, operation, "an image was not returned");
+        if let Some((channel, since)) = ring.stopped {
+            let ended = since.elapsed() >= state.dma_stop_delay;
+            state.require(ended, operation, "DMA is still stopping");
+            let of_channel = |camera: &&SimulatedCamera| camera.channel == channel;
+            if let Some(camera) = state.cameras.iter().find(of_channel) {
+                // What it sent last can still be on its way.
+                let recent = |since: Instant| since.elapsed() < state.dma_stop_delay;
+                let sends = camera.acquiring || camera.stopped.is_some_and(recent);
+                state.require(!sends, operation, "the camera may still send");
+            }
+        }
+        let readable = ring.images.iter().any(|image| image.readable);
+        state.require(!readable, operation, "an image is in use");
         Ok(())
     }
-    fn start_dma(&self, _: &Grabber, channel: u32, buffers: &Buffers) -> Call<()> {
-        self.ring_call(Operation::StartDma, Some(channel), buffers, |ring| {
+    fn start_dma(&self, _: Permit, _: &Grabber, channel: u32, buffers: &Buffers) -> Call<()> {
+        self.pause(Operation::StartDma);
+        let timeout = self.state().timeout(channel);
+        // Not a violation for the end of the test: this could hang a real machine.
+        assert_eq!(timeout, NO_TIMEOUT, "channel {channel} can time out");
+        let operation = Operation::StartDma;
+        let readable = self.ring_call(operation, Some(channel), buffers, "", |ring| {
+            // As the driver does: every buffer is empty again, and all counts restart.
             ring.channel = Some(channel);
-            Ok(())
-        })
+            ring.stopped = None;
+            ring.waiting.clear();
+            (ring.delivered, ring.lost, ring.spare_next) = (0, 0, false);
+            let mut readable = false;
+            for image in &mut ring.images {
+                image.taken = false;
+                readable |= image.readable;
+            }
+            Ok(readable)
+        })?;
+        self.state()
+            .require(!readable, operation, "an image is in use");
+        Ok(())
     }
     fn stop_dma(&self, _: &Grabber, channel: u32, buffers: &Buffers) -> Call<()> {
         let operation = Operation::StopDma;
-        self.ring_call(operation, Some(channel), buffers, |ring| {
-            if ring.channel.take().is_none() {
-                return Err(fault(operation, Library::Fglib5, TRANSFER_NOT_ACTIVE));
-            }
-            Ok(())
-        })
+        let foreign = self.ring_call(operation, Some(channel), buffers, "", |ring| {
+            match ring.channel {
+                None => return Err(fault(operation, Library::Fglib5, TRANSFER_NOT_ACTIVE)),
+                Some(running) if running != channel => return Ok(true),
+                Some(_) => ring.stop(),
+            };
+            Ok(false)
+        })?;
+        if foreign {
+            self.state()
+                .require(false, operation, "the buffers belong to another channel");
+            return Err(fault(operation, Library::Fglib5, INVALID_PARAMETER));
+        }
+        Ok(())
     }
     fn status(&self, _: &Grabber, channel: u32, buffers: &Buffers, status: Status) -> Call<u64> {
-        self.ring_call(Operation::ReadStatus, Some(channel), buffers, |ring| {
-            Ok(match status {
-                Status::Lost => ring.lost,
-                Status::Waiting => ring.waiting.len() as u64,
-            })
-        })
+        self.ring_call(
+            Operation::ReadStatus,
+            Some(channel),
+            buffers,
+            format!("{status:?}"),
+            |ring| {
+                Ok(match status {
+                    Status::Lost => ring.lost,
+                    Status::Waiting => ring.waiting.len() as u64,
+                })
+            },
+        )
     }
-    fn take_image(&self, _: &Grabber, channel: u32, buffers: &Buffers, _: u32) -> Call<i64> {
+    fn take_image(&self, _: &Grabber, channel: u32, buffers: &Buffers) -> Call<i64> {
         let operation = Operation::TakeImage;
-        self.ring_call(operation, Some(channel), buffers, |ring| {
+        self.ring_call(operation, Some(channel), buffers, "", |ring| {
             let position = ring.waiting.pop_front();
-            let position = position.ok_or_else(|| fault(operation, Library::Fglib5, -2120))?;
+            let position =
+                position.ok_or_else(|| fault(operation, Library::Fglib5, NOT_AVAILABLE))?;
             ring.images[position].taken = true;
+            ring.images[position].readable = true;
             Ok(position as i64 + 1)
         })
     }
@@ -799,17 +1031,23 @@ impl Driver for Simulated {
         index: i64,
         field: ImageField,
     ) -> Call<u64> {
-        self.ring_call(Operation::ReadImageField, Some(channel), buffers, |ring| {
-            let image = &ring.images[index as usize - 1];
-            Ok(match field {
-                ImageField::Bytes => image.bytes,
-                ImageField::Number => image.number,
-                ImageField::Ticks => image.ticks,
-            })
-        })
+        self.ring_call(
+            Operation::ReadImageField,
+            Some(channel),
+            buffers,
+            format!("{field:?}"),
+            |ring| {
+                let image = &ring.images[index as usize - 1];
+                Ok(match field {
+                    ImageField::Bytes => image.bytes,
+                    ImageField::Number => image.number,
+                    ImageField::Ticks => image.ticks,
+                })
+            },
+        )
     }
     fn image(&self, _: &Grabber, channel: u32, buffers: &Buffers, index: i64) -> Call<NonNull<u8>> {
-        self.ring_call(Operation::LocateImage, Some(channel), buffers, |ring| {
+        self.ring_call(Operation::LocateImage, Some(channel), buffers, "", |ring| {
             Ok(NonNull::from(&mut *ring.images[index as usize - 1].pixels).cast())
         })
     }
@@ -821,15 +1059,25 @@ impl Driver for Simulated {
         index: i64,
     ) -> Call<()> {
         let operation = Operation::ReturnBuffer;
-        let was_taken = self.ring_call(operation, Some(channel), buffers, |ring| {
-            Ok(std::mem::take(&mut ring.images[index as usize - 1].taken))
-        })?;
+        // Even a failed call ends the use of the image.
+        if let Some(ring) = self.state().rings.get_mut(&buffers.0.addr().get()) {
+            ring.images[index as usize - 1].readable = false;
+        }
+        let was_taken = self.ring_call(
+            operation,
+            Some(channel),
+            buffers,
+            index.to_string(),
+            |ring| Ok(std::mem::take(&mut ring.images[index as usize - 1].taken)),
+        )?;
         self.state()
             .require(was_taken, operation, "the image was not taken");
         Ok(())
     }
 
     fn event_mask(&self, _: &Grabber, name: &str) -> u64 {
+        // Has no operation of its own. It only comes before the registration.
+        self.pause(Operation::RegisterEvent);
         let channel = name
             .strip_prefix("FG_MISSING_CAM")
             .and_then(|rest| rest.strip_suffix("_FRAME_RESPONSE"))
@@ -839,7 +1087,7 @@ impl Driver for Simulated {
             _ => 0,
         }
     }
-    fn register_event(&self, _: &Grabber, mask: u64) -> Call<()> {
+    fn register_event(&self, _: Permit, _: &Grabber, mask: u64) -> Call<()> {
         self.grabber_call(Operation::RegisterEvent, None, "")?
             .registered |= mask;
         Ok(())
@@ -849,7 +1097,7 @@ impl Driver for Simulated {
             .registered &= !mask;
         Ok(())
     }
-    fn enable_event(&self, _: &Grabber, mask: u64) -> Call<()> {
+    fn enable_event(&self, _: Permit, _: &Grabber, mask: u64) -> Call<()> {
         self.grabber_call(Operation::EnableEvent, None, "")?.enabled |= mask;
         Ok(())
     }
@@ -876,20 +1124,98 @@ pub fn summary(steps: &[Step]) -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn permit(sim: &Simulated) -> Permit<'_> {
+        sim.ownership.permit().unwrap()
+    }
+
     #[test]
     fn only_running_dma_can_be_stopped() {
         let sim = Simulated::new(vec![]);
         let grabber = sim.open_grabber().unwrap();
-        let buffers = sim.allocate_buffers(&grabber, 8, 2).unwrap();
+        let buffers = sim
+            .allocate_buffers(AllocationPermit(()), &grabber, 8, 2)
+            .unwrap();
         let not_active = Err(fault(
             Operation::StopDma,
             Library::Fglib5,
             TRANSFER_NOT_ACTIVE,
         ));
         assert_eq!(sim.stop_dma(&grabber, 1, &buffers), not_active);
-        sim.start_dma(&grabber, 1, &buffers).unwrap();
+        sim.disable_timeout(&grabber, 1).unwrap();
+        sim.start_dma(permit(&sim), &grabber, 1, &buffers).unwrap();
         assert_eq!(sim.stop_dma(&grabber, 1, &buffers), Ok(()));
         assert_eq!(sim.stop_dma(&grabber, 1, &buffers), not_active);
+    }
+
+    #[test]
+    fn buffers_may_be_freed_only_when_nothing_can_write_to_them() {
+        let sim = Simulated::new(vec![camera("cam-x", 1, 0)]);
+        let grabber = sim.open_grabber().unwrap();
+        let control = sim.open_camera_control(&grabber).unwrap();
+        let camera = sim.camera(&control, 0).unwrap();
+        let delay = sim.state().dma_stop_delay;
+        sim.disable_timeout(&grabber, 1).unwrap();
+        let stopping = "free DMA buffers: DMA is still stopping";
+        let sends = "free DMA buffers: the camera may still send";
+        let [early, late] = [Some(false), Some(true)];
+        for (camera_stops, waits, violations) in [
+            (early, true, &[][..]),
+            (early, false, &[stopping, sends]),
+            (late, true, &[sends]),
+            (None, true, &[sends]),
+        ] {
+            let buffers = sim
+                .allocate_buffers(AllocationPermit(()), &grabber, 8, 2)
+                .unwrap();
+            // Starting again while DMA is still stopping is allowed.
+            for _ in 0..2 {
+                sim.start_dma(permit(&sim), &grabber, 1, &buffers).unwrap();
+                sim.start_camera(permit(&sim), &camera).unwrap();
+                sim.stop_dma(&grabber, 1, &buffers).unwrap();
+            }
+            if camera_stops == early {
+                sim.stop_camera(&camera).unwrap();
+            }
+            if waits {
+                std::thread::sleep(delay);
+            }
+            if camera_stops == late {
+                sim.stop_camera(&camera).unwrap();
+            }
+            // SAFETY: The simulated handles point to nothing.
+            unsafe { sim.free_buffers(permit(&sim), &grabber, &buffers) }.unwrap();
+            assert_eq!(std::mem::take(&mut sim.state().violations), violations);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "channel 1 can time out")]
+    fn a_start_with_a_timeout_that_can_expire_fails_the_test() {
+        let sim = Simulated::new(vec![]);
+        let grabber = sim.open_grabber().unwrap();
+        let buffers = sim
+            .allocate_buffers(AllocationPermit(()), &grabber, 8, 2)
+            .unwrap();
+        // Each channel has its own.
+        sim.disable_timeout(&grabber, 0).unwrap();
+        let _ = sim.start_dma(permit(&sim), &grabber, 1, &buffers);
+    }
+
+    #[test]
+    fn dma_cannot_be_stopped_through_another_channel() {
+        let sim = Simulated::new(vec![]);
+        let grabber = sim.open_grabber().unwrap();
+        let buffers = sim
+            .allocate_buffers(AllocationPermit(()), &grabber, 8, 2)
+            .unwrap();
+        sim.disable_timeout(&grabber, 1).unwrap();
+        sim.start_dma(permit(&sim), &grabber, 1, &buffers).unwrap();
+        assert!(sim.stop_dma(&grabber, 0, &buffers).is_err());
+        assert_eq!(
+            sim.state().violations,
+            ["stop DMA: the buffers belong to another channel"]
+        );
+        assert_eq!(sim.stop_dma(&grabber, 1, &buffers), Ok(()));
     }
 
     #[test]
@@ -897,8 +1223,9 @@ mod tests {
         let sim = Simulated::new(vec![]);
         let grabber = sim.open_grabber().unwrap();
         let _control = sim.open_camera_control(&grabber).unwrap();
-        sim.allocate_buffers(&grabber, 8, 2).unwrap();
-        sim.register_event(&grabber, 1).unwrap();
+        sim.allocate_buffers(AllocationPermit(()), &grabber, 8, 2)
+            .unwrap();
+        sim.register_event(permit(&sim), &grabber, 1).unwrap();
         // SAFETY: The simulated handles point to nothing.
         unsafe { sim.free_grabber(grabber) }.unwrap();
         assert_eq!(

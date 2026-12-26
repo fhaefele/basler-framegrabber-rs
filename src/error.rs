@@ -1,4 +1,3 @@
-use crate::Frame;
 use crate::parameter::Tolerance;
 use std::fmt;
 
@@ -15,6 +14,15 @@ pub enum Error {
     InvalidSelection,
     /// This process already holds the board.
     BoardInUse,
+    /// This process opened the board before. Each process can do so only once, because a
+    /// second opening crashed inside the vendor's library. Start a new process.
+    BoardClosed,
+    /// After `cause` the board cannot be used until this process ends. Generators can still
+    /// be stopped, front outputs set to ground, and settings and counters read. Buffers
+    /// stay allocated and the board stays open if images could still be written.
+    BoardUnusable {
+        cause: Box<Error>,
+    },
     UnsupportedSdk {
         version: String,
     },
@@ -33,7 +41,7 @@ pub enum Error {
     UnsupportedApplet {
         found: String,
     },
-    /// Required cameras that did not answer. A later open may find them.
+    /// Required cameras that did not answer. A new process may find them.
     MissingCameras {
         missing: Vec<String>,
         found: Vec<String>,
@@ -93,8 +101,15 @@ pub enum Error {
     NotAcquiring {
         channel: u32,
     },
-    /// Triggers must be stopped before a channel starts.
+    /// Triggers must be stopped before a channel starts, on the channel itself and on
+    /// the one whose generator its camera listens to. `generator` is the one that runs.
     TriggersRunning {
+        channel: u32,
+        generator: u32,
+    },
+    /// The generator of this channel cannot run while a channel that listens to it starts.
+    /// Try again after [`Board::start`](crate::Board::start) has returned.
+    StartInProgress {
         channel: u32,
     },
     /// The image size and buffer count cannot be allocated.
@@ -110,12 +125,14 @@ pub enum Error {
         expected: usize,
         actual: usize,
     },
-    /// Images arrived while every buffer was occupied and were discarded.
-    LostImages {
+    /// The channel cannot be stopped while `count` of its images are held. It gives no
+    /// more images. Release those and stop again.
+    ImagesBorrowed {
         channel: u32,
-        count: u64,
+        count: usize,
     },
-    /// Image numbers must rise by one from 1 after each start.
+    /// Image numbers must rise from 1 after each start. A gap is no error, see
+    /// [`Frame::missing_before`](crate::Frame::missing_before).
     Discontinuity {
         channel: u32,
         previous: u64,
@@ -133,11 +150,10 @@ pub enum Error {
         channel: u32,
         number: u64,
     },
-    /// A buffer did not go back to the driver, so the ring has one buffer less.
-    /// `delivery` tells whether the image itself had been copied.
+    /// The buffer of an image did not go back to the driver, so the ring has one buffer
+    /// less until the channel is stopped.
     BufferNotReturned {
         channel: u32,
-        delivery: std::result::Result<Frame, Box<Error>>,
         fault: Fault,
     },
     /// [`Board::enable_missed_events`](crate::Board::enable_missed_events) was not
@@ -151,6 +167,26 @@ pub enum Error {
         cause: Option<Box<Error>>,
         failures: Vec<Error>,
     },
+}
+
+/// Why [`Board::open`](crate::Board::open) failed, and what it did to the outputs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenFailure {
+    pub error: Error,
+    /// The front outputs before the board was given back.
+    pub outputs: OutputState,
+}
+
+/// What is known about the levels of both front outputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputState {
+    /// This call did not get as far as the board, so they are as they were before.
+    Untouched,
+    /// Both were set to ground, which was read back while the board was still open. Whether
+    /// they keep this level after the board was given back is not known.
+    Grounded,
+    /// Opening reset them, and at least one could not be set to ground.
+    Unknown,
 }
 
 /// A failed SDK call as the vendor library reported it.
@@ -275,8 +311,36 @@ impl Error {
     }
 }
 
+/// For what failed before the board was touched.
+impl From<Error> for OpenFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            outputs: OutputState::Untouched,
+        }
+    }
+}
+
+impl From<OpenFailure> for Error {
+    fn from(failure: OpenFailure) -> Self {
+        failure.error
+    }
+}
+
 impl std::error::Error for Error {}
+impl std::error::Error for OpenFailure {}
 impl std::error::Error for Fault {}
+
+impl fmt::Display for OpenFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let outputs = match self.outputs {
+            OutputState::Untouched => "were not touched",
+            OutputState::Grounded => "were at ground",
+            OutputState::Unknown => "may be at any level",
+        };
+        write!(f, "{} (the front outputs {outputs})", self.error)
+    }
+}
 
 impl fmt::Display for Library {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -318,6 +382,13 @@ impl fmt::Display for Error {
                 f.write_str("select up to four distinct camera serial numbers")
             }
             Self::BoardInUse => f.write_str("this process already uses the frame grabber"),
+            Self::BoardClosed => {
+                f.write_str("this process already used the frame grabber once, start a new process")
+            }
+            Self::BoardUnusable { cause } => write!(
+                f,
+                "the frame grabber is unusable until this process ends: {cause}"
+            ),
             Self::UnsupportedSdk { version } => {
                 write!(f, "unsupported Framegrabber SDK {version}, need 5.11")
             }
@@ -387,9 +458,14 @@ impl fmt::Display for Error {
             Self::NotAcquiring { channel } => {
                 write!(f, "DMA channel {channel}: acquisition is stopped")
             }
-            Self::TriggersRunning { channel } => {
-                write!(f, "DMA channel {channel}: stop triggers before starting")
-            }
+            Self::TriggersRunning { channel, generator } => write!(
+                f,
+                "DMA channel {channel}: stop the triggers of channel {generator} before starting"
+            ),
+            Self::StartInProgress { channel } => write!(
+                f,
+                "DMA channel {channel}: the triggers cannot run while acquisition starts"
+            ),
             Self::InvalidLayout {
                 channel,
                 width,
@@ -407,9 +483,9 @@ impl fmt::Display for Error {
                 f,
                 "DMA channel {channel}: the destination has {actual} bytes, an image {expected}"
             ),
-            Self::LostImages { channel, count } => write!(
+            Self::ImagesBorrowed { channel, count } => write!(
                 f,
-                "DMA channel {channel}: lost {count} images while all buffers were occupied"
+                "DMA channel {channel}: release the {count} images in use before stopping"
             ),
             Self::Discontinuity {
                 channel,
@@ -431,16 +507,8 @@ impl fmt::Display for Error {
             Self::MissingTimestamp { channel, number } => {
                 write!(f, "DMA channel {channel}: image {number} has no timestamp")
             }
-            Self::BufferNotReturned {
-                channel,
-                delivery,
-                fault,
-            } => {
-                write!(f, "DMA channel {channel}: {fault} after ")?;
-                match delivery {
-                    Ok(frame) => write!(f, "copying image {}", frame.number),
-                    Err(error) => write!(f, "a failed delivery: {error}"),
-                }
+            Self::BufferNotReturned { channel, fault } => {
+                write!(f, "DMA channel {channel}: {fault}")
             }
             Self::MissedEventsUnavailable { channel } => write!(
                 f,
