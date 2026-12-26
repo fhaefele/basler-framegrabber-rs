@@ -274,7 +274,7 @@ pub trait Driver: Send + Sync {
     unsafe fn free_buffers(&self, grabber: &Grabber, buffers: &Buffers) -> Call<()>;
     /// Starts endless acquisition. A buffer stays untouched until it is returned. If DMA
     /// is still stopping on this channel, the driver finishes that first, so the buffers
-    /// of the last acquisition can be used again.
+    /// of the last acquisition can be used again at once.
     fn start_dma(&self, grabber: &Grabber, channel: u32, buffers: &Buffers) -> Call<()>;
     fn stop_dma(&self, grabber: &Grabber, channel: u32, buffers: &Buffers) -> Call<()>;
     fn status(

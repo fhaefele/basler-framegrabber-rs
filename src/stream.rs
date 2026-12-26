@@ -59,8 +59,8 @@ impl Stream {
 /// If this takes too many polls, it gives up with a message in the kernel log. No call
 /// tells when the thread is done, or whether it gave up.
 ///
-/// Assumed: A board whose camera sends nothing has ended its transfer after this time. It
-/// is far more than such a thread needs, but has not been measured.
+/// Assumed: A board whose camera sends nothing has ended its transfer after this time. How
+/// long that takes has not been measured.
 const SETTLING_TIME: Duration = Duration::from_millis(100);
 
 /// How often a waiting call looks for an image. The vendor's own wait uses a whole
@@ -311,8 +311,10 @@ impl Board {
         self.configure_buffers(channel, &layout)?;
         self.disable_timeout(channel)?;
 
-        // The driver finishes a stop of the channel before it starts it again, so the
-        // same buffers can be used at once.
+        // Known: The driver finishes a stop of the channel before it starts it again, so the
+        // same buffers can be used at once. Assumed: It did not give up while the board
+        // still wrote, see `SETTLING_TIME`. Otherwise old pixels could reach a new image. No
+        // memory of others is at risk, because the buffers stay allocated.
         let fits = |old: &&Stream| old.layout.total == layout.total && old.count == buffers;
         if stream.as_ref().filter(fits).is_none() {
             // SAFETY: No image is held, because a stop is refused until all are back.
