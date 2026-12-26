@@ -60,18 +60,7 @@ fn run(board: &Board, setup: &Setup, test: fn(&Pair) -> Outcome<()>) -> Outcome<
         board.write(channel, GAMMA, 1.)?;
     }
     let result = test(&pair);
-    // Not left to the next user of the cameras, whatever happened.
-    let mut ended = pair.generator(TriggerState::SyncStop);
-    for channel in pair.channels {
-        let off = board
-            .stop(channel)
-            .and_then(|()| board.write(channel, TEST_PATTERN, "Off"));
-        if let Err(error) = off {
-            eprintln!("DMA {channel}: the test pattern may still be on: {error}");
-            ended = ended.and(Err(error.into()));
-        }
-    }
-    result.and(ended)
+    pair.end_patterns(result)
 }
 
 fn start(pair: &Pair, format: PixelFormat, pattern: &str) -> Outcome<()> {

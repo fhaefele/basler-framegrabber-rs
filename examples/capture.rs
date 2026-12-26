@@ -6,6 +6,9 @@
 //! All settings come from the arguments and stay in effect afterwards, but nothing is
 //! saved in the cameras. Opening the board sets both front outputs to ground.
 //!
+//! One step uses test patterns and switches them off at its end. If the program is killed
+//! during it, the pattern stays on until it is changed or the camera loses its power.
+//!
 //! The program can be killed at any time if another process keeps the device open, see
 //! the documentation of the crate. The generator then runs until the board is opened
 //! again, with both outputs at ground.
@@ -85,6 +88,8 @@ fn run(board: &Board, settings: &Settings) -> Outcome<()> {
     rig.capture(settings.images)?;
     rig.overflow()?;
     rig.stop_while_waiting()?;
+    let restarted = rig.restart_under_load();
+    rig.end_patterns(restarted)?;
     rig.restart()
 }
 
@@ -104,10 +109,29 @@ impl<'a> Rig<'a> {
         }
     }
 
+    /// Since the counter had the value `before`.
+    fn pulses_since(&self, before: u32) -> Outcome<u64> {
+        let pulses = self.counted_pulses()?.wrapping_sub(before) & 0xffff;
+        Ok(pulses.into())
+    }
+
     /// Since the start of both channels.
     fn pulses(&self) -> Outcome<u64> {
-        let pulses = self.counted_pulses()?.wrapping_sub(self.baseline) & 0xffff;
-        Ok(pulses.into())
+        self.pulses_since(self.baseline)
+    }
+
+    /// Lets the generator run until it has sent `count` pulses. It still runs then.
+    fn send_pulses(&self, count: u64) -> Outcome<()> {
+        let before = self.counted_pulses()?;
+        let limit = Instant::now() + Duration::from_secs(10);
+        self.generator(TriggerState::Active)?;
+        while self.pulses_since(before)? < count {
+            if Instant::now() > limit {
+                return Err("the generator does not run".into());
+            }
+            sleep(Duration::from_micros(200));
+        }
+        Ok(())
     }
 
     fn taken(&self, channel: u32) -> &Cell<u64> {
@@ -338,6 +362,76 @@ impl<'a> Rig<'a> {
         Ok(stopped)
     }
 
+    /// Stops the first channel while pulses and images arrive, and starts it again at once
+    /// with the same buffers. Nothing of the old images may show: neither in the numbers and
+    /// counts, nor in the pixels. The camera sends black and white images for that.
+    fn restart_under_load(&self) -> Outcome<()> {
+        const ROUNDS: u32 = 20;
+        let [first, _] = self.channels;
+        let patterns = ["Black", "White"];
+        // The first pixel of each pattern.
+        let mut expected: [Option<Vec<u8>>; 2] = [None, None];
+        let mut longest = Duration::ZERO;
+        let mut pattern = 0;
+        self.board.write(first, TEST_PATTERN, patterns[pattern])?;
+        self.board.start(first, BUFFERS)?;
+        for round in 0..ROUNDS {
+            self.send_pulses(3)?;
+            // Each time at another moment of a transfer.
+            sleep(Duration::from_micros(700) * round);
+            self.board.stop(first)?;
+            let stopped = Instant::now();
+            // A start is refused while the generator runs.
+            self.generator(TriggerState::SyncStop)?;
+            // Changing the pattern takes time, so every second start comes without it.
+            if round % 2 == 0 {
+                pattern = 1 - pattern;
+                self.board.write(first, TEST_PATTERN, patterns[pattern])?;
+            }
+            let before = self.counted_pulses()?;
+            self.board.start(first, BUFFERS)?;
+            longest = longest.max(stopped.elapsed());
+            if self.pulses_since(before)? != 0 {
+                return Err("a pulse came after the generator was stopped".into());
+            }
+
+            self.send_pulses(5)?;
+            self.generator(TriggerState::SyncStop)?;
+            let mut taken = 0;
+            while let Some(image) = self.rest(first)? {
+                taken += 1;
+                let (frame, raw) = (image.frame(), image.raw());
+                if (frame.number, frame.missing_before) != (taken, 0) {
+                    return Err(format!("round {round}: expected image {taken}: {image:?}").into());
+                }
+                let pixel = image.format().bytes();
+                let value = expected[pattern].get_or_insert_with(|| raw[..pixel].to_vec());
+                if let Some(wrong) = raw.chunks(pixel).position(|other| other != value) {
+                    let other = &raw[wrong * pixel..][..pixel];
+                    return Err(format!(
+                        "round {round}: pixel {wrong} of image {taken} is {other:?}, expected {value:?}"
+                    )
+                    .into());
+                }
+                image.release()?;
+            }
+            let (lost, pulses) = (self.board.lost(first)?, self.pulses_since(before)?);
+            if taken + lost != pulses {
+                return Err(format!(
+                    "round {round}: {taken} images and {lost} lost for {pulses} pulses"
+                )
+                .into());
+            }
+        }
+        if expected[0] == expected[1] {
+            return Err(format!("both patterns look the same: {expected:?}").into());
+        }
+        println!(
+            "DMA {first}: {ROUNDS} restarts under load, at most {longest:?} after the stop, first pixels {expected:?}"
+        );
+        Ok(())
+    }
+
     /// Starts the first channel again right after a stop, with the same buffers and then
     /// with more of them. Each time the ring must have all of them. Leaves the channel
     /// running, so that closing has to stop it.
@@ -354,22 +448,15 @@ impl<'a> Rig<'a> {
             self.board.start(first, buffers)?;
             println!("DMA {first}: start with {kind} took {:?}", begin.elapsed());
 
-            let before = self.pulses()?;
-            let limit = Instant::now() + Duration::from_secs(10);
-            self.generator(TriggerState::Active)?;
-            while self.pulses()? - before < u64::from(buffers) + 3 {
-                if Instant::now() > limit {
-                    return Err("the generator does not run".into());
-                }
-                sleep(Duration::from_millis(1));
-            }
+            let before = self.counted_pulses()?;
+            self.send_pulses(u64::from(buffers) + 3)?;
             self.generator(TriggerState::SyncStop)?;
             let numbers: Vec<_> = self
                 .drain(first)?
                 .iter()
                 .map(|frame| frame.number)
                 .collect();
-            let (lost, pulses) = (self.board.lost(first)?, self.pulses()? - before);
+            let (lost, pulses) = (self.board.lost(first)?, self.pulses_since(before)?);
             println!("DMA {first}: {pulses} pulses, images {numbers:?}, lost {lost}");
             let complete = numbers.iter().copied().eq(1..=buffers.into());
             if !complete || u64::from(buffers) + lost != pulses {

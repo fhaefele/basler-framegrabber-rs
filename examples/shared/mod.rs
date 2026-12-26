@@ -73,6 +73,23 @@ impl<'a> Pair<'a> {
         Ok(())
     }
 
+    /// Stops both channels and switches their test patterns off, whatever happened before,
+    /// so that the next user of the cameras does not record them.
+    pub fn end_patterns(&self, result: Outcome<()>) -> Outcome<()> {
+        let mut ended = self.generator(TriggerState::SyncStop);
+        for channel in self.channels {
+            let off = self
+                .board
+                .stop(channel)
+                .and_then(|()| self.board.write(channel, TEST_PATTERN, "Off"));
+            if let Err(error) = off {
+                eprintln!("DMA {channel}: the test pattern may still be on: {error}");
+                ended = ended.and(Err(error.into()));
+            }
+        }
+        result.and(ended)
+    }
+
     /// The next image, which must come.
     pub fn next(&self, channel: u32) -> Outcome<Image<'a>> {
         let deadline = Instant::now() + self.patience;
