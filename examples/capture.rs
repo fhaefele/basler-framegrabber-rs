@@ -451,7 +451,7 @@ impl<'a> Rig<'a> {
                     .write(first, TEST_PATTERN, patterns[pattern])
                     .map(drop)
             };
-            let (paused, images) = self.restart_during_images(round, change)?;
+            let (paused, images) = self.restart_during_images(round, self.buffers, change)?;
             longest = longest.max(paused);
             for (number, diagonals) in (1..).zip(&images) {
                 let expected = *values[pattern].get_or_insert(diagonals[0]);
@@ -479,103 +479,118 @@ impl<'a> Rig<'a> {
         Ok(())
     }
 
-    /// Starts again without a pause. A gradient that moves with each image tells old images
-    /// from new ones. The vendor does not document that it moves on over a stop. Two a2A2448-210cm did.
+    /// Starts again without a pause. A gradient that moves with each image tells which images
+    /// came.
+    ///
+    /// Nobody knows how many images the camera still made before the stop. So each of these
+    /// restarts is followed by one that comes when no image is left on its way, and into other
+    /// buffers. Its first image must be a new one. The images before it must be those that the
+    /// camera made just before, as many as there were pulses, so none of them can be from
+    /// before the stop.
     pub fn restart_at_once(&self, rounds: u32) -> Outcome<()> {
         let [first, _] = self.channels;
         let format = self.board.read(first, PIXEL_FORMAT)?.known();
         let pattern = moving_pattern(format.ok_or("unknown pixel format")?);
         self.board.stop(first)?;
         self.board.write(first, TEST_PATTERN, pattern)?;
-        self.board.start(first, self.buffers)?;
+
+        let (_, mut images) = self.start_and_look(self.buffers, 5)?;
+        let mut buffers = self.add_next_image(self.buffers, &mut images)?;
+        let step = even_move(&images).map_err(|error| {
+            format!("{pattern} does not move on evenly over a stop, so this test cannot tell old images from new ones: {error}")
+        })?;
+
+        let missed = self.board.missed_events(first)?;
         let mut longest = Duration::ZERO;
-        let mut before: Vec<Vec<u16>> = vec![];
-        let mut step = None;
-        // The first restart only gives the images to compare the next ones with.
-        for round in 0..=rounds {
-            let (paused, images) = self.restart_during_images(round, || Ok(()))?;
+        for round in 1..=rounds {
+            let (paused, mut images) = self.restart_during_images(round, buffers, || Ok(()))?;
             longest = longest.max(paused);
-            let fail = |text: String| format!("restart {round}, {pattern}: {text}");
-            let moves = images.windows(2).map(|pair| moved(&pair[0], &pair[1]));
-            let moves: Vec<_> = moves.collect();
-            if moves.iter().all(|moved| *moved == Some(0)) {
-                return Err(fail(
-                    "the gradient does not move, so this test cannot show old images".into(),
-                )
-                .into());
-            }
-            for (number, image) in (1..).zip(&images) {
-                if let Some(old) = before.iter().position(|old| old == image) {
-                    let old = old + 1;
-                    return Err(fail(format!(
-                        "image {number} equals image {old} from before the stop. Either it is old, or the camera began the pattern anew, and then this test cannot show old images"
-                    ))
-                    .into());
-                }
-            }
-            // This also finds an old image that was still on its way when the channel stopped.
-            step = step.or(moves[0]);
-            if step.is_none() || moves.iter().any(|moved| *moved != step) {
-                return Err(fail(format!(
-                    "the gradient must move equally far from each image to the next, but moved by {moves:?} pixels"
-                ))
-                .into());
-            }
-            before = images;
+            buffers = self.add_next_image(buffers, &mut images)?;
+            let moved = match even_move(&images) {
+                Ok(moved) if moved == step => continue,
+                Ok(moved) => format!("the images moved by {moved} pixels each"),
+                Err(error) => error,
+            };
+            return Err(format!(
+                "restart {round}, {pattern}: an image is old or missing: {moved}, expected {step} each time"
+            )
+            .into());
         }
         println!(
-            "DMA {first}: {rounds} restarts at once, {pattern} moved by {} pixels per image and never showed an old image",
-            step.unwrap_or_default()
+            "DMA {first}: {rounds} restarts at once, {pattern} moved by {step} pixels per image and never showed an old image"
         );
         println!("measurement: DMA {first}: at most {longest:?} from the stop until started");
+        let missed = self.board.missed_events(first)? - missed;
+        println!(
+            "measurement: DMA {first}: {missed} missed events. Pulses during a stop can cause them. But if the camera also skipped one after a restart, an old image in its place would not have been noticed"
+        );
         Ok(())
+    }
+
+    /// Starts the first channel anew into other buffers, after all images have arrived, and
+    /// adds what comes next. Returns the new number of buffers.
+    fn add_next_image(&self, buffers: u32, images: &mut Vec<Vec<u16>>) -> Outcome<u32> {
+        let other = if buffers == self.buffers {
+            buffers + 1
+        } else {
+            self.buffers
+        };
+        self.board.stop(self.channels[0])?;
+        images.extend(self.start_and_look(other, 1)?.1);
+        Ok(other)
     }
 
     /// Stops the first channel while pulses and images arrive, and starts it again after
     /// `pause`. Returns the time from the end of the stop until the end of the start, and
-    /// the [diagonals](Pixels::diagonals) of the first images after it.
+    /// the images of [`Rig::start_and_look`].
     fn restart_during_images(
         &self,
         round: u32,
+        buffers: u32,
         pause: impl FnOnce() -> basler_framegrabber::Result<()>,
     ) -> Outcome<(Duration, Vec<Vec<u16>>)> {
-        let [first, _] = self.channels;
         self.send_pulses(3)?;
         // Each time at another moment of a transfer.
         sleep(Duration::from_micros(700) * round);
-        self.board.stop(first)?;
+        self.board.stop(self.channels[0])?;
         let stopped = Instant::now();
         // A start is refused while the generator runs.
         self.generator(TriggerState::SyncStop)?;
         pause()?;
+        let (started, images) = self
+            .start_and_look(buffers, 5)
+            .map_err(|error| format!("restart {round}: {error}"))?;
+        Ok((started - stopped, images))
+    }
+
+    /// Starts the first channel and sends at least this many pulses. Returns the time of the
+    /// start and the [diagonals](Pixels::diagonals) of all images, one for each pulse.
+    fn start_and_look(&self, buffers: u32, pulses: u64) -> Outcome<(Instant, Vec<Vec<u16>>)> {
+        let [first, _] = self.channels;
         let before = Readings::of(self, first)?;
-        self.board.start(first, self.buffers)?;
-        let paused = stopped.elapsed();
+        self.board.start(first, buffers)?;
+        let started = Instant::now();
         if self.pulses_since(before.pulses)? != 0 {
             return Err("a pulse came after the generator was stopped".into());
         }
 
-        self.send_pulses(5)?;
+        self.send_pulses(pulses)?;
         self.end_pulses()?;
         let mut images = vec![];
         while let Some(image) = self.board.try_image(first)? {
             let number = images.len() as u64 + 1;
             let frame = image.frame();
             if (frame.number, frame.missing_before) != (number, 0) {
-                return Err(format!("restart {round}: expected image {number}: {image:?}").into());
+                return Err(format!("expected image {number}: {image:?}").into());
             }
             let diagonals = Pixels::of(&image)?.diagonals();
-            images.push(diagonals.map_err(|error| {
-                format!("restart {round}: image {number} is not a whole one: {error}")
-            })?);
+            images.push(
+                diagonals.map_err(|error| format!("image {number} is not a whole one: {error}"))?,
+            );
             image.release()?;
         }
-        self.compare(first, &before, images.len() as u64)
-            .map_err(|error| format!("restart {round}: {error}"))?;
-        if images.len() < 2 {
-            return Err(format!("restart {round}: only {} images", images.len()).into());
-        }
-        Ok((paused, images))
+        self.compare(first, &before, images.len() as u64)?;
+        Ok((started, images))
     }
 
     /// Starts the first channel again right after a stop, with the same buffers and then
@@ -584,11 +599,11 @@ impl<'a> Rig<'a> {
     fn restart(&self) -> Outcome<()> {
         let [first, _] = self.channels;
         for (buffers, kind) in [
-            (self.buffers, "the same buffers"),
+            // The step before may have used others.
+            (self.buffers, "any buffers"),
             (self.buffers, "the same buffers"),
             (self.buffers + 2, "other buffers"),
         ] {
-            // Does nothing the first time.
             self.board.stop(first)?;
             let begin = Instant::now();
             self.board.start(first, buffers)?;
@@ -643,8 +658,18 @@ fn report_delays(channel: u32, delays: &[f64], copies: &[Duration]) {
     );
 }
 
-/// By how many pixels a gradient has moved to the left, given the values along its diagonals.
-/// `None` if it is another one.
+/// By how many pixels a gradient moves to the left from each image to the next, given the
+/// values along their diagonals. It must be as many each time, and not 0.
+pub fn even_move(images: &[Vec<u16>]) -> Result<usize, String> {
+    let moves = images.windows(2).map(|pair| moved(&pair[0], &pair[1]));
+    let moves: Vec<_> = moves.collect();
+    match moves[..] {
+        [Some(step), ..] if step > 0 && moves.iter().all(|moved| *moved == Some(step)) => Ok(step),
+        _ => Err(format!("the images moved by {moves:?} pixels")),
+    }
+}
+
+/// `None` if it is another gradient.
 fn moved(before: &[u16], after: &[u16]) -> Option<usize> {
     (0..after.len()).find(|moved| after[..after.len() - moved] == before[*moved..])
 }
