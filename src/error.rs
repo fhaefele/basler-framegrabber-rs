@@ -173,7 +173,7 @@ pub enum Error {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenFailure {
     pub error: Error,
-    /// The front outputs after everything was given back.
+    /// The front outputs before the board was given back.
     pub outputs: OutputState,
 }
 
@@ -182,7 +182,8 @@ pub struct OpenFailure {
 pub enum OutputState {
     /// This call did not get as far as the board, so they are as they were before.
     Untouched,
-    /// Both were set to ground, which was read back.
+    /// Both were set to ground, which was read back while the board was still open. Whether
+    /// they keep this level after the board was given back is not known.
     Grounded,
     /// Opening reset them, and at least one could not be set to ground.
     Unknown,
