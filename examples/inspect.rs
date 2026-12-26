@@ -43,6 +43,9 @@ fn show_link_errors(board: &Board, channel: u32) -> Result<()> {
             Err(error) => println!("  {}: {error}", counter.name),
         }
     }
+    println!(
+        "  These values may include everything since the link came up. They do not tell whether it is good, nor which of two links is worse. Only a rise during a transfer of images does."
+    );
     println!("  rise in {pause:?}: {}", after.since(&before));
     println!(
         "  A rise of 0 does not show that the link is good, because this board is idle. `capture` shows the rise while images are transferred."

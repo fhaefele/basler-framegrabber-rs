@@ -98,9 +98,12 @@ impl LinkErrors {
 
     /// What the counters counted since an `earlier` reading of the same camera.
     ///
-    /// Only this tells how good a link is. The counters seem to begin anew when the link comes
-    /// up, and one of them had then already counted thousands of errors on one camera before
-    /// the first image. This gives [`LinkErrorDifference::Restarted`], unless each counter that
+    /// Only this tells how good a link is, and the values alone do not even tell which of two
+    /// links is worse. In one trial a counter stood at 140 on the camera that missed triggers and
+    /// at 19,888 on the other one. During the next 5,000 images it rose by 668 on the first and
+    /// not at all on the second.
+    ///
+    /// The counters seem to begin anew when the link comes up. This gives [`LinkErrorDifference::Restarted`], unless each counter that
     /// could be read has reached its earlier value again, which does not show. What a counter
     /// does at its largest value is not known.
     pub fn since(&self, earlier: &LinkErrors) -> LinkErrorDifference {
@@ -141,9 +144,9 @@ impl Board {
     ///
     /// Read them twice and use [`LinkErrors::since`]. A rise means something only over a time
     /// in which images were transferred: on one camera that missed triggers, a counter rose by
-    /// 14 to 26 per second during recordings, and not at all in the pauses of a few tenths of
-    /// a second between them, while the channel was stopped. So 0 on an idle board does not
-    /// show that a link is good.
+    /// 14 to 37 per second during recordings, in four settings by about 0.12 per image. It did
+    /// not rise in the pauses of a few tenths of a second between them, while the channel was
+    /// stopped. So 0 on an idle board does not show that a link is good.
     ///
     /// # When to call this
     ///
