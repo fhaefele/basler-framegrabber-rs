@@ -1583,6 +1583,25 @@ mod tests {
     }
 
     #[test]
+    fn the_pause_before_freeing_counts_from_a_late_stop_of_dma() {
+        let (sim, board) = running_board();
+        let channel = board.channel(1).unwrap();
+        std::thread::scope(|scope| {
+            // Lets the camera stop, but not yet DMA.
+            let stream = lock(&channel.stream);
+            let stopping = scope.spawn(|| board.stop_channel(channel, &mut lock(&channel.control)));
+            sim.await_steps(Operation::StopCamera, 1);
+            std::thread::sleep(Duration::from_millis(80));
+            drop(stream);
+            assert_eq!(stopping.join().unwrap(), []);
+        });
+        // The simulated board notices buffers that are freed too early.
+        board.start(1, BUFFERS + 1).unwrap();
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
     fn a_start_keeps_the_old_buffers_if_another_channel_makes_the_board_unusable() {
         let unusable = Error::BoardUnusable {
             cause: Box::new(Error::Driver {
