@@ -102,9 +102,13 @@ pub struct State {
     next_ring: usize,
     registered: u64,
     enabled: u64,
+    /// Runs after each start of a generator.
+    pub on_trigger: Option<OnTrigger>,
     /// Calls that wait for the end of a [`Hold`].
     held: Vec<(Operation, Sender<()>, Receiver<()>)>,
 }
+
+pub type OnTrigger = Box<dyn FnMut(&Simulated) + Send>;
 
 /// Keeps the next call of one operation from doing anything until this is dropped.
 pub struct Hold {
@@ -260,6 +264,7 @@ impl Simulated {
                 next_ring: FIRST_RING,
                 registered: 0,
                 enabled: 0,
+                on_trigger: None,
                 held: vec![],
             }),
         };
@@ -406,6 +411,14 @@ impl Simulated {
         let mut rings = state.rings.values_mut();
         let ring = rings.find(|ring| ring.channel == Some(channel));
         ring.expect("DMA runs on this channel").stop();
+    }
+
+    /// The ring in which DMA runs on a channel, and how many images it was sent.
+    pub fn ring(&self, channel: u32) -> Option<(usize, u64)> {
+        let state = self.state();
+        let ring = state.rings.iter();
+        let mut running = ring.filter(|(_, ring)| ring.channel == Some(channel));
+        running.next().map(|(id, ring)| (*id, ring.delivered))
     }
 
     /// The number of rings that were not freed.
@@ -832,9 +845,16 @@ impl Driver for Simulated {
     fn set_word(&self, _: &Grabber, channel: u32, parameter: Applet, value: u32) -> Call<()> {
         self.pause(Operation::WriteParameter);
         let detail = format!("{parameter:?} {}", self.state().meaning(value));
-        self.grabber_call(Operation::WriteParameter, channel, detail)?
-            .words
-            .insert(register(channel, parameter), value);
+        let mut state = self.grabber_call(Operation::WriteParameter, channel, detail)?;
+        state.words.insert(register(channel, parameter), value);
+        let active = state.code(Symbol::TriggerState(TriggerState::Active));
+        if (parameter, value) == (Applet::TriggerState, active)
+            && let Some(mut on_trigger) = state.on_trigger.take()
+        {
+            drop(state);
+            on_trigger(self);
+            self.state().on_trigger = Some(on_trigger);
+        }
         Ok(())
     }
     fn real(&self, _: &Grabber, channel: u32, parameter: Applet) -> Call<f64> {

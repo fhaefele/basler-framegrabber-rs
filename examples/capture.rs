@@ -15,7 +15,7 @@
 //! The program can be killed at any time if another process keeps the device open, see
 //! the documentation of the crate. The generator then runs until the board is opened
 //! again, with both outputs at ground.
-mod shared;
+pub mod shared;
 
 use basler_framegrabber::parameter::*;
 use basler_framegrabber::{Board, Count, Counter, Error, Frame, Image, Wait};
@@ -67,7 +67,7 @@ impl Settings {
     }
 }
 
-struct Rig<'a> {
+pub struct Rig<'a> {
     pair: Pair<'a>,
     /// Images taken since the start.
     taken: [Cell<u64>; 2],
@@ -105,18 +105,7 @@ fn main() -> Outcome<()> {
 }
 
 fn run(board: &Board, settings: &Settings) -> Outcome<()> {
-    let pair = Pair::new(board, &settings.setup)?;
-    println!("{} buffers per channel", pair.buffers);
-    for channel in pair.channels {
-        board.start(channel, pair.buffers)?;
-    }
-    let [first, second] = pair.channels;
-    let rig = Rig {
-        start: [Readings::of(&pair, first)?, Readings::of(&pair, second)?],
-        pair,
-        taken: Default::default(),
-    };
-
+    let rig = Rig::start(board, &settings.setup)?;
     rig.wait_without_images()?;
     rig.capture(settings.images)?;
     rig.overflow()?;
@@ -135,6 +124,21 @@ impl<'a> Deref for Rig<'a> {
 }
 
 impl<'a> Rig<'a> {
+    /// Starts both channels, but not the generator.
+    pub fn start(board: &'a Board, setup: &Setup) -> Outcome<Self> {
+        let pair = Pair::new(board, setup)?;
+        println!("{} buffers per channel", pair.buffers);
+        for channel in pair.channels {
+            board.start(channel, pair.buffers)?;
+        }
+        let [first, second] = pair.channels;
+        Ok(Self {
+            start: [Readings::of(&pair, first)?, Readings::of(&pair, second)?],
+            pair,
+            taken: Default::default(),
+        })
+    }
+
     /// Since the counter had the value `before`.
     fn pulses_since(&self, before: u32) -> Outcome<u64> {
         let pulses = counted_pulses(self)?.wrapping_sub(before) & 0xffff;
@@ -362,13 +366,15 @@ impl<'a> Rig<'a> {
 
     /// Stops each channel while another thread waits for it, the first one also while an
     /// image is held.
-    fn stop_while_waiting(&self) -> Outcome<()> {
+    pub fn stop_while_waiting(&self) -> Outcome<()> {
         let [first, second] = self.channels;
         self.generator(TriggerState::Active)?;
         let held = self.next(first)?;
         self.end_pulses()?;
         self.drain(first)?;
         self.drain(second)?;
+        // The next start of the first channel begins its counts anew.
+        self.account(first)?;
         let before = held.raw().to_vec();
 
         let refused = self.stop_during_wait(first)?;
@@ -425,7 +431,7 @@ impl<'a> Rig<'a> {
     /// nor in the pixels.
     fn restart_under_load(&self) -> Outcome<()> {
         self.restart_with_another_pattern()?;
-        self.restart_at_once()
+        self.restart_at_once(20)
     }
 
     /// Black images must be followed by white ones, and the other way round. Changing the
@@ -475,8 +481,7 @@ impl<'a> Rig<'a> {
 
     /// Starts again without a pause. A gradient that moves with each image tells old images
     /// from new ones. The vendor does not document that it moves on over a stop. Two a2A2448-210cm did.
-    fn restart_at_once(&self) -> Outcome<()> {
-        const ROUNDS: u32 = 20;
+    pub fn restart_at_once(&self, rounds: u32) -> Outcome<()> {
         let [first, _] = self.channels;
         let format = self.board.read(first, PIXEL_FORMAT)?.known();
         let pattern = moving_pattern(format.ok_or("unknown pixel format")?);
@@ -487,7 +492,7 @@ impl<'a> Rig<'a> {
         let mut before: Vec<Vec<u16>> = vec![];
         let mut step = None;
         // The first restart only gives the images to compare the next ones with.
-        for round in 0..=ROUNDS {
+        for round in 0..=rounds {
             let (paused, images) = self.restart_during_images(round, || Ok(()))?;
             longest = longest.max(paused);
             let fail = |text: String| format!("restart {round}, {pattern}: {text}");
@@ -519,7 +524,7 @@ impl<'a> Rig<'a> {
             before = images;
         }
         println!(
-            "DMA {first}: {ROUNDS} restarts at once, {pattern} moved by {} pixels per image and never showed an old image",
+            "DMA {first}: {rounds} restarts at once, {pattern} moved by {} pixels per image and never showed an old image",
             step.unwrap_or_default()
         );
         println!("measurement: DMA {first}: at most {longest:?} from the stop until started");

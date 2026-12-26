@@ -102,12 +102,18 @@
 //! cargo run --release --features sdk --example patterns -- SERIAL_1 SERIAL_2 2448 2048 fixed
 //! ```
 
+// The examples use the crate by its name.
+#[cfg(test)]
+extern crate self as basler_framegrabber;
+
 mod board;
 mod controls;
 mod counter;
 mod driver;
 mod error;
 mod events;
+#[cfg(test)]
+mod example_tests;
 mod memory;
 pub mod parameter;
 #[cfg(test)]
