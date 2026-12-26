@@ -841,6 +841,23 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_leaves_the_channel_free_for_other_calls() {
+        let (sim, board) = running_board();
+        std::thread::scope(|scope| {
+            scope.spawn(|| board.wait_image(1, late()).map(drop));
+            sim.await_steps(Operation::ReadStatus, 1);
+            let stream = &board.channel(1).unwrap().stream;
+            let free = (0..100).filter(|_| {
+                std::thread::sleep(Duration::from_micros(100));
+                stream.try_lock().is_ok()
+            });
+            // Only each short look at the ring needs the lock.
+            assert!(free.count() > 50);
+            board.stop(1).unwrap();
+        });
+    }
+
+    #[test]
     fn a_wait_ends_before_a_slow_camera_has_stopped() {
         let (sim, board) = running_board();
         sim.state().camera_stop_delay = Duration::from_millis(300);
