@@ -19,7 +19,7 @@ use crate::parameter::{
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 #[cfg(feature = "sdk")]
 mod sdk;
@@ -195,6 +195,9 @@ pub struct FloatLimits {
 ///
 /// Safe methods borrow the handles they use. Methods that end the life of a handle
 /// are unsafe, because the types do not record which handles depend on it.
+///
+/// Methods that an unusable board must not get take a [`Permit`] or an
+/// [`AllocationPermit`].
 pub trait Driver: Send + Sync {
     /// What this process did with the board. Belongs to the library, not to a board.
     fn ownership(&self) -> &Ownership;
@@ -231,7 +234,7 @@ pub trait Driver: Send + Sync {
     fn camera_index(&self, camera: &CameraHandle, index: CameraIndex) -> Call<u32>;
     fn connect_camera(&self, camera: &CameraHandle) -> Call<()>;
     fn disconnect_camera(&self, camera: &CameraHandle) -> Call<()>;
-    fn start_camera(&self, camera: &CameraHandle) -> Call<()>;
+    fn start_camera(&self, permit: Permit, camera: &CameraHandle) -> Call<()>;
     fn stop_camera(&self, camera: &CameraHandle) -> Call<()>;
 
     fn integer(&self, camera: &CameraHandle, name: &str) -> Call<i64>;
@@ -269,15 +272,28 @@ pub trait Driver: Send + Sync {
     /// Seconds without an image after which the driver would end a transfer.
     fn timeout(&self, grabber: &Grabber, channel: u32) -> Call<i32>;
 
-    fn allocate_buffers(&self, grabber: &Grabber, bytes: usize, count: u32) -> Call<Buffers>;
+    fn allocate_buffers(
+        &self,
+        permit: AllocationPermit,
+        grabber: &Grabber,
+        bytes: usize,
+        count: u32,
+    ) -> Call<Buffers>;
     /// # Safety
     /// After success the buffers may not be used again. Nothing may still read an image in
     /// them, and the board must have ended its transfer. The driver does not check that.
-    unsafe fn free_buffers(&self, grabber: &Grabber, buffers: &Buffers) -> Call<()>;
+    unsafe fn free_buffers(&self, permit: Permit, grabber: &Grabber, buffers: &Buffers)
+    -> Call<()>;
     /// Starts endless acquisition. A buffer stays untouched until it is returned. If DMA
     /// is still stopping on this channel, the driver finishes that first, so the buffers
     /// of the last acquisition can be used again at once.
-    fn start_dma(&self, grabber: &Grabber, channel: u32, buffers: &Buffers) -> Call<()>;
+    fn start_dma(
+        &self,
+        permit: Permit,
+        grabber: &Grabber,
+        channel: u32,
+        buffers: &Buffers,
+    ) -> Call<()>;
     fn stop_dma(&self, grabber: &Grabber, channel: u32, buffers: &Buffers) -> Call<()>;
     fn status(
         &self,
@@ -320,9 +336,9 @@ pub trait Driver: Send + Sync {
     /// The bits of an event, or 0 if the applet does not have it.
     fn event_mask(&self, grabber: &Grabber, name: &str) -> u64;
     /// Counts these events in [`Driver::events`].
-    fn register_event(&self, grabber: &Grabber, mask: u64) -> Call<()>;
+    fn register_event(&self, permit: Permit, grabber: &Grabber, mask: u64) -> Call<()>;
     fn remove_event(&self, grabber: &Grabber, mask: u64) -> Call<()>;
-    fn enable_event(&self, grabber: &Grabber, mask: u64) -> Call<()>;
+    fn enable_event(&self, permit: Permit, grabber: &Grabber, mask: u64) -> Call<()>;
     fn disable_event(&self, grabber: &Grabber, mask: u64) -> Call<()>;
 }
 
@@ -331,7 +347,18 @@ pub trait Driver: Send + Sync {
 /// The vendor's library serves one owner at a time. A second opening in one process
 /// crashed inside its camera part on a board, so there is no way back to [`Use::Never`].
 #[derive(Debug)]
-pub struct Ownership(Mutex<Use>);
+pub struct Ownership {
+    state: Mutex<State>,
+    /// The last [`Permit`] was dropped.
+    idle: Condvar,
+}
+
+#[derive(Debug)]
+struct State {
+    usage: Use,
+    /// How many [`Permit`]s exist.
+    permits: usize,
+}
 
 #[derive(Debug)]
 enum Use {
@@ -339,61 +366,126 @@ enum Use {
     Never,
     Open,
     Closed,
-    /// Something that needs the end of the process failed.
-    Unusable(Error),
+    /// Something that needs the end of the process failed, and then perhaps more.
+    Unusable {
+        cause: Error,
+        later: Vec<Error>,
+    },
 }
+
+/// Allows one call that an unusable board must not get. The call takes it and drops it at
+/// its end, so it cannot be made without the check, and each call needs a check of its own.
+/// Only the write of a register, which also stops generators, cannot ask for one. There the
+/// caller keeps it until the write is over.
+///
+/// No permit is given after [`Ownership::condemn`], and
+/// [`Ownership::wait_for_permits`] returns when the calls that had one before are over.
+#[derive(Debug)]
+pub struct Permit<'a>(&'a Ownership);
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.state().permits -= 1;
+        self.0.idle.notify_all();
+    }
+}
+
+/// Allows one allocation. Nobody waits for its end, because it can take long and does no
+/// harm: what comes after it needs a [`Permit`].
+#[derive(Debug)]
+pub struct AllocationPermit(());
 
 impl Ownership {
     #[cfg(any(feature = "sdk", test))]
     const fn new() -> Self {
-        Self(Mutex::new(Use::Never))
+        Self {
+            state: Mutex::new(State {
+                usage: Use::Never,
+                permits: 0,
+            }),
+            idle: Condvar::new(),
+        }
     }
 
-    fn state(&self) -> MutexGuard<'_, Use> {
-        // Every change is one assignment.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> MutexGuard<'_, State> {
+        // Every change is one assignment or one more failure.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fails if the board is unusable.
+    pub fn permit(&self) -> crate::Result<Permit<'_>> {
+        let mut state = self.state();
+        state.usage.usable()?;
+        state.permits += 1;
+        Ok(Permit(self))
+    }
+
+    /// Fails if the board is unusable.
+    pub fn allocation_permit(&self) -> crate::Result<AllocationPermit> {
+        self.usable().map(AllocationPermit)
+    }
+
+    /// Call this after [`Ownership::condemn`] and without a permit, or it never returns.
+    pub fn wait_for_permits(&self) {
+        let busy = |state: &mut State| state.permits > 0;
+        let waited = self.idle.wait_while(self.state(), busy);
+        drop(waited.unwrap_or_else(PoisonError::into_inner));
     }
 
     /// Fails unless this is the first owner in this process.
     pub fn take(&self) -> crate::Result<()> {
-        let mut state = self.state();
-        match &*state {
+        let usage = &mut self.state().usage;
+        match usage {
             Use::Never => {
-                *state = Use::Open;
+                *usage = Use::Open;
                 Ok(())
             }
             Use::Open => Err(Error::BoardInUse),
             Use::Closed => Err(Error::BoardClosed),
-            Use::Unusable(cause) => Err(unusable_board(cause)),
+            Use::Unusable { .. } => usage.usable(),
         }
     }
 
+    /// Tells only what is so at this moment. That is enough for what does no harm if it comes
+    /// a little later. All else needs a [`Permit`].
     pub fn usable(&self) -> crate::Result<()> {
-        match &*self.state() {
-            Use::Unusable(cause) => Err(unusable_board(cause)),
-            Use::Never | Use::Open | Use::Closed => Ok(()),
-        }
+        self.state().usage.usable()
     }
 
-    /// Makes the board unusable until the process ends. The first cause stays.
-    pub fn condemn(&self, cause: Error) {
-        let mut state = self.state();
-        if !matches!(*state, Use::Unusable(_)) {
-            *state = Use::Unusable(cause);
+    /// Makes the board unusable until the process ends. Keeps every different failure, in
+    /// the order in which they came. Never waits for a call to the driver.
+    pub fn condemn(&self, failure: Error) {
+        match &mut self.state().usage {
+            Use::Unusable { cause, later } => {
+                if *cause != failure && !later.contains(&failure) {
+                    later.push(failure);
+                }
+            }
+            usage => {
+                *usage = Use::Unusable {
+                    cause: failure,
+                    later: vec![],
+                };
+            }
         }
     }
 
     pub fn close(&self) {
-        let mut state = self.state();
-        if matches!(*state, Use::Open) {
-            *state = Use::Closed;
+        let usage = &mut self.state().usage;
+        if matches!(usage, Use::Open) {
+            *usage = Use::Closed;
         }
     }
 }
 
-fn unusable_board(cause: &Error) -> Error {
-    Error::BoardUnusable {
-        cause: Box::new(cause.clone()),
+impl Use {
+    fn usable(&self) -> crate::Result<()> {
+        match self {
+            Self::Unusable { cause, later } => Err(Error::BoardUnusable {
+                cause: Box::new(cause.clone().with_failures(later.clone())),
+            }),
+            Self::Never | Self::Open | Self::Closed => Ok(()),
+        }
     }
 }
 

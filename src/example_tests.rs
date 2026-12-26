@@ -1,0 +1,138 @@
+//! Runs parts of the hardware tests against a simulated board, to see that they notice what
+//! they are for.
+
+use crate::Counter;
+use crate::board::Board;
+use crate::driver::Applet;
+use crate::driver::simulated::{Metadata, Simulated, camera};
+use crate::parameter::{PixelFormat, Raw};
+
+#[allow(dead_code)]
+#[path = "../examples/capture.rs"]
+mod capture;
+
+use capture::shared::{Outcome, Setup};
+use capture::{Rig, even_move};
+
+const WIDTH: usize = 64;
+const HEIGHT: usize = 4;
+
+/// What goes wrong at one moment.
+#[derive(Clone, Copy, PartialEq)]
+enum Wrong {
+    Nothing,
+    /// The first camera skips the second of all pulses.
+    Skips,
+    /// The first image after a restart with the same buffers is the last one from before,
+    /// and each new image comes one place later.
+    Late,
+}
+
+/// Runs a test with two cameras that send a moving gradient. Each start of the generator
+/// sends five pulses at once, or as many as `pulses` says for the first ones.
+fn with_cameras(
+    wrong: Wrong,
+    mut pulses: Vec<u32>,
+    test: impl FnOnce(&Rig) -> Outcome<()>,
+) -> Outcome<()> {
+    let mut cameras = vec![camera("cam-x", 1, 0), camera("cam-y", 0, 3)];
+    for camera in &mut cameras {
+        let text = || Raw::Text(String::new());
+        camera.features.extend(
+            [
+                ("OffsetY", Raw::Int(0)),
+                ("BslResultingAcquisitionFrameRate", Raw::Float(200.)),
+                ("BslResultingTransferFrameRate", Raw::Float(200.)),
+                ("TriggerSelector", text()),
+                ("TriggerSource", text()),
+                ("TestPattern", text()),
+            ]
+            .map(|(name, value)| (name.into(), value)),
+        );
+    }
+    let sim = Simulated::new(cameras);
+    pulses.reverse();
+    let mut sent = 0;
+    // Of the first camera.
+    let (mut position, mut late, mut ring) = (0, 0, None);
+    sim.state().on_trigger = Some(Box::new(move |sim: &Simulated| {
+        for _ in 0..pulses.pop().unwrap_or(5) {
+            sent += 1;
+            let count = (1, Applet::Counter(Counter::PulsesOut));
+            *sim.state().words.entry(count).or_default() += 1;
+            if sim.ring(0).is_some() {
+                deliver(sim, 0, sent);
+            }
+            let Some((current, delivered)) = sim.ring(1) else {
+                continue;
+            };
+            if wrong == Wrong::Skips && sent == 2 {
+                continue;
+            }
+            position += 1;
+            if delivered == 0 {
+                let again = ring.replace(current) == Some(current);
+                late = u32::from(again && wrong == Wrong::Late);
+            }
+            deliver(sim, 1, position - late);
+        }
+    }));
+    let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+    let setup = Setup {
+        serials: ["cam-x".into(), "cam-y".into()],
+        width: WIDTH as i64,
+        height: HEIGHT as i64,
+        format: PixelFormat::Mono8,
+        exposure: 1000.,
+        rate: 100.,
+    };
+    let result = Rig::start(&board, &setup).and_then(|rig| test(&rig));
+    board.close().unwrap();
+    sim.assert_released();
+    result
+}
+
+fn deliver(sim: &Simulated, channel: u32, position: u32) {
+    let pixel = |index| (index % WIDTH + index / WIDTH) as u32 + position;
+    let pixels: Vec<_> = (0..WIDTH * HEIGHT)
+        .map(|index| pixel(index) as u8)
+        .collect();
+    sim.deliver_with(channel, &pixels, Metadata::default());
+}
+
+#[test]
+fn a_skipped_pulse_is_noticed_before_the_channel_stops() {
+    let test = |wrong| with_cameras(wrong, vec![2], |rig| rig.stop_while_waiting());
+    test(Wrong::Nothing).unwrap();
+    let error = test(Wrong::Skips).unwrap_err().to_string();
+    assert!(
+        error.contains("DMA 1: 1 images and 0 lost for 2 pulses"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_old_image_after_a_restart_is_noticed() {
+    let test = |wrong| with_cameras(wrong, vec![], |rig| rig.restart_at_once(2));
+    test(Wrong::Nothing).unwrap();
+    let error = test(Wrong::Late).unwrap_err().to_string();
+    assert!(
+        error.contains("restart 1, Testimage2: an image is old or missing"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_missing_last_image_shows_that_the_first_one_is_old() {
+    let images = |positions: &[usize]| {
+        let gradient = |position| (0..4495).map(move |index| ((index + position) % 256) as u16);
+        let images = positions.iter().map(|position| gradient(*position));
+        images.map(Vec::from_iter).collect::<Vec<_>>()
+    };
+    // The camera made 5 to 7 before the stop and 8 to 12 after it, and then 13.
+    assert_eq!(even_move(&images(&[8, 9, 10, 11, 12, 13])), Ok(1));
+    even_move(&images(&[7, 8, 9, 10, 11, 13])).unwrap_err();
+    // Alone, the wrong ones look right.
+    assert_eq!(even_move(&images(&[7, 8, 9, 10, 11])), Ok(1));
+    even_move(&images(&[8, 8, 8])).unwrap_err();
+}

@@ -19,6 +19,8 @@ pub(crate) struct Stream {
     phase: Phase,
     /// Tells this acquisition from later ones on the same channel.
     start: u64,
+    /// See [`Frame::session`].
+    session: u64,
     /// Images that the caller holds. They read the buffers without a lock.
     borrowed: usize,
     /// What failed while images were dropped, until a call can return it.
@@ -45,15 +47,16 @@ enum Dma {
 
 impl Stream {
     /// Before anything runs. `start` is the number of the acquisition.
-    fn new(memory: Memory, start: u64) -> Self {
+    fn new(memory: Memory, start: u64, session: u64) -> Self {
         Self {
             memory,
             last: 0,
             phase: Phase::Starting,
             start,
+            session,
             borrowed: 0,
             unreported: vec![],
-            dma: Dma::MayRun { started: false },
+            dma: Dma::Stopped(Instant::now()),
         }
     }
 
@@ -85,6 +88,14 @@ const POLL_INTERVAL: Duration = Duration::from_micros(250);
 pub struct Frame {
     /// Counts the images of this acquisition from 1, with 64 bits. Lost images count too.
     pub number: u64,
+    /// The same for all channels that were started without a pulse in between. A start after
+    /// a pulse gives a larger one. So the images of two channels can belong to the same pulse
+    /// only if both `session` and `number` are equal. If only one of the channels was
+    /// restarted, the sessions differ until both are started again.
+    ///
+    /// Pulses are assumed to have come if any generator of the board was started, or if an
+    /// image of the latest session was taken from any channel.
+    pub session: u64,
     /// Images between the previous delivered one and this one that were not delivered.
     /// They were lost because every buffer was occupied, or refused with an error such as
     /// [`Error::TransferSize`].
@@ -296,27 +307,35 @@ impl Board {
         if !reused {
             // SAFETY: No image is held, because a stop is refused until all are back.
             unsafe { self.free_buffers(channel, &control, &mut stream) }?;
+            // The old buffers are still in the stream if another channel has made the board
+            // unusable meanwhile, and there is no permit then.
         }
-        // Another channel may have made the board unusable meanwhile. The old buffers are
-        // kept then, and nothing may start.
-        self.driver.ownership().usable()?;
-        let memory = match stream.take().filter(|_| reused) {
+        let ownership = self.driver.ownership();
+        let memory = match stream.take_if(|_| reused) {
             Some(old) => old.memory,
-            None => Memory::allocate(&*self.driver, self.grabber(), layout)
-                .map_err(|fault| fault.on(dma))?,
+            None => {
+                let permit = ownership.allocation_permit()?;
+                Memory::allocate(permit, &*self.driver, self.grabber(), layout)
+                    .map_err(|fault| fault.on(dma))?
+            }
         };
         control.starts += 1;
-        // What may run is noted before each call, because it may run after a failed one.
-        let stream = stream.insert(Stream::new(memory, control.starts));
+        // The generators cannot start until this channel has.
+        let session = lock(&self.session).join();
+        let stream = stream.insert(Stream::new(memory, control.starts, session));
         // The grabber must listen before the camera sends, or it may start in the
         // middle of an image.
+        let permit = ownership.permit()?;
+        // What may run is noted before each call, because it may run after a failed one.
+        stream.dma = Dma::MayRun { started: false };
         self.driver
-            .start_dma(self.grabber(), dma, stream.memory.buffers())
+            .start_dma(permit, self.grabber(), dma, stream.memory.buffers())
             .map_err(|fault| fault.on(dma))?;
         stream.dma = Dma::MayRun { started: true };
+        let permit = ownership.permit()?;
         control.camera = Sending::Possible;
         self.driver
-            .start_camera(&channel.handle)
+            .start_camera(permit, &channel.handle)
             .map_err(|fault| fault.on(dma))?;
         stream.phase = Phase::Delivering;
         Ok(())
@@ -433,7 +452,10 @@ impl Board {
     ///
     /// If DMA does not stop, the driver may still write into the buffers. The error then
     /// contains [`Error::BoardUnusable`], no buffer of the board is freed any more, and
-    /// only the end of the process gives the board back.
+    /// only the end of the process gives the board back. When this error is returned, no
+    /// other channel starts or frees anything any more: this call first waits until no other
+    /// thread is in the middle of that, which can be a camera that takes long to start. It
+    /// does not wait for an allocation.
     pub fn stop(&self, channel: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let mut control = lock(&channel.control);
@@ -447,11 +469,17 @@ impl Board {
             }
         }
         let mut failures = self.stop_channel(channel, &mut control);
-        self.add_unusable(&mut failures);
+        let stopped = !self.may_acquire(channel);
+        drop(control);
+        if !stopped {
+            self.driver.ownership().wait_for_permits();
+        }
+        failures.extend(self.driver.ownership().usable().err());
         Error::from_failures(failures)
     }
 
-    /// Held images stay readable, but the next start would overwrite them.
+    /// Held images stay readable, but the next start would overwrite them. A failed stop of
+    /// DMA is not among the returned failures, but makes the board unusable.
     pub(crate) fn stop_channel(&self, channel: &Channel, control: &mut Control) -> Vec<Error> {
         let dma = channel.camera.dma;
         let mut failures = vec![];
@@ -474,13 +502,7 @@ impl Board {
                     // After a start it ended by itself, so images may be missing.
                     failures.extend(started.then(|| fault.on(dma)));
                 }
-                Err(fault) => {
-                    let cause = fault.on(dma);
-                    self.driver.ownership().condemn(cause.clone());
-                    failures.push(Error::BoardUnusable {
-                        cause: Box::new(cause),
-                    });
-                }
+                Err(fault) => self.driver.ownership().condemn(fault.on(dma)),
             }
         }
         failures
@@ -509,16 +531,16 @@ impl Board {
         };
         std::thread::sleep(SETTLING_TIME.saturating_sub(ended.elapsed()));
         // After the pause, in which another channel can fail to stop.
-        if self.driver.ownership().usable().is_err() {
+        let Ok(permit) = self.driver.ownership().permit() else {
             return Ok(());
-        }
+        };
         // SAFETY: The caller states that nothing reads an image. Nothing writes to one
         // either: the driver has accepted the stop of DMA, and the camera has confirmed
         // that it sends nothing. That the board has finished by now is an assumption, see
         // `SETTLING_TIME`. The handle is dropped after success.
         unsafe {
             self.driver
-                .free_buffers(self.grabber(), stream.memory.buffers())
+                .free_buffers(permit, self.grabber(), stream.memory.buffers())
         }
         .map_err(|fault| fault.on(channel.camera.dma))?;
         *slot = None;
@@ -534,15 +556,6 @@ impl Board {
             control.camera = Sending::Ended(Instant::now());
         }
         Ok(())
-    }
-
-    /// Completes a list of failures if the board is unusable for another reason.
-    pub(crate) fn add_unusable(&self, failures: &mut Vec<Error>) {
-        if let Err(unusable) = self.driver.ownership().usable()
-            && !failures.contains(&unusable)
-        {
-            failures.push(unusable);
-        }
     }
 
     /// Images discarded since the start because every buffer was occupied. The vendor
@@ -608,9 +621,10 @@ impl Board {
     /// # Two cameras
     ///
     /// An image can come after the deadline or not at all, so the images of two calls need
-    /// not belong together. Compare their numbers. They count from the start of each channel,
-    /// so equal numbers belong to the same pulse if both channels were started before the
-    /// first one and nothing was lost without a number, see [`Board::lost`].
+    /// not belong together. Compare [`Frame::session`] and [`Frame::number`]. The numbers count
+    /// from the start of each channel, and the sessions tell whether both were started before
+    /// the first pulse. If both are equal, the images belong to the same pulse, unless a
+    /// camera skipped one or an image was lost without a number, see [`Board::lost`].
     ///
     /// ```no_run
     /// # use basler_framegrabber::{Board, Image, Result, Wait};
@@ -658,6 +672,7 @@ impl Board {
             .driver
             .take_image(self.grabber(), dma, stream.memory.buffers())
             .map_err(|fault| fault.on(dma))?;
+        lock(&self.session).image(stream.session);
         match self.inspect(channel, stream, index) {
             Ok((frame, pixels)) => {
                 stream.last = frame.number;
@@ -724,6 +739,7 @@ impl Board {
             .map_err(|fault| fault.on(dma))?;
         let frame = Frame {
             number,
+            session: stream.session,
             missing_before: number - stream.last - 1,
             lost_since_start: lost,
             ticks,
@@ -824,6 +840,7 @@ mod tests {
                 image.frame(),
                 Frame {
                     number: round,
+                    session: 1,
                     missing_before: 0,
                     lost_since_start: 0,
                     ticks: 1000 * round,
@@ -970,6 +987,81 @@ mod tests {
         board.stop(1).unwrap();
         assert_eq!(receive(), None);
         board.stop(0).unwrap();
+    }
+
+    #[test]
+    fn a_pair_does_not_cross_a_restart() {
+        for restarted in [0, 1] {
+            let other = 1 - restarted;
+            let (sim, board) = board();
+            for channel in [0, 1] {
+                board.start(channel, BUFFERS).unwrap();
+            }
+            let mut held = [None, None];
+            let mut receive = || {
+                let pair = example::receive_pair(&board, &mut held).unwrap();
+                pair.map(|pair| pair.map(|image| image.raw()[0]))
+            };
+            let restart = |channel| {
+                board.stop(channel).unwrap();
+                board.start(channel, BUFFERS).unwrap();
+            };
+            for state in [TriggerState::Active, TriggerState::SyncStop] {
+                board.write(0, TRIGGER_STATE, state).unwrap();
+            }
+            sim.deliver(other, &[1; 8]);
+            assert_eq!(receive(), None);
+            restart(restarted);
+            sim.deliver(restarted, &[2; 8]);
+            assert_eq!(receive(), None, "both have the number 1");
+            // Later images do not fit either.
+            sim.deliver(0, &[3; 8]);
+            sim.deliver(1, &[3; 8]);
+            assert_eq!(receive(), None);
+            // Not even if the other channel follows, because images came in between.
+            restart(other);
+            sim.deliver(other, &[4; 8]);
+            assert_eq!(receive(), None);
+        }
+    }
+
+    #[test]
+    fn channels_that_start_without_a_pulse_in_between_share_a_session() {
+        let (sim, board) = board();
+        let session = |channel| {
+            sim.deliver(channel, &IMAGE);
+            image(&board, channel).frame().session
+        };
+        let restart = |channel| {
+            board.stop(channel).unwrap();
+            board.start(channel, BUFFERS).unwrap();
+        };
+        board.start(0, BUFFERS).unwrap();
+        // Neither a failed start nor another one makes a difference.
+        sim.fail(Operation::StartCamera, 1, -1015);
+        board.start(1, BUFFERS).unwrap_err();
+        sim.heal();
+        restart(1);
+        restart(1);
+        assert_eq!([0, 1].map(session), [1, 1]);
+        restart(1);
+        restart(0);
+        assert_eq!([0, 1].map(session), [2, 2]);
+
+        // An older image that is taken late does not count.
+        sim.deliver(0, &IMAGE);
+        restart(1);
+        drop(image(&board, 0));
+        restart(0);
+        assert_eq!([0, 1].map(session), [3, 3]);
+
+        // Pulses can also come without an image that is taken.
+        restart(1);
+        for state in [TriggerState::Active, TriggerState::SyncStop] {
+            board.write(1, TRIGGER_STATE, state).unwrap();
+        }
+        restart(0);
+        assert_eq!([0, 1].map(session), [5, 4]);
     }
 
     #[test]
@@ -1434,45 +1526,6 @@ mod tests {
         sim.assert_released();
     }
 
-    #[test]
-    fn a_stop_undoes_a_start_that_failed_at_any_step() {
-        for (operation, library) in [
-            (Operation::AllocateBuffers, Library::Fglib5),
-            (Operation::StartDma, Library::Fglib5),
-            (Operation::StartCamera, Library::SisoGenicam),
-        ] {
-            let (sim, board) = board();
-            sim.fail(operation, None, -2040);
-            let channel = Some(1);
-            assert_eq!(
-                board.start(1, BUFFERS),
-                Err(Error::Driver {
-                    channel,
-                    fault: fault(operation, library, -2040),
-                })
-            );
-            for channel in [0, 1] {
-                assert_eq!(
-                    board.try_image(channel).map(drop),
-                    Err(Error::NotAcquiring { channel })
-                );
-            }
-            sim.heal();
-            sim.take_steps();
-            board.stop(1).unwrap();
-            // A camera that refused the start may send all the same.
-            let undone: &[_] = match operation {
-                Operation::AllocateBuffers => &[],
-                Operation::StartDma => &["stop DMA 1"],
-                _ => &["stop the camera 1", "stop DMA 1"],
-            };
-            assert_eq!(summary(&sim.take_steps()), undone);
-            board.start(1, BUFFERS).unwrap();
-            board.close().unwrap();
-            sim.assert_released();
-        }
-    }
-
     /// Only the steps that concern the memory of images.
     fn memory_steps(sim: &Simulated) -> Vec<String> {
         let mut steps = summary(&sim.take_steps());
@@ -1618,44 +1671,125 @@ mod tests {
         sim.assert_released();
     }
 
-    #[test]
-    fn a_start_keeps_the_old_buffers_if_another_channel_makes_the_board_unusable() {
-        let unusable = Error::BoardUnusable {
+    /// The error after DMA of channel 0 did not stop.
+    fn unusable() -> Error {
+        Error::BoardUnusable {
             cause: Box::new(Error::Driver {
                 channel: Some(0),
                 fault: fault(Operation::StopDma, Library::Fglib5, -2042),
             }),
-        };
-        // The other stop must fail between two moments of the start, so the test tries
-        // again if a busy computer made it too late.
-        let tried = (0..50).any(|_| {
-            let (sim, board) = running_board();
-            board.start(0, BUFFERS).unwrap();
-            sim.fail(Operation::StopCamera, 1, -1015);
-            board.stop(1).unwrap_err();
-            sim.heal();
-            sim.fail(Operation::StopDma, 0, -2042);
-            sim.take_steps();
-            let begin = Instant::now();
-            let (started, failed) = std::thread::scope(|scope| {
-                let start = scope.spawn(|| board.start(1, BUFFERS + 2));
-                // The last one before the pause. The camera stops during the start.
-                sim.await_steps(Operation::WriteParameter, 6);
-                board.stop(0).unwrap_err();
-                let failed = Instant::now();
-                (start.join().unwrap(), failed)
-            });
-            if failed - begin >= Duration::from_millis(100) {
-                return false;
+        }
+    }
+
+    /// Channel 0 runs and cannot stop. Channel 1 has other buffers than its next start needs.
+    fn board_that_cannot_stop() -> (Arc<Simulated>, Board) {
+        let (sim, board) = running_board();
+        board.stop(1).unwrap();
+        board.start(0, BUFFERS).unwrap();
+        sim.fail(Operation::StopDma, 0, -2042);
+        (sim, board)
+    }
+
+    /// None of this may wait for a call that another thread makes.
+    fn make_safe(board: &Board) {
+        for channel in [0, 1] {
+            board
+                .write(channel, TRIGGER_STATE, TriggerState::SyncStop)
+                .unwrap();
+            board.counter(channel, Counter::PulsesOut).unwrap();
+        }
+        board.write(0, FRONT_OUTPUT_0, FrontOutput::Ground).unwrap();
+    }
+
+    #[test]
+    fn a_start_ends_before_the_next_step_if_another_channel_fails_to_stop() {
+        for (held, last) in [
+            (Operation::StopCamera, None),
+            (Operation::AllocateBuffers, Some("allocate DMA buffers")),
+        ] {
+            let (sim, board) = board_that_cannot_stop();
+            if held == Operation::StopCamera {
+                // The start has to stop the camera first.
+                lock(&board.channel(1).unwrap().control).camera = Sending::Possible;
             }
-            assert_eq!(started, Err(unusable.clone()));
+            std::thread::scope(|scope| {
+                let hold = sim.hold(held);
+                let start = scope.spawn(|| board.start(1, BUFFERS + 1));
+                hold.reached();
+                make_safe(&board);
+                // Does not wait for the slow call.
+                board.stop(0).unwrap_err();
+                sim.take_steps();
+                drop(hold);
+                assert_eq!(start.join().unwrap(), Err(unusable()));
+            });
+            assert_eq!(memory_steps(&sim), Vec::from_iter(last));
             assert_eq!(sim.allocated(), 2);
-            assert_eq!(memory_steps(&sim), Vec::<String>::new());
             board.close().unwrap_err();
-            assert_eq!(sim.allocated(), 2);
-            true
-        });
-        assert!(tried, "the computer is too busy");
+            assert_eq!(sim.allocated(), 2, "nothing is freed any more");
+        }
+    }
+
+    #[test]
+    fn a_failed_stop_returns_when_nothing_starts_or_is_freed_any_more() {
+        for (held, started) in [
+            (Operation::FreeBuffers, Err(unusable())),
+            (Operation::StartDma, Err(unusable())),
+            // Nothing is left to refuse. The start came before the failed stop.
+            (Operation::StartCamera, Ok(())),
+        ] {
+            let (sim, board) = board_that_cannot_stop();
+            std::thread::scope(|scope| {
+                let hold = sim.hold(held);
+                let start = scope.spawn(|| board.start(1, BUFFERS + 1));
+                hold.reached();
+                let stop = scope.spawn(|| board.stop(0));
+                let limit = late();
+                while board.driver.ownership().usable().is_ok() {
+                    assert!(Instant::now() < limit, "the stop did not fail");
+                    std::thread::yield_now();
+                }
+                make_safe(&board);
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(!stop.is_finished(), "{held} can still happen");
+                drop(hold);
+                stop.join().unwrap().unwrap_err();
+                sim.take_steps();
+                assert_eq!(start.join().unwrap(), started);
+                assert_eq!(sim.take_steps(), [], "{held}");
+            });
+            board.close().unwrap_err();
+        }
+    }
+
+    #[test]
+    fn a_failed_stop_returns_when_no_signal_starts_any_more() {
+        let trigger = |board: &Board| {
+            board
+                .write(1, TRIGGER_STATE, TriggerState::Active)
+                .map(drop)
+        };
+        let output = |board: &Board| {
+            board
+                .write(1, FRONT_OUTPUT_1, FrontOutput::FrontInput1)
+                .map(drop)
+        };
+        for begin in [trigger, output] {
+            let (sim, board) = board_that_cannot_stop();
+            std::thread::scope(|scope| {
+                let hold = sim.hold(Operation::WriteParameter);
+                let written = scope.spawn(|| begin(&board));
+                hold.reached();
+                let stop = scope.spawn(|| board.stop(0));
+                sim.await_steps(Operation::StopDma, 2);
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(!stop.is_finished(), "a signal can still start");
+                drop(hold);
+                stop.join().unwrap().unwrap_err();
+                written.join().unwrap().unwrap();
+                assert_eq!(begin(&board), Err(unusable()));
+            });
+        }
     }
 
     #[test]
@@ -1745,6 +1879,7 @@ mod tests {
             board.write(0, GAIN, 1.).map(drop),
             board.start(0, BUFFERS),
             board.start(1, BUFFERS),
+            board.enable_missed_events(0),
         ] {
             assert_eq!(refused, Err(unusable.clone()));
         }

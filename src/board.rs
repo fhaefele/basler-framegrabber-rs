@@ -71,6 +71,45 @@ pub(crate) struct GeneratorState {
     pub starts: u32,
 }
 
+/// Tells which channels started without a pulse in between, see [`Frame::session`].
+///
+/// [`Frame::session`]: crate::Frame::session
+pub(crate) struct Session {
+    number: u64,
+    /// Pulses may have come since the first start of this session.
+    pulsed: bool,
+}
+
+impl Session {
+    /// Call this before a generator starts.
+    pub fn pulse(&mut self) {
+        self.pulsed = true;
+    }
+
+    /// An image was taken from a channel that started in `session`. One from an earlier
+    /// session tells nothing about this one.
+    pub fn image(&mut self, session: u64) {
+        self.pulsed |= session == self.number;
+    }
+
+    /// The session of a channel that starts now, with its triggers stopped.
+    pub fn join(&mut self) -> u64 {
+        if std::mem::take(&mut self.pulsed) {
+            self.number += 1;
+        }
+        self.number
+    }
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            number: 1,
+            pulsed: false,
+        }
+    }
+}
+
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Every change is recorded before the call that makes it, so the state is usable
     // even after a panic elsewhere.
@@ -101,6 +140,8 @@ pub struct Board {
     /// It can be taken while the locks of a channel are held, and no camera is called and no
     /// other lock is taken under it.
     generators: [Mutex<GeneratorState>; CHANNELS as usize],
+    /// Locked only for a moment. Any other lock can be held meanwhile.
+    pub(crate) session: Mutex<Session>,
     pub serial: String,
     pub model: String,
     /// Version of the Framegrabber SDK.
@@ -156,6 +197,7 @@ impl Board {
             released: false,
             not_grounded: Mutex::default(),
             generators: Default::default(),
+            session: Mutex::default(),
             serial: String::new(),
             model: String::new(),
             version: String::new(),
@@ -277,8 +319,9 @@ impl Board {
     /// back. All steps are tried, and the error names each that failed.
     ///
     /// If DMA did not stop, a camera did not confirm its stop or buffers could not be freed,
-    /// the board stays open with this memory, because it may still write to it. End the
-    /// process then.
+    /// the board stays open with this memory, because it may still write to it. If a camera
+    /// did not disconnect or a callback for events could not be removed, the board stays open
+    /// as well, because they still use it. End the process then.
     ///
     /// Buffers are freed at the earliest 100 ms after both DMA and the camera of their channel
     /// have stopped, so this call can take that long.
@@ -293,14 +336,24 @@ impl Board {
         if std::mem::replace(&mut self.released, true) {
             return vec![];
         }
-        let failures = self.release_all();
+        let mut failures = self.release_all();
+        let ownership = self.driver.ownership();
+        if let Err(unusable) = ownership.usable() {
+            // It was so before these failures. The next open names both.
+            for failure in &failures {
+                ownership.condemn(failure.clone());
+            }
+            failures.push(unusable);
+            return failures;
+        }
         match Error::from_failures(failures.clone()) {
-            Ok(()) => self.driver.ownership().close(),
-            Err(error) => self.driver.ownership().condemn(error),
+            Ok(()) => ownership.close(),
+            Err(error) => ownership.condemn(error),
         }
         failures
     }
 
+    /// Does not mention that the board is unusable.
     fn release_all(&mut self) -> Vec<Error> {
         let mut failures = vec![];
         // Any channel can use the generator of any other. Stop all of them before the
@@ -324,28 +377,39 @@ impl Board {
             // of held images can only come from forgotten ones, which nothing reads.
             failures.extend(unsafe { self.free_buffers(channel, &control, &mut stream) }.err());
         }
-        self.add_unusable(&mut failures);
         let allocated = |channel: &Channel| lock(&channel.stream).is_some();
         if self.driver.ownership().usable().is_err() || self.channels.iter().any(allocated) {
             // The vendor's release frees all buffers without knowing whether DMA has
             // stopped. The handles have no destructor, so nothing is released.
             return failures;
         }
-        for Channel { camera, handle, .. } in self.channels.drain(..) {
-            let disconnected = self.driver.disconnect_camera(&handle);
-            failures.extend(disconnected.err().map(|fault| fault.on(camera.dma)));
-        }
-        if let Some(control) = self.camera_control.take() {
+        let mut called_back = false;
+        self.channels.retain(|channel| {
+            called_back |= lock(&channel.control).registered_event != 0;
+            let disconnected = self.driver.disconnect_camera(&channel.handle);
+            let failure = disconnected.err().map(|fault| fault.on(channel.camera.dma));
+            let stays = failure.is_some();
+            failures.extend(failure);
+            stays
+        });
+        // A camera that is still connected uses camera control, and that uses the grabber.
+        if self.channels.is_empty()
+            && let Some(control) = self.camera_control.take()
+        {
             // SAFETY: The channels held the only camera handles and are gone.
             unsafe { self.driver.free_camera_control(control) };
         }
-        if let Some(grabber) = self.grabber.take() {
-            // SAFETY: Camera control and all channels are gone, and all buffers are free,
-            // so no DMA is left.
+        // The driver uses the grabber as well for as long as it has a callback.
+        if self.camera_control.is_none()
+            && !called_back
+            && let Some(grabber) = self.grabber.take()
+        {
+            // SAFETY: Camera control, all channels and all callbacks are gone, and all
+            // buffers are free, so no DMA is left.
             let freed = unsafe { self.driver.free_grabber(grabber) };
             failures.extend(freed.err().map(Error::from));
         }
-        if std::mem::take(&mut self.libraries) {
+        if self.grabber.is_none() && std::mem::take(&mut self.libraries) {
             // SAFETY: No handle is left.
             unsafe { self.driver.free_libraries() };
         }
@@ -1011,6 +1075,50 @@ mod tests {
             "disconnect the camera 1",
         ] {
             assert!(steps.iter().any(|step| step == expected), "{expected}");
+        }
+        // The camera that is still connected needs its control and the grabber.
+        assert!(!steps.iter().any(|step| step == "free the grabber"));
+        assert_eq!(sim.state().violations, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_next_open_names_every_failure_of_an_unusable_board() {
+        for stopped in [false, true] {
+            let sim = Simulated::new(pair());
+            let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+            for channel in [0, 1] {
+                board.start(channel, 2).unwrap();
+            }
+            sim.fail(Operation::StopDma, None, -2042);
+            sim.fail(Operation::StopCamera, 0, -1015);
+            if stopped {
+                board.stop(1).unwrap_err();
+                board.stop(1).unwrap_err();
+            }
+            drop(board);
+            let Error::BoardUnusable { cause } = open_error(&sim, &[]) else {
+                panic!("the board must stay unusable");
+            };
+            let driver = |channel, operation, library, code| Error::Driver {
+                channel: Some(channel),
+                fault: fault(operation, library, code),
+            };
+            // Each of them once, and the first one as the cause.
+            assert_eq!(
+                *cause,
+                Error::Cleanup {
+                    cause: Some(Box::new(driver(
+                        1,
+                        Operation::StopDma,
+                        Library::Fglib5,
+                        -2042
+                    ))),
+                    failures: vec![
+                        driver(0, Operation::StopDma, Library::Fglib5, -2042),
+                        driver(0, Operation::StopCamera, Library::SisoGenicam, -1015),
+                    ],
+                }
+            );
         }
     }
 

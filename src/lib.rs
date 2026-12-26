@@ -8,7 +8,8 @@
 //!
 //! Keep triggers stopped until every channel has started. A frame number is local to
 //! one acquisition of one channel, and a timestamp describes a transfer. Neither proves
-//! that images were exposed together. [`Board::lost`] counts the
+//! that images were exposed together. [`Frame::session`] tells whether two channels were
+//! started together, so that their numbers can be compared. [`Board::lost`] counts the
 //! images that arrived while every buffer was occupied, and [`Frame::missing_before`] also
 //! those that were refused with an error.
 //!
@@ -28,7 +29,8 @@
 //!   stopping generators, setting the front outputs to ground, and readings. All else is
 //!   refused with [`Error::BoardUnusable`].
 //! - If a camera does not confirm its stop, it may still send, so the buffers of its channel
-//!   are kept and [`Board::close`] leaves the board open. End the process then as well.
+//!   are kept and [`Board::close`] leaves the board open. The same goes for a camera that
+//!   does not disconnect and a callback that cannot be removed. End the process then as well.
 //! - If the last process that has the device `/dev/menable0` open dies during a transfer,
 //!   driver 5.6.0 frees the image memory before it stops the transfer, so the board can
 //!   write into memory that belongs to something else. This was found by reading the
@@ -100,14 +102,22 @@
 //! cargo run --release --features sdk --example patterns -- SERIAL_1 SERIAL_2 2448 2048 fixed
 //! ```
 
+// The examples use the crate by its name.
+#[cfg(test)]
+extern crate self as basler_framegrabber;
+
 mod board;
 mod controls;
 mod counter;
 mod driver;
 mod error;
 mod events;
+#[cfg(test)]
+mod example_tests;
 mod memory;
 pub mod parameter;
+#[cfg(test)]
+mod steps;
 mod stream;
 
 pub use board::{Board, Camera};

@@ -112,9 +112,11 @@ impl Board {
             let ground = Symbol::FrontOutput(FrontOutput::Ground);
             let grounds = value.encode(&*self.driver) == Raw::Word(self.driver.code(ground));
             let mut not_grounded = lock(&self.not_grounded);
-            if !grounds {
-                self.driver.ownership().usable()?;
-            }
+            // Until this write is over, a failed stop on another channel does not return.
+            let _permit = match grounds {
+                true => None,
+                false => Some(self.driver.ownership().permit()?),
+            };
             not_grounded[output] = true;
             let applied = self.store(place, parameter, value)?;
             not_grounded[output] = !grounds;
@@ -146,9 +148,12 @@ impl Board {
         let active = Symbol::TriggerState(TriggerState::Active);
         let activates = value.encode(&*self.driver) == Raw::Word(self.driver.code(active));
         let mut generator = lock(self.generator(channel.camera.dma));
+        // Stopping a generator is allowed on every board.
+        let _permit = match activates {
+            true => Some(self.driver.ownership().permit()?),
+            false => None,
+        };
         if activates {
-            // Stopping a generator is allowed on every board.
-            self.driver.ownership().usable()?;
             if generator.starts > 0 {
                 return Err(Error::StartInProgress {
                     channel: channel.camera.dma,
@@ -157,6 +162,7 @@ impl Board {
             // Remember what to undo before the write, because a failed write may still
             // have an effect.
             generator.may_run = true;
+            lock(&self.session).pulse();
         }
         let applied = self.store(channel, parameter, value);
         // After an error the generator may run, even if this was a stop.

@@ -10,6 +10,7 @@ impl Board {
         let channel = self.channel(channel)?;
         let dma = channel.camera.dma;
         let mut control = lock(&channel.control);
+        let permit = self.driver.ownership().permit()?;
         if channel.counted_event.load(Ordering::Relaxed) != 0 {
             return Ok(());
         }
@@ -22,16 +23,21 @@ impl Board {
         }
         self.driver.events().reset(event);
         self.driver
-            .register_event(self.grabber(), event)
+            .register_event(permit, self.grabber(), event)
             .map_err(|fault| fault.on(dma))?;
         control.registered_event = event;
-        if let Err(fault) = self.driver.enable_event(self.grabber(), event) {
+        let enabled = self.driver.ownership().permit().and_then(|permit| {
+            self.driver
+                .enable_event(permit, self.grabber(), event)
+                .map_err(|fault| fault.on(dma))
+        });
+        if let Err(error) = enabled {
             let removed = self.driver.remove_event(self.grabber(), event);
             if removed.is_ok() {
                 control.registered_event = 0;
             }
             let failures = removed.err().map(|fault| fault.on(dma));
-            return Err(fault.on(dma).with_failures(failures.into_iter().collect()));
+            return Err(error.with_failures(failures.into_iter().collect()));
         }
         channel.counted_event.store(event, Ordering::Release);
         Ok(())
@@ -62,17 +68,13 @@ impl Board {
             return vec![];
         }
         channel.counted_event.store(0, Ordering::Release);
-        let failures: Vec<_> = [
-            self.driver.disable_event(self.grabber(), event),
-            self.driver.remove_event(self.grabber(), event),
-        ]
-        .into_iter()
-        .filter_map(|result| result.err().map(|fault| fault.on(channel.camera.dma)))
-        .collect();
-        if failures.is_empty() {
+        let disabled = self.driver.disable_event(self.grabber(), event);
+        let removed = self.driver.remove_event(self.grabber(), event);
+        if removed.is_ok() {
             control.registered_event = 0;
         }
-        failures
+        let faults = [disabled.err(), removed.err()].into_iter().flatten();
+        faults.map(|fault| fault.on(channel.camera.dma)).collect()
     }
 }
 
@@ -180,6 +182,7 @@ mod tests {
         let (sim, board) = board();
         board.enable_missed_events(1).unwrap();
         sim.fail(Operation::RemoveEvent, None, -6);
+        sim.take_steps();
         assert_eq!(
             board.close(),
             Err(Error::Cleanup {
@@ -190,5 +193,16 @@ mod tests {
                 }],
             })
         );
+        // The driver can still call it, so the grabber stays. The cameras do not need it.
+        assert_eq!(
+            summary(&sim.take_steps()),
+            [
+                "disable an event",
+                "remove an event",
+                "disconnect the camera 1",
+                "disconnect the camera 0",
+            ]
+        );
+        assert_eq!(sim.state().violations, Vec::<String>::new());
     }
 }

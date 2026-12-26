@@ -1,6 +1,7 @@
 /// Receives the images of channel 0 and 1 that have the same number, or `None` if one did
 /// not come in time. An image that waits for its partner stays in `held` for the next call,
-/// and its channel cannot stop until then.
+/// and its channel cannot stop until then. After a restart of only one channel there are no
+/// pairs until the other one is started again as well.
 pub fn receive_pair<'a>(
     board: &'a Board,
     held: &mut [Option<Image<'a>>; 2],
@@ -23,7 +24,8 @@ pub fn receive_pair<'a>(
         let [Some(left), Some(right)] = std::mem::take(held) else {
             unreachable!("both were received")
         };
-        match left.frame().number.cmp(&right.frame().number) {
+        let order = |image: &Image| (image.frame().session, image.frame().number);
+        match order(&left).cmp(&order(&right)) {
             Ordering::Equal => return Ok(Some([left, right])),
             // The partner of the older image is missing, so it is dropped.
             Ordering::Less => held[1] = Some(right),
