@@ -637,7 +637,7 @@ impl Board {
     /// without a number, see [`Board::lost`].
     ///
     /// ```no_run
-    /// # use basler_framegrabber::{Board, Image, Result, Wait};
+    /// # use basler_framegrabber::{Board, Image, Wait};
     /// # use std::cmp::Ordering;
     /// # use std::time::{Duration, Instant};
     #[doc = include_str!("receive_pair.rs")]
@@ -950,7 +950,7 @@ mod tests {
     }
 
     mod example {
-        use crate::{Board, Image, Result, Wait};
+        use crate::{Board, Image, Wait};
         use std::cmp::Ordering;
         use std::time::{Duration, Instant};
         include!("receive_pair.rs");
@@ -999,7 +999,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pair_does_not_cross_a_restart() {
+    fn channels_that_were_not_started_together_give_no_pairs_and_can_restart() {
         for restarted in [0, 1] {
             let other = 1 - restarted;
             let (sim, board) = board();
@@ -1007,10 +1007,6 @@ mod tests {
                 board.start(channel, BUFFERS).unwrap();
             }
             let mut held = [None, None];
-            let mut receive = || {
-                let pair = example::receive_pair(&board, &mut held).unwrap();
-                pair.map(|pair| pair.map(|image| image.raw()[0]))
-            };
             let restart = |channel| {
                 board.stop(channel).unwrap();
                 board.start(channel, BUFFERS).unwrap();
@@ -1019,18 +1015,33 @@ mod tests {
                 board.write(0, TRIGGER_STATE, state).unwrap();
             }
             sim.deliver(other, &[1; 8]);
-            assert_eq!(receive(), None);
+            let pair = example::receive_pair(&board, &mut held);
+            assert!(pair.unwrap().is_none());
             restart(restarted);
-            sim.deliver(restarted, &[2; 8]);
-            assert_eq!(receive(), None, "both have the number 1");
-            // Later images do not fit either.
-            sim.deliver(0, &[3; 8]);
-            sim.deliver(1, &[3; 8]);
-            assert_eq!(receive(), None);
-            // Not even if the other channel follows, because images came in between.
-            restart(other);
-            sim.deliver(other, &[4; 8]);
-            assert_eq!(receive(), None);
+
+            // Both have the number 1. The images do not fit later either, not even if the
+            // other channel follows, because images came in between.
+            for round in 0..2 {
+                sim.deliver(restarted, &[2; 8]);
+                let error = example::receive_pair(&board, &mut held).unwrap_err();
+                assert!(error.to_string().contains("started together"), "{error}");
+                assert!(
+                    held.iter().all(Option::is_none),
+                    "{round}: an image is held"
+                );
+                restart(other);
+                sim.deliver(other, &[3; 8]);
+            }
+
+            for channel in [0, 1] {
+                board.stop(channel).unwrap();
+            }
+            for channel in [0, 1] {
+                board.start(channel, BUFFERS).unwrap();
+                sim.deliver(channel, &[4; 8]);
+            }
+            let pair = example::receive_pair(&board, &mut held).unwrap();
+            assert_eq!(pair.unwrap().map(|image| image.raw()[0]), [4, 4]);
         }
     }
 
