@@ -25,8 +25,13 @@ pub struct LinkErrorCount {
 /// What happened between two readings of all counters, see [`LinkErrors::since`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
+#[non_exhaustive]
 pub enum LinkErrorDifference {
-    /// One entry for each counter. No counter fell.
+    /// The camera has no counters, so nobody knows how many errors it had.
+    NoCounters,
+    /// One entry for each counter, and at least one. No counter that was read both times fell.
+    /// If an entry is `None`, that counter may have fallen, and then the numbers of the others
+    /// are wrong too, see [`Restarted`](Self::Restarted).
     Rises(Vec<LinkErrorRise>),
     /// The counter `fell` is lower than before. The counters of a camera seem to begin anew
     /// together, so nothing is known about the others either, not even about one that has the
@@ -54,7 +59,14 @@ impl fmt::Display for LinkErrorDifference {
                     let separator = if index == 0 { "" } else { ", " };
                     write!(f, "{separator}{rise}")?;
                 }
+                let unknown = rises.iter().filter(|rise| rise.errors.is_none()).count();
+                if (1..rises.len()).contains(&unknown) {
+                    f.write_str(", so the other numbers are not certain")?;
+                }
                 Ok(())
+            }
+            Self::NoCounters => {
+                f.write_str("unknown, because the camera has no counters for errors of the link")
             }
             Self::Restarted { fell } => {
                 write!(f, "unknown, because the counters began anew ({fell} fell)")
@@ -94,6 +106,9 @@ impl LinkErrors {
     pub fn since(&self, earlier: &LinkErrors) -> LinkErrorDifference {
         if earlier.channel != self.channel {
             return LinkErrorDifference::OtherCamera;
+        }
+        if self.counts.is_empty() {
+            return LinkErrorDifference::NoCounters;
         }
         let mut rises = vec![];
         for now in &self.counts {
@@ -364,7 +379,14 @@ mod tests {
         );
         sim.state().xml = b"<RegisterDescription></RegisterDescription>".into();
         sim.take_steps();
-        assert_eq!(board.link_errors(1).unwrap().counts(), []);
+        let errors = board.link_errors(1).unwrap();
+        assert_eq!(errors.counts(), []);
+        let difference = board.link_errors(1).unwrap().since(&errors);
+        assert_eq!(difference, LinkErrorDifference::NoCounters);
+        assert_eq!(
+            difference.to_string(),
+            "unknown, because the camera has no counters for errors of the link"
+        );
         assert_eq!(sim.count_steps(Operation::ReadParameter), 0);
         assert_eq!(sim.count_steps(Operation::WriteParameter), 0);
     }
@@ -390,7 +412,7 @@ mod tests {
         let difference = errors.since(&before);
         assert_eq!(
             difference.to_string(),
-            "First unknown because a reading failed, Second 0"
+            "First unknown because a reading failed, Second 0, so the other numbers are not certain"
         );
         assert_eq!(
             difference,
