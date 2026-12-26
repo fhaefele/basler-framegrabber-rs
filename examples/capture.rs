@@ -249,33 +249,35 @@ impl<'a> Rig<'a> {
     }
 
     /// Holds one image of each camera at a time and copies both at once.
-    fn capture(&self, images: u64) -> Outcome<()> {
+    pub fn capture(&self, images: u64) -> Outcome<()> {
         let mut pixels = [vec![], vec![]];
-        let mut ticks = [vec![], vec![]];
-        let mut delays = [vec![], vec![]];
-        let mut copies = [vec![], vec![]];
-        let mut frequency = [1.; 2];
-        for (frequency, channel) in frequency.iter_mut().zip(self.channels) {
-            *frequency = self.board.frequency(channel)? as f64;
-        }
+        let [first, second] = self.channels;
+        let mut times = [
+            Times::new(first, self.board.frequency(first)?),
+            Times::new(second, self.board.frequency(second)?),
+        ];
         let begin = Instant::now();
         let mut waiting = Duration::ZERO;
         self.generator(TriggerState::Active)?;
         for number in 1..=images {
             let processor = processor_time();
             let mut group = vec![];
-            for (index, channel) in self.channels.into_iter().enumerate() {
-                let image = self.next(channel)?;
-                let received = begin.elapsed().as_secs_f64();
-                ticks[index].push(image.frame().ticks);
-                delays[index].push(received - image.frame().ticks as f64 / frequency[index]);
+            for times in &mut times {
+                let called = begin.elapsed();
+                let image = self.next(times.channel)?;
+                times.received(image.frame().ticks, called, begin.elapsed());
                 group.push(image);
             }
             waiting += processor_time() - processor;
             for image in &group {
                 let frame = image.frame();
                 if (frame.number, frame.missing_before, frame.lost_since_start) != (number, 0, 0) {
-                    return Err(format!("expected image {number} without a loss: {image:?}").into());
+                    let ring = f64::from(self.buffers) / self.rate * 1e3;
+                    let [first, second] = times.each_ref().map(Times::latest);
+                    return Err(format!(
+                        "expected image {number} without a loss: {image:?}. {first}. {second}. The buffers last for {ring:.3} ms"
+                    )
+                    .into());
                 }
             }
             let copied = scope(|scope| {
@@ -291,8 +293,8 @@ impl<'a> Rig<'a> {
                 let copied: Result<Vec<Duration>, Error> = running.into_iter().map(join).collect();
                 copied
             })?;
-            for (copies, took) in copies.iter_mut().zip(copied) {
-                copies.push(took);
+            for (times, took) in times.iter_mut().zip(copied) {
+                times.copies.push(took);
             }
             for image in group {
                 image.release()?;
@@ -302,10 +304,11 @@ impl<'a> Rig<'a> {
         self.end_pulses()?;
         println!("captured {images} images of each camera");
         println!("measurement: processor time for waiting {waiting:?} in {elapsed:?}");
-        for (index, channel) in self.channels.into_iter().enumerate() {
-            report_delays(channel, &delays[index], &copies[index]);
+        for times in &times {
+            times.report();
         }
-        for (index, channel) in self.channels.into_iter().enumerate() {
+        for times in &times {
+            let channel = times.channel;
             // The generator may have sent more pulses before it stopped.
             let rest = self.drain(channel)?;
             self.account(channel)?;
@@ -313,7 +316,7 @@ impl<'a> Rig<'a> {
             {
                 return Err(format!("DMA {channel}: lost images without an overflow").into());
             }
-            check_times(channel, &ticks[index], frequency[index], self.rate)?;
+            check_times(channel, &times.ticks, times.frequency, self.rate)?;
         }
         Ok(())
     }
@@ -631,31 +634,96 @@ impl<'a> Rig<'a> {
     }
 }
 
-/// `delays` are the times in seconds from the end of the transfer until the image was
-/// received, with an unknown constant because of two clocks. `copies` are the times that
-/// copying took.
-fn report_delays(channel: u32, delays: &[f64], copies: &[Duration]) {
-    let mut sorted = delays.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let after_fastest = |delay: f64| (delay - sorted[0]) * 1e3;
-    let part = |part: f64| after_fastest(sorted[((sorted.len() - 1) as f64 * part) as usize]);
-    println!(
-        "measurement: DMA {channel}: received later than the fastest image: median {:.3} ms, 99% {:.3} ms, longest {:.3} ms",
-        part(0.5),
-        part(0.99),
-        part(1.)
-    );
-    let Some(slowest) = (0..delays.len()).max_by(|a, b| delays[*a].total_cmp(&delays[*b])) else {
-        return;
-    };
-    // An image is also received late if the copy before it took long.
-    let before = slowest.checked_sub(1).map(|before| copies[before]);
-    println!(
-        "measurement: DMA {channel}: slowest image {}, its copy took {:?}, the copy before {before:?}, longest copy {:?}",
-        slowest + 1,
-        copies[slowest],
-        copies.iter().max()
-    );
+/// When the images of one channel were transferred and taken, and what the program did in
+/// between.
+pub struct Times {
+    channel: u32,
+    /// Of the clock of the board, per second.
+    frequency: f64,
+    /// When each transfer ended.
+    ticks: Vec<u64>,
+    /// From the end of each transfer until the image was taken, in seconds. The two clocks
+    /// start at different moments, so only differences mean something.
+    delays: Vec<f64>,
+    /// How long each call took that returned an image.
+    waits: Vec<Duration>,
+    /// How long it took to copy each image.
+    copies: Vec<Duration>,
+}
+
+impl Times {
+    pub fn new(channel: u32, frequency: u64) -> Self {
+        Self {
+            channel,
+            frequency: frequency as f64,
+            ticks: vec![],
+            delays: vec![],
+            waits: vec![],
+            copies: vec![],
+        }
+    }
+
+    /// Notes an image. The call for it began at `called` and returned at `received`.
+    pub fn received(&mut self, ticks: u64, called: Duration, received: Duration) {
+        self.ticks.push(ticks);
+        self.delays
+            .push(received.as_secs_f64() - ticks as f64 / self.frequency);
+        self.waits.push(received - called);
+    }
+
+    /// How much later than the fastest image so far each one was taken, in milliseconds.
+    fn lateness(&self) -> Vec<f64> {
+        let fastest = self.delays.iter().copied().fold(f64::INFINITY, f64::min);
+        let late = |delay: &f64| (delay - fastest) * 1e3;
+        self.delays.iter().map(late).collect()
+    }
+
+    /// The last two images, for the reader of an error. If the program paused for so long
+    /// that the buffers became full, the last image is about as late as they last. If it is
+    /// not, the buffers cannot have been full of images that waited for the program.
+    pub fn latest(&self) -> String {
+        let late = self.lateness();
+        let image = |back: usize| match late.len().checked_sub(back) {
+            Some(index) if index < late.len() => format!("{:.3} ms", late[index]),
+            _ => "none".into(),
+        };
+        let took = |times: &[Duration]| match times.last() {
+            Some(took) => format!("{took:?}"),
+            None => "none".into(),
+        };
+        format!(
+            "DMA {}: taken later than the fastest image: this one {}, the one before {}; last copy {}, last wait {}",
+            self.channel,
+            image(1),
+            image(2),
+            took(&self.copies),
+            took(&self.waits)
+        )
+    }
+
+    fn report(&self) {
+        let (channel, late, copies) = (self.channel, self.lateness(), &self.copies);
+        let Some(slowest) = (0..late.len()).max_by(|a, b| late[*a].total_cmp(&late[*b])) else {
+            return;
+        };
+        let mut sorted = late.clone();
+        sorted.sort_by(f64::total_cmp);
+        let part = |part: f64| sorted[((sorted.len() - 1) as f64 * part) as usize];
+        println!(
+            "measurement: DMA {channel}: received later than the fastest image: median {:.3} ms, 99% {:.3} ms, longest {:.3} ms",
+            part(0.5),
+            part(0.99),
+            part(1.)
+        );
+        // An image is also received late if the copy before it took long.
+        let before = slowest.checked_sub(1).map(|before| copies[before]);
+        println!(
+            "measurement: DMA {channel}: slowest image {}, its copy took {:?}, the copy before {before:?}, longest copy {:?}",
+            slowest + 1,
+            copies[slowest],
+            copies.iter().max()
+        );
+    }
 }
 
 /// By how many pixels a gradient moves to the left from each image to the next, given the

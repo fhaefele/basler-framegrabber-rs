@@ -6,13 +6,14 @@ use crate::board::Board;
 use crate::driver::Applet;
 use crate::driver::simulated::{Metadata, Simulated, camera};
 use crate::parameter::{PixelFormat, Raw};
+use std::time::Duration;
 
 #[allow(dead_code)]
 #[path = "../examples/capture.rs"]
 mod capture;
 
 use capture::shared::{Outcome, Setup};
-use capture::{Rig, even_move};
+use capture::{Rig, Times, even_move};
 
 const WIDTH: usize = 64;
 const HEIGHT: usize = 4;
@@ -113,6 +114,43 @@ fn a_skipped_pulse_is_noticed_before_the_channel_stops() {
         error.contains("DMA 1: 1 images and 0 lost for 2 pulses"),
         "{error}"
     );
+}
+
+#[test]
+fn a_lost_image_is_reported_with_the_times_of_both_channels() {
+    // 10 buffers.
+    let error = with_cameras(Wrong::Nothing, vec![12], |rig| rig.capture(12));
+    let error = error.unwrap_err().to_string();
+    for part in [
+        "expected image 1 without a loss",
+        "lost_since_start: 2",
+        "DMA 0: taken later than the fastest image: this one 0.000 ms, the one before none; last copy none, last wait ",
+        "DMA 1: taken later",
+        "The buffers last for 100.000 ms",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+}
+
+#[test]
+fn a_pause_before_the_last_image_is_visible_and_its_absence_too() {
+    let ms = Duration::from_millis;
+    // An image every 10 ms, and its transfer ends at once. The clock of the board started
+    // earlier than the one of the program.
+    let latest = |last_taken| {
+        let mut times = Times::new(3, 1000);
+        for (ticks, taken) in [(5010, 12), (5020, 21), (5030, 34), (5040, last_taken)] {
+            times.received(ticks, ms(taken - 1), ms(taken));
+        }
+        times.latest()
+    };
+    let expected = |late| {
+        format!(
+            "DMA 3: taken later than the fastest image: this one {late}, the one before 3.000 ms; last copy none, last wait 1ms"
+        )
+    };
+    assert_eq!(latest(143), expected("102.000 ms"));
+    assert_eq!(latest(42), expected("1.000 ms"));
 }
 
 #[test]
