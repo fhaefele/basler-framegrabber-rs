@@ -464,7 +464,11 @@ impl Board {
     /// thread is in the middle of that, which can be a camera that takes long to start. While
     /// such a camera never answers, this call does not return either, so a thread that stops
     /// one channel after another does not reach the next one. It does not wait for an
-    /// allocation.
+    /// allocation, nor for a start that is writing a setting of its applet channel. That write
+    /// can still end after this call, but moves no memory, and the start ends after it.
+    ///
+    /// All this goes for every later call as well, whichever channel it stops and whether that
+    /// succeeds, because each returns [`Error::BoardUnusable`].
     pub fn stop(&self, channel: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let mut control = lock(&channel.control);
@@ -478,12 +482,8 @@ impl Board {
             }
         }
         let mut failures = self.stop_channel(channel, &mut control);
-        let stopped = !self.may_acquire(channel);
         drop(control);
-        if !stopped {
-            self.driver.ownership().wait_for_permits();
-        }
-        failures.extend(self.driver.ownership().usable().err());
+        failures.extend(self.driver.ownership().settled().err());
         Error::from_failures(failures)
     }
 
@@ -1757,10 +1757,22 @@ mod tests {
                     std::thread::yield_now();
                 }
                 make_safe(&board);
+                // The driver accepts the second try, but the board stays unusable.
+                sim.heal();
+                let again = scope.spawn(|| board.stop(0));
                 std::thread::sleep(Duration::from_millis(50));
-                assert!(!stop.is_finished(), "{held} can still happen");
+                for stop in [&stop, &again] {
+                    assert!(!stop.is_finished(), "{held} can still happen");
+                }
                 drop(hold);
-                stop.join().unwrap().unwrap_err();
+                for stop in [stop, again] {
+                    let failures = vec![unusable()];
+                    let cause = None;
+                    assert_eq!(
+                        stop.join().unwrap(),
+                        Err(Error::Cleanup { cause, failures })
+                    );
+                }
                 sim.take_steps();
                 assert_eq!(start.join().unwrap(), started);
                 assert_eq!(sim.take_steps(), [], "{held}");

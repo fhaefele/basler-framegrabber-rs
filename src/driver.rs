@@ -376,8 +376,8 @@ enum Use {
 /// Only the write of a register, which also stops generators, cannot ask for one. There the
 /// caller keeps it until the write is over.
 ///
-/// No permit is given after [`Ownership::condemn`], and
-/// [`Ownership::wait_for_permits`] returns when the calls that had one before are over.
+/// No permit is given after [`Ownership::condemn`], and [`Ownership::settled`] returns when
+/// the calls that had one before are over.
 #[derive(Debug)]
 pub struct Permit<'a>(&'a Ownership);
 
@@ -423,11 +423,15 @@ impl Ownership {
         self.usable().map(AllocationPermit)
     }
 
-    /// Call this after [`Ownership::condemn`] and without a permit, or it never returns.
-    pub fn wait_for_permits(&self) {
-        let busy = |state: &mut State| state.permits > 0;
+    /// Fails if the board is unusable, but only when no call that had a permit before is still
+    /// running. Does not wait on a usable board. The caller must not have a permit, or this
+    /// never returns.
+    pub fn settled(&self) -> crate::Result<()> {
+        // Both conditions are read under one lock, so they concern the same moment.
+        let busy = |state: &mut State| state.usage.usable().is_err() && state.permits > 0;
         let waited = self.idle.wait_while(self.state(), busy);
-        drop(waited.unwrap_or_else(PoisonError::into_inner));
+        let state = waited.unwrap_or_else(PoisonError::into_inner);
+        state.usage.usable()
     }
 
     /// Fails unless this is the first owner in this process.
