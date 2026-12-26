@@ -26,6 +26,8 @@ enum Wrong {
     /// The first image after a restart with the same buffers is the last one from before,
     /// and each new image comes one place later.
     Late,
+    /// From the third start on, the gradient moves twice as far with each image.
+    Faster,
 }
 
 /// Runs a test with two cameras that send a moving gradient. Each start of the generator
@@ -54,7 +56,7 @@ fn with_cameras(
     pulses.reverse();
     let mut sent = 0;
     // Of the first camera.
-    let (mut position, mut late, mut ring) = (0, 0, None);
+    let (mut position, mut late, mut ring, mut starts) = (0, 0, None, 0);
     sim.state().on_trigger = Some(Box::new(move |sim: &Simulated| {
         for _ in 0..pulses.pop().unwrap_or(5) {
             sent += 1;
@@ -69,7 +71,9 @@ fn with_cameras(
             if wrong == Wrong::Skips && sent == 2 {
                 continue;
             }
-            position += 1;
+            starts += u32::from(delivered == 0);
+            let faster = wrong == Wrong::Faster && starts > 2;
+            position += if faster { 2 } else { 1 };
             if delivered == 0 {
                 let again = ring.replace(current) == Some(current);
                 late = u32::from(again && wrong == Wrong::Late);
@@ -118,6 +122,17 @@ fn an_old_image_after_a_restart_is_noticed() {
     let error = test(Wrong::Late).unwrap_err().to_string();
     assert!(
         error.contains("restart 1, Testimage2: an image is old or missing"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_gradient_that_moves_otherwise_after_a_restart_is_noticed() {
+    // The first two starts measure how far it moves.
+    let error = with_cameras(Wrong::Faster, vec![], |rig| rig.restart_at_once(2));
+    let error = error.unwrap_err().to_string();
+    assert!(
+        error.contains("restart 1, Testimage2") && error.contains("by 2 pixels each, expected 1"),
         "{error}"
     );
 }

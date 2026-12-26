@@ -454,8 +454,10 @@ impl Board {
     /// contains [`Error::BoardUnusable`], no buffer of the board is freed any more, and
     /// only the end of the process gives the board back. When this error is returned, no
     /// other channel starts or frees anything any more: this call first waits until no other
-    /// thread is in the middle of that, which can be a camera that takes long to start. It
-    /// does not wait for an allocation.
+    /// thread is in the middle of that, which can be a camera that takes long to start. While
+    /// such a camera never answers, this call does not return either, so a thread that stops
+    /// one channel after another does not reach the next one. It does not wait for an
+    /// allocation.
     pub fn stop(&self, channel: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let mut control = lock(&channel.control);
@@ -623,8 +625,9 @@ impl Board {
     /// An image can come after the deadline or not at all, so the images of two calls need
     /// not belong together. Compare [`Frame::session`] and [`Frame::number`]. The numbers count
     /// from the start of each channel, and the sessions tell whether both were started before
-    /// the first pulse. If both are equal, the images belong to the same pulse, unless a
-    /// camera skipped one or an image was lost without a number, see [`Board::lost`].
+    /// the first pulse. If both are equal and both cameras listen to the same generator, the
+    /// images belong to the same pulse, unless a camera skipped one or an image was lost
+    /// without a number, see [`Board::lost`].
     ///
     /// ```no_run
     /// # use basler_framegrabber::{Board, Image, Result, Wait};
@@ -1760,6 +1763,27 @@ mod tests {
             });
             board.close().unwrap_err();
         }
+    }
+
+    #[test]
+    fn a_stop_that_succeeds_does_not_wait_for_another_channel() {
+        let (sim, board) = running_board();
+        std::thread::scope(|scope| {
+            let hold = sim.hold(Operation::StartCamera);
+            let start = scope.spawn(|| board.start(0, BUFFERS));
+            hold.reached();
+            let stop = scope.spawn(|| board.stop(1));
+            let limit = late();
+            while !stop.is_finished() {
+                assert!(Instant::now() < limit, "the stop waits for the start");
+                std::thread::yield_now();
+            }
+            stop.join().unwrap().unwrap();
+            drop(hold);
+            start.join().unwrap().unwrap();
+        });
+        board.close().unwrap();
+        sim.assert_released();
     }
 
     #[test]
