@@ -264,8 +264,10 @@ impl Drop for StoppedGenerators<'_> {
 impl Board {
     /// Starts endless acquisition into `buffers` images of DMA memory.
     ///
-    /// Triggers must be stopped, on this channel and on the one whose generator the
-    /// camera listens to. During the call this library does not start them. After an error
+    /// Triggers must be stopped, on this channel and on those whose generators the camera
+    /// listens to: the one of [`LINK_TRIGGER_SOURCE`](parameter::LINK_TRIGGER_SOURCE) and, if it
+    /// is not at ground, the one of [`LINK_TRIGGER_1_SOURCE`](parameter::LINK_TRIGGER_1_SOURCE).
+    /// During the call this library does not start them. After an error
     /// call [`Board::stop`], which undoes a partial start.
     pub fn start(&self, channel: u32, buffers: u32) -> Result<()> {
         let channel = self.channel(channel)?;
@@ -480,8 +482,9 @@ impl Board {
     ///
     /// Every call of this function first waits until no other thread is in the middle of
     /// starting or stopping the same channel, using its camera or writing one of its settings,
-    /// other than [`TRIGGER_STATE`](crate::parameter::TRIGGER_STATE). It does not wait for the
-    /// end of [`Board::wait_image`].
+    /// other than [`TRIGGER_STATE`](crate::parameter::TRIGGER_STATE), or in
+    /// [`Board::enable_missed_events`] for it. It does not wait for the end of
+    /// [`Board::wait_image`].
     pub fn stop(&self, channel: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let mut control = lock(&channel.control);

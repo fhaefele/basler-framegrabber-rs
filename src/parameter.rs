@@ -146,9 +146,9 @@ pub const RESULTING_ACQUISITION_FRAME_RATE: Parameter<f64, ReadOnly> =
 pub const RESULTING_TRANSFER_FRAME_RATE: Parameter<f64, ReadOnly> =
     Parameter::new("BslResultingTransferFrameRate", CameraFloat);
 
-/// The speed and the number of the links in use, in the camera's own words, because the
-/// vendor does not list the names for each model. A link slower than expected limits the
-/// frame rate.
+/// The speed and the number of the links in use, in the camera's own words, such as
+/// `CXP12_X1`. The vendor's pylon reference lists the names under
+/// `CxpLinkConfigurationStatusEnum`. A link slower than expected limits the frame rate.
 pub const LINK_CONFIGURATION_STATUS: Parameter<String, ReadOnly> =
     Parameter::new("CxpLinkConfigurationStatus", CameraEnumeration);
 
@@ -164,6 +164,9 @@ pub const PIXEL_FORMAT: Parameter<PixelFormat> = Parameter::new("PixelFormat", C
 pub const TRIGGER_SELECTOR: Parameter<String> =
     Parameter::new("TriggerSelector", CameraEnumeration);
 pub const TRIGGER_MODE: Parameter<String> = Parameter::new("TriggerMode", CameraEnumeration);
+/// `CxpTrigger0` is the signal of [`LINK_TRIGGER_SOURCE`]. `CxpTrigger1` is that of
+/// [`LINK_TRIGGER_1_SOURCE`], which [`Board::open`](crate::Board::open) turns off. A camera that
+/// waits for it sends no image, and no error says why, until that setting is written.
 pub const TRIGGER_SOURCE: Parameter<String> = Parameter::new("TriggerSource", CameraEnumeration);
 pub const TRIGGER_ACTIVATION: Parameter<String> =
     Parameter::new("TriggerActivation", CameraEnumeration);
@@ -201,10 +204,11 @@ pub const LINK_TRIGGER_SOURCE: Parameter<LinkTriggerSource> = Parameter::new(
 /// The signal sent to the camera as CoaXPress trigger 1.
 ///
 /// Trigger 0 marks the start of a pulse and trigger 1 its end, each with a packet of its
-/// own. By the vendor's manual a camera whose `ExposureMode` is `Timed` needs only trigger
-/// 0, so [`Board::open`](crate::Board::open) sets this to [`LinkTrigger1Source::Ground`]
-/// for every camera. A camera whose exposure ends with the pulse needs the falling edge of
-/// the generator that sends trigger 0.
+/// own. By the vendor's manual a camera whose [`EXPOSURE_MODE`] is `Timed` needs only trigger
+/// 0, provided that its [`TRIGGER_SOURCE`] is `CxpTrigger0`. So
+/// [`Board::open`](crate::Board::open) sets this to [`LinkTrigger1Source::Ground`] for every
+/// camera. A camera whose exposure ends with the pulse needs the falling edge of the generator
+/// that sends trigger 0.
 ///
 /// The vendor's default is the falling edge of the channel's own generator. A camera that
 /// listens to its own channel then gets two packets for each pulse, and one that listens to
