@@ -77,9 +77,9 @@ fn start(pair: &Pair, format: PixelFormat, pattern: &str) -> Outcome<()> {
 
 /// Stops the generator and discards what is left.
 fn finish(pair: &Pair) -> Outcome<()> {
-    pair.generator(TriggerState::SyncStop)?;
+    pair.end_pulses()?;
     for channel in pair.channels {
-        while let Some(image) = pair.rest(channel)? {
+        while let Some(image) = pair.board.try_image(channel)? {
             image.release()?;
         }
     }

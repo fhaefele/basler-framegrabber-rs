@@ -73,6 +73,8 @@ struct Rig<'a> {
     taken: [Cell<u64>; 2],
     /// Pulses before the first image.
     baseline: u32,
+    /// Trigger packets without an acknowledgement before the first image.
+    unanswered: [Count; 2],
 }
 
 fn main() -> Outcome<()> {
@@ -85,12 +87,16 @@ fn run(board: &Board, settings: &Settings) -> Outcome<()> {
         pair: Pair::new(board, &settings.setup)?,
         taken: Default::default(),
         baseline: 0,
+        unanswered: [Count::Valid(0); 2],
     };
     println!("{} buffers per channel", rig.buffers);
     for channel in rig.channels {
         board.start(channel, rig.buffers)?;
     }
     rig.baseline = rig.counted_pulses()?;
+    for (index, channel) in rig.channels.into_iter().enumerate() {
+        rig.unanswered[index] = board.counter(channel, Counter::TriggerAcksMissing)?;
+    }
 
     rig.wait_without_images()?;
     rig.capture(settings.images)?;
@@ -143,7 +149,7 @@ impl<'a> Rig<'a> {
     }
 
     fn taken(&self, channel: u32) -> &Cell<u64> {
-        &self.taken[usize::from(channel != self.channels[0])]
+        &self.taken[self.index(channel)]
     }
 
     fn count(&self, channel: u32) {
@@ -156,10 +162,40 @@ impl<'a> Rig<'a> {
         let (taken, lost) = (self.taken(channel).get(), self.board.lost(channel)?);
         let pulses = self.pulses()?;
         println!("DMA {channel}: {taken} images and {lost} lost for {pulses} pulses");
-        if taken + lost != pulses {
-            return Err(format!("DMA {channel}: images and pulses differ").into());
+        println!(
+            "measurement: DMA {channel}: {} since the start",
+            self.unanswered(channel)?
+        );
+        self.compare(channel, taken + lost, pulses)
+    }
+
+    /// Names the trigger packets without an acknowledgement in the error, so that a trigger
+    /// that never reached the camera can be told from an image that was lost.
+    fn compare(&self, channel: u32, images: u64, pulses: u64) -> Outcome<()> {
+        if images == pulses {
+            return Ok(());
         }
-        Ok(())
+        Err(format!(
+            "DMA {channel}: {images} images, with the lost ones, for {pulses} pulses, and {} since the start. A camera that did not get a trigger packet sends no image for it",
+            self.unanswered(channel)?
+        )
+        .into())
+    }
+
+    fn unanswered(&self, channel: u32) -> Outcome<String> {
+        let before = self.unanswered[self.index(channel)];
+        let now = self.board.counter(channel, Counter::TriggerAcksMissing)?;
+        let (Count::Valid(before), Count::Valid(now)) = (before, now) else {
+            return Ok("an unknown number of missing acknowledgements".into());
+        };
+        Ok(format!(
+            "{} missing acknowledgements",
+            now.saturating_sub(before)
+        ))
+    }
+
+    fn index(&self, channel: u32) -> usize {
+        usize::from(channel != self.channels[0])
     }
 
     /// The next image, which must come.
@@ -169,10 +205,10 @@ impl<'a> Rig<'a> {
         Ok(image)
     }
 
-    /// Takes all images that are left after the generator was stopped.
+    /// Takes all images that are left after [`Pair::end_pulses`].
     fn drain(&self, channel: u32) -> Outcome<Vec<Frame>> {
         let mut frames = vec![];
-        while let Some(image) = self.rest(channel)? {
+        while let Some(image) = self.board.try_image(channel)? {
             self.count(channel);
             frames.push(image.frame());
             image.release()?;
@@ -243,17 +279,15 @@ impl<'a> Rig<'a> {
                 image.release()?;
             }
         }
-        self.generator(TriggerState::SyncStop)?;
+        let elapsed = begin.elapsed();
+        self.end_pulses()?;
         println!("captured {images} images of each camera");
-        println!(
-            "measurement: processor time for waiting {waiting:?} in {:?}",
-            begin.elapsed()
-        );
+        println!("measurement: processor time for waiting {waiting:?} in {elapsed:?}");
         for (index, channel) in self.channels.into_iter().enumerate() {
             report_delays(channel, &delays[index], &copies[index]);
         }
         for (index, channel) in self.channels.into_iter().enumerate() {
-            // The generator may send more pulses before it stops.
+            // The generator may have sent more pulses before it stopped.
             let rest = self.drain(channel)?;
             self.account(channel)?;
             if self.board.lost(channel)? != 0 || rest.iter().any(|frame| frame.missing_before != 0)
@@ -262,9 +296,8 @@ impl<'a> Rig<'a> {
             }
             check_times(channel, &ticks[index], frequency[index], self.rate)?;
             println!(
-                "measurement: DMA {channel}: missed events {}, missing acknowledgements {:?}",
-                self.board.missed_events(channel)?,
-                self.board.counter(channel, Counter::TriggerAcksMissing)?
+                "measurement: DMA {channel}: missed events {}",
+                self.board.missed_events(channel)?
             );
         }
         Ok(())
@@ -280,7 +313,7 @@ impl<'a> Rig<'a> {
         for _ in 0..2 * self.buffers + 5 {
             self.next(healthy)?.release()?;
         }
-        self.generator(TriggerState::SyncStop)?;
+        self.end_pulses()?;
         self.drain(healthy)?;
         let waiting = self.drain(stalled)?;
         let unchanged = held.raw() == before;
@@ -301,7 +334,7 @@ impl<'a> Rig<'a> {
         let next = self.next(stalled)?;
         let frame = next.frame();
         next.release()?;
-        self.generator(TriggerState::SyncStop)?;
+        self.end_pulses()?;
         self.drain(stalled)?;
         self.drain(healthy)?;
         println!("DMA {stalled}: next image {frame:?}");
@@ -322,7 +355,7 @@ impl<'a> Rig<'a> {
         let [first, second] = self.channels;
         self.generator(TriggerState::Active)?;
         let held = self.next(first)?;
-        self.generator(TriggerState::SyncStop)?;
+        self.end_pulses()?;
         self.drain(first)?;
         self.drain(second)?;
         let before = held.raw().to_vec();
@@ -342,7 +375,7 @@ impl<'a> Rig<'a> {
         for _ in 0..5 {
             self.next(second)?.release()?;
         }
-        self.generator(TriggerState::SyncStop)?;
+        self.end_pulses()?;
         self.drain(second)?;
         self.account(second)?;
         self.stop_during_wait(second)??;
@@ -430,7 +463,7 @@ impl<'a> Rig<'a> {
     }
 
     /// Starts again without a pause. A gradient that moves with each image tells old images
-    /// from new ones. That it moves on over a stop is not documented, so this is checked.
+    /// from new ones. The vendor does not document that it moves on over a stop. Two a2A2448-210cm did.
     fn restart_at_once(&self) -> Outcome<()> {
         const ROUNDS: u32 = 20;
         let [first, _] = self.channels;
@@ -455,18 +488,11 @@ impl<'a> Rig<'a> {
                 )
                 .into());
             }
-            if !before.is_empty() && images.iter().zip(&before).all(|(new, old)| new == old) {
-                return Err(fail(
-                    "all images are the same as after the start before. Either they are old, or the camera begins the pattern anew at each start, and then this test cannot show old images"
-                        .into(),
-                )
-                .into());
-            }
             for (number, image) in (1..).zip(&images) {
                 if let Some(old) = before.iter().position(|old| old == image) {
                     let old = old + 1;
                     return Err(fail(format!(
-                        "image {number} equals image {old} from before the stop"
+                        "image {number} equals image {old} from before the stop. Either it is old, or the camera began the pattern anew, and then this test cannot show old images"
                     ))
                     .into());
                 }
@@ -514,9 +540,9 @@ impl<'a> Rig<'a> {
         }
 
         self.send_pulses(5)?;
-        self.generator(TriggerState::SyncStop)?;
+        self.end_pulses()?;
         let mut images = vec![];
-        while let Some(image) = self.rest(first)? {
+        while let Some(image) = self.board.try_image(first)? {
             let number = images.len() as u64 + 1;
             let frame = image.frame();
             if (frame.number, frame.missing_before) != (number, 0) {
@@ -530,11 +556,10 @@ impl<'a> Rig<'a> {
         }
         let (taken, lost) = (images.len() as u64, self.board.lost(first)?);
         let pulses = self.pulses_since(before)?;
-        if taken + lost != pulses || taken < 2 {
-            return Err(format!(
-                "restart {round}: {taken} images and {lost} lost for {pulses} pulses"
-            )
-            .into());
+        self.compare(first, taken + lost, pulses)
+            .map_err(|error| format!("restart {round}: {error}"))?;
+        if taken < 2 {
+            return Err(format!("restart {round}: only {taken} images").into());
         }
         Ok((paused, images))
     }
@@ -560,7 +585,7 @@ impl<'a> Rig<'a> {
 
             let before = self.counted_pulses()?;
             self.send_pulses(u64::from(buffers) + 3)?;
-            self.generator(TriggerState::SyncStop)?;
+            self.end_pulses()?;
             let numbers: Vec<_> = self
                 .drain(first)?
                 .iter()
@@ -569,7 +594,8 @@ impl<'a> Rig<'a> {
             let (lost, pulses) = (self.board.lost(first)?, self.pulses_since(before)?);
             println!("DMA {first}: {pulses} pulses, images {numbers:?}, lost {lost}");
             let complete = numbers.iter().copied().eq(1..=buffers.into());
-            if !complete || u64::from(buffers) + lost != pulses {
+            self.compare(first, numbers.len() as u64 + lost, pulses)?;
+            if !complete {
                 return Err(format!("expected the images 1 to {buffers} and the rest lost").into());
             }
         }

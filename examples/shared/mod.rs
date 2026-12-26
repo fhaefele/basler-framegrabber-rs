@@ -41,7 +41,7 @@ pub struct Pair<'a> {
     pub buffers: u32,
     /// Hertz.
     pub rate: f64,
-    /// Longest time until the last image after the generator was stopped.
+    /// Longest time from the end of the generator until its last image has arrived.
     quiet: Duration,
 }
 
@@ -75,6 +75,14 @@ impl<'a> Pair<'a> {
         Ok(())
     }
 
+    /// Stops the generator and waits until its last image must have arrived. An image is taken
+    /// only after that, because it frees a buffer, which a later image would then use.
+    pub fn end_pulses(&self) -> Outcome<()> {
+        self.generator(TriggerState::SyncStop)?;
+        std::thread::sleep(self.quiet);
+        Ok(())
+    }
+
     /// Stops both channels and switches their test patterns off, whatever happened before,
     /// so that the next user of the cameras does not record them.
     pub fn end_patterns(&self, result: Outcome<()>) -> Outcome<()> {
@@ -104,16 +112,6 @@ impl<'a> Pair<'a> {
         match self.board.wait_image(channel, deadline)? {
             Wait::Image(image) => Ok(image),
             other => Err(format!("DMA {channel}: no image but {other:?}").into()),
-        }
-    }
-
-    /// The next image, or `None` if no more come after the generator was stopped.
-    pub fn rest(&self, channel: u32) -> Outcome<Option<Image<'a>>> {
-        let deadline = Instant::now() + self.quiet;
-        match self.board.wait_image(channel, deadline)? {
-            Wait::Image(image) => Ok(Some(image)),
-            Wait::TimedOut => Ok(None),
-            Wait::Stopped => Err(format!("DMA {channel} stopped").into()),
         }
     }
 }
