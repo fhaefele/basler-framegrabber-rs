@@ -270,8 +270,9 @@ impl Board {
     /// back. All steps are tried, and the error names each that failed.
     ///
     /// If DMA did not stop, a camera did not confirm its stop or buffers could not be freed,
-    /// the board stays open with this memory, because it may still write to it. End the
-    /// process then.
+    /// the board stays open with this memory, because it may still write to it. If a camera
+    /// did not disconnect or a callback for events could not be removed, the board stays open
+    /// as well, because they still use it. End the process then.
     ///
     /// Buffers are freed at the earliest 100 ms after both DMA and the camera of their channel
     /// have stopped, so this call can take that long.
@@ -333,21 +334,33 @@ impl Board {
             // stopped. The handles have no destructor, so nothing is released.
             return failures;
         }
-        for Channel { camera, handle, .. } in self.channels.drain(..) {
-            let disconnected = self.driver.disconnect_camera(&handle);
-            failures.extend(disconnected.err().map(|fault| fault.on(camera.dma)));
-        }
-        if let Some(control) = self.camera_control.take() {
+        let mut called_back = false;
+        self.channels.retain(|channel| {
+            called_back |= lock(&channel.control).registered_event != 0;
+            let disconnected = self.driver.disconnect_camera(&channel.handle);
+            let failure = disconnected.err().map(|fault| fault.on(channel.camera.dma));
+            let stays = failure.is_some();
+            failures.extend(failure);
+            stays
+        });
+        // A camera that is still connected uses camera control, and that uses the grabber.
+        if self.channels.is_empty()
+            && let Some(control) = self.camera_control.take()
+        {
             // SAFETY: The channels held the only camera handles and are gone.
             unsafe { self.driver.free_camera_control(control) };
         }
-        if let Some(grabber) = self.grabber.take() {
-            // SAFETY: Camera control and all channels are gone, and all buffers are free,
-            // so no DMA is left.
+        // The driver uses the grabber as well for as long as it has a callback.
+        if self.camera_control.is_none()
+            && !called_back
+            && let Some(grabber) = self.grabber.take()
+        {
+            // SAFETY: Camera control, all channels and all callbacks are gone, and all
+            // buffers are free, so no DMA is left.
             let freed = unsafe { self.driver.free_grabber(grabber) };
             failures.extend(freed.err().map(Error::from));
         }
-        if std::mem::take(&mut self.libraries) {
+        if self.grabber.is_none() && std::mem::take(&mut self.libraries) {
             // SAFETY: No handle is left.
             unsafe { self.driver.free_libraries() };
         }
@@ -981,6 +994,9 @@ mod tests {
         ] {
             assert!(steps.iter().any(|step| step == expected), "{expected}");
         }
+        // The camera that is still connected needs its control and the grabber.
+        assert!(!steps.iter().any(|step| step == "free the grabber"));
+        assert_eq!(sim.state().violations, Vec::<String>::new());
     }
 
     #[test]
