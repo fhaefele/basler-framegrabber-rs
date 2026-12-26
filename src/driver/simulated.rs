@@ -89,6 +89,8 @@ pub struct State {
     /// Symbols in the order of their codes.
     symbols: Vec<Symbol>,
     faults: Vec<InjectedFault>,
+    /// Calls until the one that fails once, and its code.
+    failing_call: Option<(usize, i32)>,
     steps: Vec<Step>,
     pub violations: Vec<String>,
     libraries: bool,
@@ -247,6 +249,7 @@ impl Simulated {
                 dma_stop_delay: Duration::from_millis(100),
                 symbols: vec![],
                 faults: vec![],
+                failing_call: None,
                 steps: vec![],
                 violations: vec![],
                 libraries: false,
@@ -326,6 +329,11 @@ impl Simulated {
         });
     }
 
+    /// Lets one call fail, whichever it is, after `index` others.
+    pub fn fail_call(&self, index: usize, code: i32) {
+        self.state().failing_call = Some((index, code));
+    }
+
     /// Ends all failures.
     pub fn heal(&self) {
         self.state().faults.clear();
@@ -356,7 +364,7 @@ impl Simulated {
 
     /// The calls since the last time, without those that only read.
     pub fn take_steps(&self) -> Vec<Step> {
-        let mut steps = std::mem::take(&mut self.state().steps);
+        let mut steps = self.take_all_steps();
         steps.retain(|step| {
             !matches!(
                 step.operation,
@@ -364,6 +372,10 @@ impl Simulated {
             )
         });
         steps
+    }
+
+    pub fn take_all_steps(&self) -> Vec<Step> {
+        std::mem::take(&mut self.state().steps)
     }
 
     /// How often an operation was called since the steps were last taken.
@@ -468,6 +480,12 @@ impl Simulated {
             channel,
             detail,
         });
+        if let Some((index, code)) = state.failing_call.take() {
+            if index == 0 {
+                return Err(fault(operation, library, code));
+            }
+            state.failing_call = Some((index - 1, code));
+        }
         let injected = state.faults.iter().find(|injected| {
             injected.operation == operation
                 && (injected.channel.is_none() || injected.channel == channel)

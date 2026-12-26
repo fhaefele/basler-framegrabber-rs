@@ -110,6 +110,8 @@ mod error;
 mod events;
 mod memory;
 pub mod parameter;
+#[cfg(test)]
+mod steps;
 mod stream;
 
 pub use board::{Board, Camera};

@@ -1507,45 +1507,6 @@ mod tests {
         sim.assert_released();
     }
 
-    #[test]
-    fn a_stop_undoes_a_start_that_failed_at_any_step() {
-        for (operation, library) in [
-            (Operation::AllocateBuffers, Library::Fglib5),
-            (Operation::StartDma, Library::Fglib5),
-            (Operation::StartCamera, Library::SisoGenicam),
-        ] {
-            let (sim, board) = board();
-            sim.fail(operation, None, -2040);
-            let channel = Some(1);
-            assert_eq!(
-                board.start(1, BUFFERS),
-                Err(Error::Driver {
-                    channel,
-                    fault: fault(operation, library, -2040),
-                })
-            );
-            for channel in [0, 1] {
-                assert_eq!(
-                    board.try_image(channel).map(drop),
-                    Err(Error::NotAcquiring { channel })
-                );
-            }
-            sim.heal();
-            sim.take_steps();
-            board.stop(1).unwrap();
-            // A camera that refused the start may send all the same.
-            let undone: &[_] = match operation {
-                Operation::AllocateBuffers => &[],
-                Operation::StartDma => &["stop DMA 1"],
-                _ => &["stop the camera 1", "stop DMA 1"],
-            };
-            assert_eq!(summary(&sim.take_steps()), undone);
-            board.start(1, BUFFERS).unwrap();
-            board.close().unwrap();
-            sim.assert_released();
-        }
-    }
-
     /// Only the steps that concern the memory of images.
     fn memory_steps(sim: &Simulated) -> Vec<String> {
         let mut steps = summary(&sim.take_steps());
