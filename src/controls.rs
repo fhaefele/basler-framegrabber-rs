@@ -88,11 +88,12 @@ impl Board {
         // Remember what to undo before the write, because a failed write may still
         // have an effect.
         control.triggers |= activates;
-        let applied = self.store(channel, parameter, value)?;
+        let applied = self.store(channel, parameter, value);
         if is_trigger {
-            control.triggers = activates;
+            // After an error the generator may run, even if this was a stop.
+            control.triggers = activates || applied.is_err();
         }
-        Ok(applied)
+        applied
     }
 
     /// The range that a numeric setting accepts at the moment.
@@ -796,6 +797,39 @@ mod tests {
             register,
             sim.code(Symbol::TriggerState(TriggerState::SyncStop))
         );
+    }
+
+    #[test]
+    fn a_failed_trigger_stop_is_repeated_at_release() {
+        let stop = "write a parameter 2: TriggerState TriggerState(SyncStop)";
+        for keeps_running in [false, true] {
+            let (sim, board) = board();
+            let active = sim.code(Symbol::TriggerState(TriggerState::Active));
+            stick(&sim, "TriggerState", Raw::Word(active));
+            let still_running = Error::Readback {
+                channel: 2,
+                parameter: "TriggerState",
+                requested: Value::Text("SyncStop".into()),
+                actual: Value::Text("Active".into()),
+                tolerance: None,
+            };
+            // This board never activated the generator itself.
+            assert_eq!(
+                board.write(2, TRIGGER_STATE, TriggerState::SyncStop),
+                Err(still_running.clone())
+            );
+            if !keeps_running {
+                sim.state().stuck.clear();
+            }
+            sim.take_steps();
+            let closed = board.close();
+            assert!(summary(&sim.take_steps()).iter().any(|step| step == stop));
+            let expected = Error::Cleanup {
+                cause: None,
+                failures: vec![still_running],
+            };
+            assert_eq!(closed, if keeps_running { Err(expected) } else { Ok(()) });
+        }
     }
 
     #[test]
