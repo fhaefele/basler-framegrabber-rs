@@ -115,10 +115,14 @@ impl LinkErrors {
 impl Board {
     /// Reads all counters that the camera has for errors on its side of the CoaXPress link.
     ///
-    /// The [counters](crate::Counter) of the board cannot see what goes wrong on the way to
-    /// the camera, which is also the way of the triggers. These may. Which ones exist depends
-    /// on the camera, and one without any gives an empty list. The vendor's description of a
-    /// camera names them, but does not explain which event each one counts.
+    /// The board counts errors only in what it receives, with
+    /// [`ErrorsCorrected`](crate::Counter::ErrorsCorrected),
+    /// [`ErrorsUncorrected`](crate::Counter::ErrorsUncorrected) and
+    /// [`CrcErrors`](crate::Counter::CrcErrors). A trigger that is lost on its way to the camera
+    /// shows in [`TriggerAcksMissing`](crate::Counter::TriggerAcksMissing), but not what went
+    /// wrong. These counters of the camera may show more. Which ones exist depends on the camera,
+    /// and one without any gives an empty list. The vendor's description of a camera names them,
+    /// but does not explain which event each one counts.
     ///
     /// Read them twice and use [`LinkErrors::since`]. A rise means something only over a time
     /// in which images were transferred: on one camera that missed triggers, a counter rose by
