@@ -1756,6 +1756,28 @@ mod tests {
     }
 
     #[test]
+    fn a_start_checks_the_board_before_its_last_setting_too() {
+        let (sim, board) = board_that_cannot_stop();
+        sim.take_steps();
+        std::thread::scope(|scope| {
+            let mut hold = sim.hold(Operation::WriteParameter);
+            let start = scope.spawn(|| board.start(1, BUFFERS + 1));
+            hold.reached();
+            for _ in 1..5 {
+                let next = sim.hold(Operation::WriteParameter);
+                drop(std::mem::replace(&mut hold, next));
+                hold.reached();
+            }
+            // During the fifth write. Only that of `FG_TIMEOUT` is left.
+            board.stop(0).unwrap_err();
+            drop(hold);
+            assert_eq!(start.join().unwrap(), Err(unusable()));
+        });
+        assert_eq!(sim.count_steps(Operation::WriteParameter), 5);
+        board.close().unwrap_err();
+    }
+
+    #[test]
     fn a_failed_stop_returns_when_nothing_starts_or_is_freed_any_more() {
         for (held, started) in [
             (Operation::FreeBuffers, Err(unusable())),
