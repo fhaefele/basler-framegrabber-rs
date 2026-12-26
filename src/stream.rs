@@ -39,15 +39,15 @@ enum Phase {
 
 #[derive(Clone, Copy, Debug)]
 enum Dma {
-    /// Also after a failed start or stop.
-    MayRun,
+    /// Also after a failed start or stop. `started` tells whether the start succeeded.
+    MayRun { started: bool },
     /// The driver has accepted the stop at this time or before it.
     Stopped(Instant),
 }
 
 impl Stream {
     fn may_run(&self) -> bool {
-        matches!(self.dma, Dma::MayRun)
+        matches!(self.dma, Dma::MayRun { .. })
     }
 }
 
@@ -90,7 +90,9 @@ pub struct Frame {
 #[must_use]
 pub enum Wait<'a> {
     Image(Image<'a>),
-    /// The deadline passed. The channel still runs.
+    /// The deadline passed. As far as this crate knows, the channel still runs, but the
+    /// driver does not tell if a transfer ended by itself. Images that stay away show it,
+    /// and so can the next [`Board::stop`].
     TimedOut,
     /// [`Board::stop`] was called for this channel after its last start, whether it
     /// succeeded or not.
@@ -321,13 +323,14 @@ impl Board {
             start: control.starts,
             borrowed: 0,
             unreported: vec![],
-            dma: Dma::MayRun,
+            dma: Dma::MayRun { started: false },
         });
         // The grabber must listen before the camera sends, or it may start in the
         // middle of an image.
         self.driver
             .start_dma(self.grabber(), dma, &stream.buffers)
             .map_err(|fault| fault.on(dma))?;
+        stream.dma = Dma::MayRun { started: true };
         control.camera_running = true;
         self.driver
             .start_camera(&channel.handle)
@@ -435,6 +438,10 @@ impl Board {
     /// the same number of the same size, and otherwise frees them first. The rest are freed
     /// by [`Board::close`].
     ///
+    /// If the driver answers that DMA was not running any more, it had ended by itself. This
+    /// is returned once as [`Error::Driver`] with the vendor's code -3010, and the channel
+    /// is stopped and can start again.
+    ///
     /// If DMA does not stop, the driver may still write into the buffers. The error then
     /// contains [`Error::BoardUnusable`], no buffer of the board is freed any more, and
     /// only the end of the process gives the board back.
@@ -467,12 +474,13 @@ impl Board {
         };
         stream.phase = Phase::Stopped;
         failures.append(&mut stream.unreported);
-        if stream.may_run() {
+        if let Dma::MayRun { started } = stream.dma {
             match self.driver.stop_dma(self.grabber(), dma, &stream.buffers) {
                 Ok(()) => stream.dma = Dma::Stopped(Instant::now()),
-                // It ended by itself or never started.
                 Err(fault) if fault.code == TRANSFER_NOT_ACTIVE => {
                     stream.dma = Dma::Stopped(Instant::now());
+                    // After a start it ended by itself, so images may be missing.
+                    failures.extend(started.then(|| fault.on(dma)));
                 }
                 Err(fault) => {
                     let cause = fault.on(dma);
@@ -1468,12 +1476,24 @@ mod tests {
     }
 
     #[test]
-    fn dma_that_ended_by_itself_counts_as_stopped() {
+    fn dma_that_ended_by_itself_is_stopped_but_reported() {
+        let ended = on_channel(Operation::StopDma, Library::Fglib5, -3010);
+        let failed = Err(Error::Cleanup {
+            cause: None,
+            failures: vec![ended],
+        });
         let (sim, board) = running_board();
         sim.end_dma(1);
+        assert_eq!(board.stop(1), failed);
         board.stop(1).unwrap();
+        board.start(1, BUFFERS).unwrap();
         board.close().unwrap();
         sim.assert_released();
+
+        let (sim, board) = running_board();
+        sim.end_dma(1);
+        assert_eq!(board.close(), failed);
+        assert_eq!(sim.allocated(), 0);
     }
 
     #[test]
