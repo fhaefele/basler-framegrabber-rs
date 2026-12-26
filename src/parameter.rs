@@ -8,6 +8,14 @@ use crate::error::Value;
 use std::{fmt, marker::PhantomData};
 
 /// A setting with values of type `T`.
+///
+/// Only the constants in this module exist. In particular there is none for `FG_TIMEOUT`,
+/// which can hang the machine, and no way to make one:
+///
+/// ```compile_fail,E0624
+/// use basler_framegrabber::parameter::Parameter;
+/// let timeout: Parameter<u32> = Parameter::new("FG_TIMEOUT", todo!());
+/// ```
 pub struct Parameter<T, A = ReadWrite> {
     pub(crate) spec: Spec,
     marker: PhantomData<fn() -> (T, A)>,
@@ -601,6 +609,11 @@ impl Generator {
     /// The generator that belongs to a DMA channel.
     pub fn of_channel(channel: u32) -> Option<Self> {
         Self::ALL.get(usize::try_from(channel).ok()?).copied()
+    }
+
+    /// The DMA channel that this generator belongs to.
+    pub const fn channel(self) -> u32 {
+        self as u32
     }
 }
 impl fmt::Display for Generator {

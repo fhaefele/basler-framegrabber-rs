@@ -85,14 +85,19 @@ impl Board {
         let active = Symbol::TriggerState(TriggerState::Active);
         let activates =
             is_trigger && value.encode(&*self.driver) == Raw::Word(self.driver.code(active));
+        if activates || !is_trigger {
+            // Stopping a generator is allowed on every board.
+            self.driver.ownership().usable()?;
+        }
         // Remember what to undo before the write, because a failed write may still
         // have an effect.
         control.triggers |= activates;
-        let applied = self.store(channel, parameter, value)?;
+        let applied = self.store(channel, parameter, value);
         if is_trigger {
-            control.triggers = activates;
+            // After an error the generator may run, even if this was a stop.
+            control.triggers = activates || applied.is_err();
         }
-        Ok(applied)
+        applied
     }
 
     /// The range that a numeric setting accepts at the moment.
@@ -114,9 +119,13 @@ impl Board {
         if increment < T::ZERO {
             return Err(unexpected(&step));
         }
+        let (lowest, highest) = (bound(&min)?, bound(&max)?);
+        if lowest > highest {
+            return Err(unexpected(&max));
+        }
         Ok(Limits {
-            min: bound(&min)?,
-            max: bound(&max)?,
+            min: lowest,
+            max: highest,
             increment: Some(increment).filter(|step| *step > T::ZERO),
         })
     }
@@ -373,6 +382,7 @@ fn unexpected<T: Codec>(channel: &Channel, spec: &Spec, raw: &Raw, driver: &dyn 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::FloatLimits;
     use crate::driver::simulated::{Simulated, camera, fault, summary};
     use crate::parameter::*;
     use crate::{Library, Operation};
@@ -799,6 +809,39 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_trigger_stop_is_repeated_at_release() {
+        let stop = "write a parameter 2: TriggerState TriggerState(SyncStop)";
+        for keeps_running in [false, true] {
+            let (sim, board) = board();
+            let active = sim.code(Symbol::TriggerState(TriggerState::Active));
+            stick(&sim, "TriggerState", Raw::Word(active));
+            let still_running = Error::Readback {
+                channel: 2,
+                parameter: "TriggerState",
+                requested: Value::Text("SyncStop".into()),
+                actual: Value::Text("Active".into()),
+                tolerance: None,
+            };
+            // This board never activated the generator itself.
+            assert_eq!(
+                board.write(2, TRIGGER_STATE, TriggerState::SyncStop),
+                Err(still_running.clone())
+            );
+            if !keeps_running {
+                sim.state().stuck.clear();
+            }
+            sim.take_steps();
+            let closed = board.close();
+            assert!(summary(&sim.take_steps()).iter().any(|step| step == stop));
+            let expected = Error::Cleanup {
+                cause: None,
+                failures: vec![still_running],
+            };
+            assert_eq!(closed, if keeps_running { Err(expected) } else { Ok(()) });
+        }
+    }
+
+    #[test]
     fn an_output_whose_write_or_readback_failed_is_still_grounded() {
         for failing in [Operation::WriteParameter, Operation::ReadParameter] {
             let (sim, board) = board();
@@ -972,6 +1015,24 @@ mod tests {
                 min: 0.03,
                 max: 1500.5,
                 increment: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_minimum_above_the_maximum_is_an_error() {
+        let (sim, board) = board();
+        sim.state().float_limits = FloatLimits {
+            min: 36.,
+            max: 0.,
+            step: 0.5,
+        };
+        assert_eq!(
+            board.limits(2, GAIN),
+            Err(Error::UnexpectedValue {
+                channel: 2,
+                parameter: "Gain",
+                value: Value::Float(0.),
             })
         );
     }

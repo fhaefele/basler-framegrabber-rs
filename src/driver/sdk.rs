@@ -12,6 +12,8 @@ use std::ptr::{null, null_mut};
 const BOARD: u32 = 0;
 const ALL_PORTS: u32 = 0b1111;
 const SCAN_TIMEOUT_MS: i32 = 3000;
+const _: () = assert!(NO_TIMEOUT as u32 == sdk::FG_TIMEOUT_INFINITE);
+const _: () = assert!(TRANSFER_NOT_ACTIVE == sdk::FG_TRANSFER_NOT_ACTIVE);
 
 static OWNERSHIP: Ownership = Ownership::new();
 static EVENTS: EventCounts = EventCounts::new();
@@ -555,8 +557,13 @@ impl Driver for Sdk {
         // SAFETY: The text belongs to the camera's cache and is copied before the next
         // call for this camera, because the board uses each camera from one thread at a
         // time.
-        unsafe { copy(value) }
-            .ok_or_else(|| unusable(Operation::ReadParameter, Library::SisoGenicam, "no text"))
+        let text = unsafe { copy(value) };
+        // Every request adds a text to this cache, so it would grow for as long as the
+        // process runs.
+        // SAFETY: The handle is live, and the only text in use was copied.
+        let code = unsafe { sdk::Sgc_clearStringCache(camera.raw()) };
+        camera_call(Operation::ReadParameter, code)?;
+        text.ok_or_else(|| unusable(Operation::ReadParameter, Library::SisoGenicam, "no text"))
     }
 
     fn set_enumeration(&self, camera: &CameraHandle, name: &str, value: &str) -> Call<()> {
@@ -694,6 +701,37 @@ impl Driver for Sdk {
         Ok(value)
     }
 
+    fn disable_timeout(&self, grabber: &Grabber, channel: u32) -> Call<()> {
+        let seconds = NO_TIMEOUT;
+        // SAFETY: The handle is live, and the vendor defines this parameter as an int.
+        let code = unsafe {
+            sdk::Fg_setParameterWithType(
+                grabber.raw(),
+                sdk::FG_TIMEOUT as i32,
+                (&raw const seconds).cast(),
+                channel,
+                sdk::FG_PARAM_TYPE_INT32_T,
+            )
+        };
+        grabber_call(Operation::WriteParameter, code)
+    }
+
+    fn timeout(&self, grabber: &Grabber, channel: u32) -> Call<i32> {
+        let mut seconds = 0i32;
+        // SAFETY: The handle is live, and the vendor defines this parameter as an int.
+        let code = unsafe {
+            sdk::Fg_getParameterWithType(
+                grabber.raw(),
+                sdk::FG_TIMEOUT as i32,
+                (&raw mut seconds).cast(),
+                channel,
+                sdk::FG_PARAM_TYPE_INT32_T,
+            )
+        };
+        grabber_call(Operation::ReadParameter, code)?;
+        Ok(seconds)
+    }
+
     fn allocate_buffers(&self, grabber: &Grabber, bytes: usize, count: u32) -> Call<Buffers> {
         // SAFETY: The handle is live.
         let buffers = unsafe { sdk::Fg_AllocMemEx(grabber.raw(), bytes, count.into()) };
@@ -745,24 +783,20 @@ impl Driver for Sdk {
         u64::try_from(value).map_err(|_| index_or_fault(Operation::ReadStatus, value))
     }
 
-    fn take_image(
-        &self,
-        grabber: &Grabber,
-        channel: u32,
-        buffers: &Buffers,
-        timeout: u32,
-    ) -> Call<i64> {
-        // SAFETY: The handles are live.
+    fn take_image(&self, grabber: &Grabber, channel: u32, buffers: &Buffers) -> Call<i64> {
+        // SAFETY: The handles are live. A limit of 0 seconds makes the call return at once.
         let index = unsafe {
             sdk::Fg_getImageEx(
                 grabber.raw(),
                 sdk::SEL_NEXT_IMAGE as i32,
                 0,
                 channel,
-                timeout,
+                0,
                 buffers.raw(),
             )
         };
+        // Also keeps a wrong index out of `return_buffer`, where a negative one would
+        // return every buffer at once.
         if index > 0 {
             Ok(index)
         } else {

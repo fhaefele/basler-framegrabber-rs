@@ -4,6 +4,7 @@ use crate::driver::{
 use crate::error::{Error, Result};
 use crate::parameter::{self, FrontOutput, TriggerState};
 use crate::stream::Stream;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -24,8 +25,8 @@ pub struct Camera {
 
 /// One connected camera with its DMA channel.
 ///
-/// Take `control` before `stream`. Only `stream` is held while an image is copied, so
-/// that a trigger can be switched meanwhile.
+/// Take `control` before `stream`. Only `stream` is held while an image is taken, so that
+/// a trigger can be switched meanwhile, and none while images are read or waited for.
 pub(crate) struct Channel {
     pub camera: Camera,
     pub handle: CameraHandle,
@@ -41,6 +42,11 @@ pub(crate) struct Channel {
 pub(crate) struct Control {
     /// The trigger system may be running.
     pub triggers: bool,
+    /// The camera may be sending images. Independent of the buffers, because a camera
+    /// that lost its link never confirms a stop.
+    pub camera_running: bool,
+    /// How often acquisition was started.
+    pub starts: u64,
     /// The event for missing camera responses while the driver may still have its
     /// callback, or 0. Tells what to remove, not whether counting works.
     pub registered_event: u64,
@@ -54,13 +60,17 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The only board of this process.
 ///
-/// Dropping a board releases it but hides failures. Use [`Board::close`] to see them.
+/// Use [`Board::close`] to release it and to see what failed. Dropping it does the same,
+/// but can only print failures to standard error. In both cases the next [`Board::open`]
+/// returns them again.
 pub struct Board {
     pub(crate) driver: Arc<dyn Driver>,
     libraries: bool,
     grabber: Option<Grabber>,
     camera_control: Option<CameraControl>,
     channels: Vec<Channel>,
+    /// The release was tried, whether it succeeded or not.
+    released: bool,
     /// Whether this board wrote front output 0 and 1. The board has one register for
     /// each, which every channel reaches, so this lock is held while one is written and
     /// read back. It is never held together with a lock of a channel.
@@ -77,6 +87,9 @@ impl Board {
     /// several seconds.
     ///
     /// `expected` is the serial number of the board. Another board is refused.
+    ///
+    /// A process can open the board only once, also if opening fails, because a second
+    /// opening crashed inside the vendor's library. To try again, start a new process.
     pub fn open(expected: Option<&str>, required: &[String]) -> Result<Self> {
         Self::open_with(driver::installed()?, expected, required)
     }
@@ -93,15 +106,14 @@ impl Board {
         {
             return Err(Error::InvalidSelection);
         }
-        if !driver.ownership().take() {
-            return Err(Error::BoardInUse);
-        }
+        driver.ownership().take()?;
         let mut board = Self {
             driver,
             libraries: false,
             grabber: None,
             camera_control: None,
             channels: vec![],
+            released: false,
             front_outputs: Mutex::default(),
             serial: String::new(),
             model: String::new(),
@@ -199,12 +211,29 @@ impl Board {
     /// Stops triggers and acquisition, sets outputs that were used to ground and gives
     /// the board back. All steps are tried, and the error names each that failed.
     ///
+    /// If DMA did not stop or buffers could not be freed, now or in an earlier
+    /// [`Board::stop`], the board stays open with all its memory, because the driver may
+    /// still write into it. End the process then.
+    ///
     /// The vendor library leaves threads running in the process.
     pub fn close(mut self) -> Result<()> {
         Error::from_failures(self.release())
     }
 
+    /// Does nothing the second time.
     fn release(&mut self) -> Vec<Error> {
+        if std::mem::replace(&mut self.released, true) {
+            return vec![];
+        }
+        let failures = self.release_all();
+        match Error::from_failures(failures.clone()) {
+            Ok(()) => self.driver.ownership().close(),
+            Err(error) => self.driver.ownership().condemn(error),
+        }
+        failures
+    }
+
+    fn release_all(&mut self) -> Vec<Error> {
         let mut failures = vec![];
         // Any channel can use the generator of any other. Stop all of them before the
         // first channel loses its buffers.
@@ -225,8 +254,17 @@ impl Board {
             }
         }
         for channel in &self.channels {
-            failures.extend(self.stop_channel(channel));
+            // SAFETY: Images borrow the board, which is borrowed exclusively here. A count
+            // of held images can only come from forgotten ones, which nothing reads.
+            failures.extend(unsafe { self.stop_channel(channel, &mut lock(&channel.control)) });
             failures.extend(self.disable_missed_events(channel));
+        }
+        self.add_unusable(&mut failures);
+        let allocated = |channel: &Channel| lock(&channel.stream).is_some();
+        if self.driver.ownership().usable().is_err() || self.channels.iter().any(allocated) {
+            // The vendor's release frees all buffers without knowing whether DMA has
+            // stopped. The handles have no destructor, so nothing is released.
+            return failures;
         }
         for Channel { camera, handle, .. } in self.channels.drain(..) {
             let disconnected = self.driver.disconnect_camera(&handle);
@@ -237,9 +275,8 @@ impl Board {
             unsafe { self.driver.free_camera_control(control) };
         }
         if let Some(grabber) = self.grabber.take() {
-            // SAFETY: Camera control and all channels are gone, and no image is being
-            // read, because `self` is borrowed exclusively. If DMA could not be stopped
-            // before, the vendor states that this call stops it.
+            // SAFETY: Camera control and all channels are gone, DMA has stopped and all
+            // buffers are free.
             let freed = unsafe { self.driver.free_grabber(grabber) };
             failures.extend(freed.err().map(Error::from));
         }
@@ -253,8 +290,13 @@ impl Board {
 
 impl Drop for Board {
     fn drop(&mut self) {
-        self.release();
-        self.driver.ownership().give_back();
+        if let Err(error) = Error::from_failures(self.release()) {
+            // `eprintln` would panic without a standard error.
+            let _ = writeln!(
+                std::io::stderr(),
+                "basler-framegrabber: a dropped board was not released: {error}"
+            );
+        }
     }
 }
 
@@ -308,6 +350,9 @@ fn identify_cameras(
         let handle = driver.camera(control, index)?;
         // First, because it tells in later errors which camera failed.
         let dma = driver.camera_index(&handle, CameraIndex::Channel)?;
+        if dma >= CHANNELS {
+            return Err(Error::AmbiguousCameras);
+        }
         let text = |text| {
             let text = driver.camera_text(&handle, text);
             text.map_err(|fault| fault.on(dma))
@@ -323,8 +368,7 @@ fn identify_cameras(
         let conflict = cameras.iter().any(|(other, _)| {
             other.serial == camera.serial || other.dma == camera.dma || other.port == camera.port
         });
-        if conflict || camera.serial.is_empty() || camera.dma >= CHANNELS || camera.port >= CHANNELS
-        {
+        if conflict || camera.serial.is_empty() || camera.port >= CHANNELS {
             return Err(Error::AmbiguousCameras);
         }
         cameras.push((camera, handle));
@@ -397,13 +441,52 @@ mod tests {
     }
 
     #[test]
-    fn a_second_board_is_refused_until_the_first_is_closed() {
+    fn a_process_opens_the_board_only_once() {
         let sim = Simulated::new(pair());
         let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+        sim.take_steps();
         assert_eq!(open_error(&sim, &[]), Error::BoardInUse);
         board.close().unwrap();
-        Board::open_with(sim.clone(), None, &[]).unwrap();
+        assert!(!sim.take_steps().is_empty());
+        assert_eq!(open_error(&sim, &[]), Error::BoardClosed);
+        assert_eq!(sim.take_steps(), []);
         sim.assert_released();
+
+        let sim = Simulated::new(pair());
+        assert!(matches!(
+            open_error(&sim, &["cam-z"]),
+            Error::MissingCameras { .. }
+        ));
+        sim.take_steps();
+        assert_eq!(open_error(&sim, &[]), Error::BoardClosed);
+        assert_eq!(sim.take_steps(), []);
+    }
+
+    #[test]
+    fn failures_of_a_dropped_board_are_reported_by_the_next_open() {
+        for dropped in [false, true] {
+            let sim = Simulated::new(pair());
+            let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+            sim.fail(Operation::DisconnectCamera, 0, -1015);
+            let failed = Error::Cleanup {
+                cause: None,
+                failures: vec![Error::Driver {
+                    channel: Some(0),
+                    fault: fault(Operation::DisconnectCamera, Library::SisoGenicam, -1015),
+                }],
+            };
+            if dropped {
+                drop(board);
+            } else {
+                assert_eq!(board.close(), Err(failed.clone()));
+            }
+            assert_eq!(
+                open_error(&sim, &[]),
+                Error::BoardUnusable {
+                    cause: Box::new(failed)
+                }
+            );
+        }
     }
 
     #[test]
@@ -544,6 +627,14 @@ mod tests {
                 sim.assert_released();
             }
         }
+    }
+
+    #[test]
+    fn an_impossible_channel_is_not_named_by_a_later_error() {
+        let sim = Simulated::new(vec![camera("cam-x", 4, 0)]);
+        sim.fail_parameter(Operation::IdentifyCamera, 4, "Serial", -77);
+        assert_eq!(open_error(&sim, &[]), Error::AmbiguousCameras);
+        sim.assert_released();
     }
 
     #[test]

@@ -10,14 +10,15 @@
 //! the front outputs, which belong to the whole board, have their own.
 
 use crate::Counter;
-use crate::error::Fault;
+use crate::error::{Error, Fault};
 use crate::parameter::{
     AreaTriggerMode, BitAlignment, BufferFormat, FrontOutput, LinkFormat, LinkTriggerSource,
     OverflowEvents, StatisticsSource, TriggerState,
 };
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[cfg(feature = "sdk")]
 mod sdk;
@@ -25,6 +26,14 @@ mod sdk;
 pub(crate) mod simulated;
 
 pub type Call<T> = Result<T, Fault>;
+
+/// The vendor's value of `FG_TIMEOUT` for a transfer that waits forever for an image.
+///
+/// With any other value the kernel driver 5.6.0 can hang the whole machine: a timer that
+/// runs in a hard interrupt takes a lock that the interrupted processor may hold.
+pub const NO_TIMEOUT: i32 = 2_147_483_646;
+/// The vendor's code for a stop of DMA that does not run.
+pub const TRANSFER_NOT_ACTIVE: i32 = -3010;
 
 /// The driver for the installed SDK.
 #[cfg(feature = "sdk")]
@@ -55,9 +64,9 @@ macro_rules! handles {
         // - The text cache of a camera, whose pointers the next call may invalidate, is
         //   used and copied under the same lock.
         // - The registers of the front outputs change only under `front_outputs`.
-        // - DMA, the state of its ring and the memory of the images are used only under
-        //   the channel's `stream` lock. The driver writes only to buffers that were not
-        //   taken.
+        // - DMA and the state of its ring are used only under the channel's `stream` lock.
+        // - The memory of a taken image is only read, by any thread. The driver writes to
+        //   it only after it was returned, and it is freed only when no image is held.
         // - Applet registers, counters and the clock are read without a lock. A read
         //   controls nothing, and returns the value from before or after a write that
         //   happens at the same time.
@@ -177,7 +186,7 @@ pub struct FloatLimits {
 /// Safe methods borrow the handles they use. Methods that end the life of a handle
 /// are unsafe, because the types do not record which handles depend on it.
 pub trait Driver: Send + Sync {
-    /// Whether this process has a board open. Belongs to the library, not to a board.
+    /// What this process did with the board. Belongs to the library, not to a board.
     fn ownership(&self) -> &Ownership;
     /// Counts written by the driver's event thread, which may run until the end of the
     /// process.
@@ -245,6 +254,11 @@ pub trait Driver: Send + Sync {
     /// Ticks per second of the clock behind [`ImageField::Ticks`].
     fn clock_frequency(&self, grabber: &Grabber, channel: u32) -> Call<u64>;
 
+    /// Writes [`NO_TIMEOUT`]. There is no method for another value on purpose.
+    fn disable_timeout(&self, grabber: &Grabber, channel: u32) -> Call<()>;
+    /// Seconds without an image after which the driver would end a transfer.
+    fn timeout(&self, grabber: &Grabber, channel: u32) -> Call<i32>;
+
     fn allocate_buffers(&self, grabber: &Grabber, bytes: usize, count: u32) -> Call<Buffers>;
     /// # Safety
     /// After success the buffers may not be used again, and nothing may still read an
@@ -260,15 +274,8 @@ pub trait Driver: Send + Sync {
         buffers: &Buffers,
         status: Status,
     ) -> Call<u64>;
-    /// Takes the oldest waiting image out of the ring. Waits for one up to `timeout`
-    /// seconds.
-    fn take_image(
-        &self,
-        grabber: &Grabber,
-        channel: u32,
-        buffers: &Buffers,
-        timeout: u32,
-    ) -> Call<i64>;
+    /// Takes the oldest waiting image out of the ring. Fails at once if none waits.
+    fn take_image(&self, grabber: &Grabber, channel: u32, buffers: &Buffers) -> Call<i64>;
     fn image_field(
         &self,
         grabber: &Grabber,
@@ -286,7 +293,7 @@ pub trait Driver: Send + Sync {
         buffers: &Buffers,
         index: i64,
     ) -> Call<NonNull<u8>>;
-    /// Gives the buffer of a taken image back to the driver.
+    /// Gives the buffer of one taken image back to the driver.
     ///
     /// # Safety
     /// Nothing may read the image afterwards.
@@ -307,23 +314,74 @@ pub trait Driver: Send + Sync {
     fn disable_event(&self, grabber: &Grabber, mask: u64) -> Call<()>;
 }
 
-/// The vendor library serves one owner per process.
+/// What this process did with the board.
+///
+/// The vendor's library serves one owner at a time. A second opening in one process
+/// crashed inside its camera part on a board, so there is no way back to [`Use::Never`].
 #[derive(Debug)]
-pub struct Ownership(AtomicBool);
+pub struct Ownership(Mutex<Use>);
+
+#[derive(Debug)]
+enum Use {
+    #[cfg_attr(not(any(feature = "sdk", test)), allow(dead_code))]
+    Never,
+    Open,
+    Closed,
+    /// Something that needs the end of the process failed.
+    Unusable(Error),
+}
 
 impl Ownership {
     #[cfg(any(feature = "sdk", test))]
     const fn new() -> Self {
-        Self(AtomicBool::new(false))
+        Self(Mutex::new(Use::Never))
     }
 
-    /// False if there is an owner already.
-    pub fn take(&self) -> bool {
-        !self.0.swap(true, Ordering::AcqRel)
+    fn state(&self) -> MutexGuard<'_, Use> {
+        // Every change is one assignment.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn give_back(&self) {
-        self.0.store(false, Ordering::Release);
+    /// Fails unless this is the first owner in this process.
+    pub fn take(&self) -> crate::Result<()> {
+        let mut state = self.state();
+        match &*state {
+            Use::Never => {
+                *state = Use::Open;
+                Ok(())
+            }
+            Use::Open => Err(Error::BoardInUse),
+            Use::Closed => Err(Error::BoardClosed),
+            Use::Unusable(cause) => Err(unusable_board(cause)),
+        }
+    }
+
+    pub fn usable(&self) -> crate::Result<()> {
+        match &*self.state() {
+            Use::Unusable(cause) => Err(unusable_board(cause)),
+            Use::Never | Use::Open | Use::Closed => Ok(()),
+        }
+    }
+
+    /// Makes the board unusable until the process ends. The first cause stays.
+    pub fn condemn(&self, cause: Error) {
+        let mut state = self.state();
+        if !matches!(*state, Use::Unusable(_)) {
+            *state = Use::Unusable(cause);
+        }
+    }
+
+    pub fn close(&self) {
+        let mut state = self.state();
+        if matches!(*state, Use::Open) {
+            *state = Use::Closed;
+        }
+    }
+}
+
+fn unusable_board(cause: &Error) -> Error {
+    Error::BoardUnusable {
+        cause: Box::new(cause.clone()),
     }
 }
 

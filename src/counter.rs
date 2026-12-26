@@ -20,6 +20,10 @@ use std::fmt;
 pub enum Counter {
     /// Pulses of the source selected by
     /// [`TRIGGER_OUT_STATISTICS_SOURCE`](crate::parameter::TRIGGER_OUT_STATISTICS_SOURCE).
+    ///
+    /// On a board that had sent pulses before, opening it raised the count by two. Later
+    /// steps up to the start of the generator, and closing, added none. Take the first
+    /// reading after acquisition has started and before the generator runs.
     PulsesOut,
     /// Pulses at the trigger input.
     PulsesIn,
