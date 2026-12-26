@@ -115,9 +115,13 @@ impl Board {
         if increment < T::ZERO {
             return Err(unexpected(&step));
         }
+        let (lowest, highest) = (bound(&min)?, bound(&max)?);
+        if lowest > highest {
+            return Err(unexpected(&max));
+        }
         Ok(Limits {
-            min: bound(&min)?,
-            max: bound(&max)?,
+            min: lowest,
+            max: highest,
             increment: Some(increment).filter(|step| *step > T::ZERO),
         })
     }
@@ -374,6 +378,7 @@ fn unexpected<T: Codec>(channel: &Channel, spec: &Spec, raw: &Raw, driver: &dyn 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::FloatLimits;
     use crate::driver::simulated::{Simulated, camera, fault, summary};
     use crate::parameter::*;
     use crate::{Library, Operation};
@@ -1006,6 +1011,24 @@ mod tests {
                 min: 0.03,
                 max: 1500.5,
                 increment: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_minimum_above_the_maximum_is_an_error() {
+        let (sim, board) = board();
+        sim.state().float_limits = FloatLimits {
+            min: 36.,
+            max: 0.,
+            step: 0.5,
+        };
+        assert_eq!(
+            board.limits(2, GAIN),
+            Err(Error::UnexpectedValue {
+                channel: 2,
+                parameter: "Gain",
+                value: Value::Float(0.),
             })
         );
     }
