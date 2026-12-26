@@ -714,7 +714,12 @@ impl<'a> Copier<'a> {
                 let result = image.copy_to(&mut pixels);
                 let took = begin.elapsed();
                 let copied = result.map(|()| Copied {
-                    complete: outer_rows_match(&image, &pixels),
+                    complete: outer_rows_match(
+                        image.format(),
+                        image.width() as usize,
+                        image.raw(),
+                        &pixels,
+                    ),
                     image,
                     took,
                 });
@@ -740,19 +745,17 @@ impl<'a> Copier<'a> {
     }
 }
 
-/// Compares the first and the last row of a copy with the image. All rows would take about as
-/// long as copying.
-fn outer_rows_match(image: &Image, copy: &[u8]) -> bool {
-    let row = image.width() as usize * image.format().bytes();
-    let last = image.frame().bytes - row;
-    [0, last].into_iter().all(|start| {
+/// Whether the first and the last row of `copy` have the pixels that the board wrote as `raw`.
+/// Comparing all rows would take about as long as copying.
+pub fn outer_rows_match(format: PixelFormat, width: usize, raw: &[u8], copy: &[u8]) -> bool {
+    let row = width * format.bytes();
+    [0, raw.len() - row].into_iter().all(|start| {
         let row = start..start + row;
-        same_pixels(image.format(), &image.raw()[row.clone()], &copy[row])
+        same_pixels(format, &raw[row.clone()], &copy[row])
     })
 }
 
-/// Whether `copy` has the pixels that the board wrote as `raw`.
-pub fn same_pixels(format: PixelFormat, raw: &[u8], copy: &[u8]) -> bool {
+fn same_pixels(format: PixelFormat, raw: &[u8], copy: &[u8]) -> bool {
     let bits = match format {
         PixelFormat::Mono8 => return raw == copy,
         PixelFormat::Mono10 => 10,

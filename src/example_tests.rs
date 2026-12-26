@@ -13,7 +13,7 @@ use std::time::Duration;
 mod capture;
 
 use capture::shared::{Outcome, Setup};
-use capture::{Rig, Times, even_move, longest, same_pixels};
+use capture::{Rig, Times, even_move, longest, outer_rows_match};
 
 const WIDTH: usize = 64;
 const HEIGHT: usize = 4;
@@ -165,10 +165,16 @@ fn a_copy_with_other_pixels_is_noticed() {
         // The second pixel is 0 in both.
         let raw = [raw.to_le_bytes(), [0; 2]].concat();
         let copy = [copy.to_ne_bytes(), [0; 2]].concat();
-        same_pixels(format, &raw, &copy)
+        outer_rows_match(format, 2, &raw, &copy)
     };
-    assert!(same_pixels(Mono8, &[1, 2], &[1, 2]));
-    assert!(!same_pixels(Mono8, &[1, 2], &[1, 0]));
+    // Three rows of two pixels.
+    let image = [1, 2, 3, 4, 5, 6];
+    assert!(outer_rows_match(Mono8, 2, &image, &image));
+    for wrong in [0, 1, 4, 5] {
+        let mut copy = image;
+        copy[wrong] = 0;
+        assert!(!outer_rows_match(Mono8, 2, &image, &copy), "pixel {wrong}");
+    }
     // The largest value but one of each format.
     for (format, raw, copy) in [(Mono10, 0xff80, 0x3fe), (Mono12, 0xffe0, 0xffe)] {
         assert!(same(format, raw, copy), "{format}");
