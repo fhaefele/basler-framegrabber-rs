@@ -19,9 +19,9 @@
 //! killed, it stays on until it is changed or the camera loses its power.
 mod shared;
 
+use basler_framegrabber::Board;
 use basler_framegrabber::parameter::*;
-use basler_framegrabber::{Board, Image};
-use shared::{Outcome, Pair, Setup, test_board};
+use shared::{Outcome, Pair, Pixels, Setup, moving_pattern, test_board};
 
 const USAGE: &str = "arguments: SERIAL_1 SERIAL_2 WIDTH HEIGHT fixed|moving";
 const FORMATS: [PixelFormat; 3] = [PixelFormat::Mono8, PixelFormat::Mono10, PixelFormat::Mono12];
@@ -91,14 +91,14 @@ fn fixed(pair: &Pair) -> Outcome<()> {
         for pattern in ["Black", "White", "Testimage1"] {
             start(pair, format, pattern)?;
             for channel in pair.channels {
-                let [first, second] = [Pixels::next(pair, channel)?, Pixels::next(pair, channel)?];
-                first.print(channel, pattern);
+                let [first, second] = [next_pixels(pair, channel)?, next_pixels(pair, channel)?];
+                print(&first, channel, format, pattern);
                 let checked = match pattern {
-                    "Black" => first.all(0),
-                    "White" => first.all(first.largest()),
-                    _ => first
-                        .gradient(pattern)
-                        .map(|gradient| println!("  {gradient:?}")),
+                    "Black" => all(&first, 0),
+                    "White" => all(&first, largest(format)),
+                    _ => {
+                        gradient(&first, format, pattern).map(|gradient| println!("  {gradient:?}"))
+                    }
                 };
                 checked.map_err(|error| format!("DMA {channel} {format} {pattern}: {error}"))?;
                 if first.values != second.values {
@@ -113,21 +113,18 @@ fn fixed(pair: &Pair) -> Outcome<()> {
 
 fn moving(pair: &Pair) -> Outcome<()> {
     for format in FORMATS {
-        let pattern = match format {
-            PixelFormat::Mono8 => "Testimage2",
-            PixelFormat::Mono10 | PixelFormat::Mono12 => "Testimage3",
-        };
+        let pattern = moving_pattern(format);
         start(pair, format, pattern)?;
         for channel in pair.channels {
             let fail = |text: String| format!("DMA {channel} {format} {pattern}: {text}");
             let held = pair.next(channel)?;
             let before = held.raw().to_vec();
             let first = Pixels::of(&held)?;
-            first.print(channel, pattern);
-            let gradient = first.gradient(pattern).map_err(fail)?;
-            println!("  {gradient:?}");
+            print(&first, channel, format, pattern);
+            let offset = gradient(&first, format, pattern).map_err(fail)?;
+            println!("  {offset:?}");
 
-            let mut previous = (held.frame().number, gradient);
+            let mut previous = (held.frame().number, offset);
             let mut moves = vec![];
             // Each of the other buffers is used several times.
             for _ in 0..3 * pair.buffers {
@@ -136,14 +133,14 @@ fn moving(pair: &Pair) -> Outcome<()> {
                 if image.raw() == before {
                     return Err(fail(format!("image {number} equals the held one")).into());
                 }
-                let gradient = Pixels::of(&image)?.gradient(pattern).map_err(fail)?;
+                let offset = gradient(&Pixels::of(&image)?, format, pattern).map_err(fail)?;
                 image.release()?;
-                let moved = gradient.moved_since(&previous.1).map_err(fail)?;
+                let moved = offset.moved_since(&previous.1).map_err(fail)?;
                 moves.push((number - previous.0, moved));
                 if moved == 0 {
                     return Err(fail(format!("image {number} equals the one before")).into());
                 }
-                previous = (number, gradient);
+                previous = (number, offset);
             }
             if held.raw() != before {
                 return Err(fail("the held image changed".into()).into());
@@ -163,98 +160,60 @@ fn moving(pair: &Pair) -> Outcome<()> {
     Ok(())
 }
 
-/// The pixels of one image as [`Image::copy_to`] writes them.
-struct Pixels {
-    width: usize,
-    format: PixelFormat,
-    values: Vec<u16>,
+fn next_pixels(pair: &Pair, channel: u32) -> Outcome<Pixels> {
+    let image = pair.next(channel)?;
+    let pixels = Pixels::of(&image)?;
+    image.release()?;
+    Ok(pixels)
 }
 
-impl Pixels {
-    fn next(pair: &Pair, channel: u32) -> Outcome<Self> {
-        let image = pair.next(channel)?;
-        let pixels = Self::of(&image)?;
-        image.release()?;
-        Ok(pixels)
-    }
+fn print(pixels: &Pixels, channel: u32, format: PixelFormat, pattern: &str) {
+    let Pixels { width, values } = pixels;
+    let column: Vec<_> = values.iter().step_by(*width).take(8).collect();
+    println!(
+        "DMA {channel} {format} {pattern}: first row {:?}, first column {column:?}, values {:?} to {:?}",
+        &values[..8.min(*width)],
+        values.iter().min(),
+        values.iter().max()
+    );
+}
 
-    fn of(image: &Image) -> Outcome<Self> {
-        let mut bytes = vec![0; image.frame().bytes];
-        image.copy_to(&mut bytes)?;
-        let values = match image.format() {
-            PixelFormat::Mono8 => bytes.into_iter().map(u16::from).collect(),
-            PixelFormat::Mono10 | PixelFormat::Mono12 => {
-                let pixels = bytes.as_chunks::<2>().0;
-                pixels.iter().map(|v| u16::from_ne_bytes(*v)).collect()
-            }
-        };
-        let pixels = Self {
-            width: image.width() as usize,
-            format: image.format(),
-            values,
-        };
-        if pixels.values.len() != pixels.width * image.height() as usize {
-            return Err(format!("the number of pixels does not fit the size: {image:?}").into());
-        }
-        Ok(pixels)
+fn largest(format: PixelFormat) -> u16 {
+    match format {
+        PixelFormat::Mono8 => 0xff,
+        PixelFormat::Mono10 => 0x3ff,
+        PixelFormat::Mono12 => 0xfff,
     }
+}
 
-    fn largest(&self) -> u16 {
-        match self.format {
-            PixelFormat::Mono8 => 0xff,
-            PixelFormat::Mono10 => 0x3ff,
-            PixelFormat::Mono12 => 0xfff,
-        }
+fn all(pixels: &Pixels, expected: u16) -> Result<(), String> {
+    match pixels.values.iter().position(|value| *value != expected) {
+        Some(wrong) => Err(format!("{}, expected {expected}", pixels.at(wrong))),
+        None => Ok(()),
     }
+}
 
-    fn print(&self, channel: u32, pattern: &str) {
-        let column: Vec<_> = self.values.iter().step_by(self.width).take(8).collect();
-        println!(
-            "DMA {channel} {} {pattern}: first row {:?}, first column {column:?}, values {:?} to {:?}",
-            self.format,
-            &self.values[..self.width.min(8)],
-            self.values.iter().min(),
-            self.values.iter().max()
-        );
+/// Derives the rule from the diagonals and compares each of them with it.
+fn gradient(pixels: &Pixels, format: PixelFormat, pattern: &str) -> Result<Gradient, String> {
+    let diagonals = pixels.diagonals()?;
+    let gradient = Gradient::derive(&diagonals)?;
+    let limit = u32::from(largest(format)) + 1;
+    // Only these two ranges are documented. In other formats the camera could send the
+    // values unchanged or scaled.
+    let in_range = match (format, pattern) {
+        (PixelFormat::Mono8, _) | (PixelFormat::Mono12, "Testimage3") => gradient.end == limit,
+        _ => gradient.end.is_power_of_two() && gradient.end <= limit,
+    };
+    if !in_range {
+        return Err(format!("unexpected range of values: {gradient:?}"));
     }
-
-    fn at(&self, index: usize) -> String {
-        let (column, row) = (index % self.width, index / self.width);
-        format!("column {column}, row {row}: {}", self.values[index])
-    }
-
-    fn all(&self, expected: u16) -> Result<(), String> {
-        match self.values.iter().position(|value| *value != expected) {
-            Some(wrong) => Err(format!("{}, expected {expected}", self.at(wrong))),
-            None => Ok(()),
+    for (diagonal, value) in diagonals.iter().enumerate() {
+        let expected = gradient.value(diagonal);
+        if *value != expected {
+            return Err(format!("diagonal {diagonal}: {value}, expected {expected}"));
         }
     }
-
-    /// Derives the rule from the first row and the last column, and compares every pixel
-    /// with it.
-    fn gradient(&self, pattern: &str) -> Result<Gradient, String> {
-        let last_column = self.values.iter().skip(self.width - 1).step_by(self.width);
-        let first_row = self.values[..self.width - 1].iter();
-        let diagonals: Vec<_> = first_row.chain(last_column).copied().collect();
-        let gradient = Gradient::derive(&diagonals)?;
-        let limit = u32::from(self.largest()) + 1;
-        // Only these two ranges are documented. In other formats the camera could send the
-        // values unchanged or scaled.
-        let in_range = match (self.format, pattern) {
-            (PixelFormat::Mono8, _) | (PixelFormat::Mono12, "Testimage3") => gradient.end == limit,
-            _ => gradient.end.is_power_of_two() && gradient.end <= limit,
-        };
-        if !in_range {
-            return Err(format!("unexpected range of values: {gradient:?}"));
-        }
-        for (index, value) in self.values.iter().enumerate() {
-            let expected = gradient.value(index % self.width + index / self.width);
-            if *value != expected {
-                return Err(format!("{}, expected {expected}", self.at(index)));
-            }
-        }
-        Ok(gradient)
-    }
+    Ok(gradient)
 }
 
 /// The value at column + row = `n` is `step * ((n + offset) / repeat)`, starting again at 0

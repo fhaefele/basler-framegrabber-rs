@@ -166,3 +166,67 @@ fn configure(board: &Board, channel: u32, generator: u32, setup: &Setup) -> Outc
     board.enable_missed_events(channel)?;
     Ok(())
 }
+
+/// The pixels of one image as [`Image::copy_to`] writes them.
+pub struct Pixels {
+    pub width: usize,
+    pub values: Vec<u16>,
+}
+
+impl Pixels {
+    pub fn of(image: &Image) -> Outcome<Self> {
+        let mut bytes = vec![0; image.frame().bytes];
+        image.copy_to(&mut bytes)?;
+        let values = match image.format() {
+            PixelFormat::Mono8 => bytes.into_iter().map(u16::from).collect(),
+            PixelFormat::Mono10 | PixelFormat::Mono12 => {
+                let pixels = bytes.as_chunks::<2>().0;
+                pixels.iter().map(|v| u16::from_ne_bytes(*v)).collect()
+            }
+        };
+        let pixels = Self {
+            width: image.width() as usize,
+            values,
+        };
+        if pixels.values.len() != pixels.width * image.height() as usize {
+            return Err(format!("the number of pixels does not fit the size: {image:?}").into());
+        }
+        Ok(pixels)
+    }
+
+    /// The values along the first row and then down the last column. In a diagonal gradient
+    /// they are all there is, because each pixel depends only on the sum of column and
+    /// row. Fails if one pixel does not, as in an image that is made up of two.
+    pub fn diagonals(&self) -> Result<Vec<u16>, String> {
+        let first_row = self.values[..self.width - 1].iter();
+        let last_column = self.values.iter().skip(self.width - 1).step_by(self.width);
+        let diagonals: Vec<_> = first_row.chain(last_column).copied().collect();
+        for (row, values) in self.values.chunks(self.width).enumerate() {
+            let expected = &diagonals[row..][..self.width];
+            // Comparing whole rows first is much faster.
+            if values != expected {
+                let differs = values.iter().zip(expected).position(|(a, b)| a != b);
+                let column = differs.unwrap_or_default();
+                return Err(format!(
+                    "{}, expected {} as on the rest of its diagonal",
+                    self.at(row * self.width + column),
+                    expected[column]
+                ));
+            }
+        }
+        Ok(diagonals)
+    }
+
+    pub fn at(&self, index: usize) -> String {
+        let (column, row) = (index % self.width, index / self.width);
+        format!("column {column}, row {row}: {}", self.values[index])
+    }
+}
+
+/// The test pattern of a diagonal gradient that moves left by one pixel with each image.
+pub fn moving_pattern(format: PixelFormat) -> &'static str {
+    match format {
+        PixelFormat::Mono8 => "Testimage2",
+        PixelFormat::Mono10 | PixelFormat::Mono12 => "Testimage3",
+    }
+}

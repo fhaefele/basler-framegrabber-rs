@@ -19,7 +19,7 @@ mod shared;
 
 use basler_framegrabber::parameter::*;
 use basler_framegrabber::{Board, Count, Counter, Error, Frame, Image, Wait};
-use shared::{Outcome, Pair, Setup, test_board};
+use shared::{Outcome, Pair, Pixels, Setup, moving_pattern, test_board};
 use std::cell::Cell;
 use std::ops::Deref;
 use std::thread::{ScopedJoinHandle, scope, sleep};
@@ -376,74 +376,167 @@ impl<'a> Rig<'a> {
         Ok(stopped)
     }
 
-    /// Stops the first channel while pulses and images arrive, and starts it again at once
-    /// with the same buffers. Nothing of the old images may show: neither in the numbers and
-    /// counts, nor in the pixels. The camera sends black and white images for that.
+    /// Stops the first channel while pulses and images arrive, and starts it again with the
+    /// same buffers. Nothing of the old images may show: neither in the numbers and counts,
+    /// nor in the pixels.
     fn restart_under_load(&self) -> Outcome<()> {
-        const ROUNDS: u32 = 20;
+        self.restart_with_another_pattern()?;
+        self.restart_at_once()
+    }
+
+    /// Black images must be followed by white ones, and the other way round. Changing the
+    /// pattern takes time, so these starts come late.
+    fn restart_with_another_pattern(&self) -> Outcome<()> {
+        const ROUNDS: u32 = 10;
         let [first, _] = self.channels;
         let patterns = ["Black", "White"];
-        // The first pixel of each pattern.
-        let mut expected: [Option<Vec<u8>>; 2] = [None, None];
+        let mut values = [None, None];
         let mut longest = Duration::ZERO;
-        let mut pattern = 0;
-        self.board.write(first, TEST_PATTERN, patterns[pattern])?;
+        self.board.write(first, TEST_PATTERN, patterns[0])?;
         self.board.start(first, self.buffers)?;
-        for round in 0..ROUNDS {
-            self.send_pulses(3)?;
-            // Each time at another moment of a transfer.
-            sleep(Duration::from_micros(700) * round);
-            self.board.stop(first)?;
-            let stopped = Instant::now();
-            // A start is refused while the generator runs.
-            self.generator(TriggerState::SyncStop)?;
-            // Changing the pattern takes time, so every second start comes without it.
-            if round % 2 == 0 {
-                pattern = 1 - pattern;
-                self.board.write(first, TEST_PATTERN, patterns[pattern])?;
-            }
-            let before = self.counted_pulses()?;
-            self.board.start(first, self.buffers)?;
-            longest = longest.max(stopped.elapsed());
-            if self.pulses_since(before)? != 0 {
-                return Err("a pulse came after the generator was stopped".into());
-            }
-
-            self.send_pulses(5)?;
-            self.generator(TriggerState::SyncStop)?;
-            let mut taken = 0;
-            while let Some(image) = self.rest(first)? {
-                taken += 1;
-                let (frame, raw) = (image.frame(), image.raw());
-                if (frame.number, frame.missing_before) != (taken, 0) {
-                    return Err(format!("round {round}: expected image {taken}: {image:?}").into());
-                }
-                let pixel = image.format().bytes();
-                let value = expected[pattern].get_or_insert_with(|| raw[..pixel].to_vec());
-                if let Some(wrong) = raw.chunks(pixel).position(|other| other != value) {
-                    let other = &raw[wrong * pixel..][..pixel];
+        for round in 1..=ROUNDS {
+            let pattern = (round % 2) as usize;
+            let change = || {
+                self.board
+                    .write(first, TEST_PATTERN, patterns[pattern])
+                    .map(drop)
+            };
+            let (paused, images) = self.restart_during_images(round, change)?;
+            longest = longest.max(paused);
+            for (number, diagonals) in (1..).zip(&images) {
+                let expected = *values[pattern].get_or_insert(diagonals[0]);
+                if let Some(wrong) = diagonals.iter().find(|value| **value != expected) {
+                    let pattern = patterns[pattern];
                     return Err(format!(
-                        "round {round}: pixel {wrong} of image {taken} is {other:?}, expected {value:?}"
+                        "restart {round}: a pixel of image {number} is {wrong}, expected {expected} for {pattern}"
                     )
                     .into());
                 }
-                image.release()?;
             }
-            let (lost, pulses) = (self.board.lost(first)?, self.pulses_since(before)?);
-            if taken + lost != pulses {
-                return Err(format!(
-                    "round {round}: {taken} images and {lost} lost for {pulses} pulses"
+        }
+        let [Some(black), Some(white)] = values else {
+            return Err("no image of one pattern".into());
+        };
+        if black >= white {
+            return Err(
+                format!("black images have the value {black} and white ones {white}").into(),
+            );
+        }
+        println!(
+            "DMA {first}: {ROUNDS} restarts with another pattern, black {black}, white {white}"
+        );
+        println!("measurement: DMA {first}: at most {longest:?} from the stop until started");
+        Ok(())
+    }
+
+    /// Starts again without a pause. A gradient that moves with each image tells old images
+    /// from new ones. That it moves on over a stop is not documented, so this is checked.
+    fn restart_at_once(&self) -> Outcome<()> {
+        const ROUNDS: u32 = 20;
+        let [first, _] = self.channels;
+        let format = self.board.read(first, PIXEL_FORMAT)?.known();
+        let pattern = moving_pattern(format.ok_or("unknown pixel format")?);
+        self.board.stop(first)?;
+        self.board.write(first, TEST_PATTERN, pattern)?;
+        self.board.start(first, self.buffers)?;
+        let mut longest = Duration::ZERO;
+        let mut before: Vec<Vec<u16>> = vec![];
+        let mut step = None;
+        // The first restart only gives the images to compare the next ones with.
+        for round in 0..=ROUNDS {
+            let (paused, images) = self.restart_during_images(round, || Ok(()))?;
+            longest = longest.max(paused);
+            let fail = |text: String| format!("restart {round}, {pattern}: {text}");
+            let moves = images.windows(2).map(|pair| moved(&pair[0], &pair[1]));
+            let moves: Vec<_> = moves.collect();
+            if moves.iter().all(|moved| *moved == Some(0)) {
+                return Err(fail(
+                    "the gradient does not move, so this test cannot show old images".into(),
                 )
                 .into());
             }
-        }
-        if expected[0] == expected[1] {
-            return Err(format!("both patterns look the same: {expected:?}").into());
+            if !before.is_empty() && images.iter().zip(&before).all(|(new, old)| new == old) {
+                return Err(fail(
+                    "all images are the same as after the start before. Either they are old, or the camera begins the pattern anew at each start, and then this test cannot show old images"
+                        .into(),
+                )
+                .into());
+            }
+            for (number, image) in (1..).zip(&images) {
+                if let Some(old) = before.iter().position(|old| old == image) {
+                    let old = old + 1;
+                    return Err(fail(format!(
+                        "image {number} equals image {old} from before the stop"
+                    ))
+                    .into());
+                }
+            }
+            // This also finds an old image that was still on its way when the channel stopped.
+            step = step.or(moves[0]);
+            if step.is_none() || moves.iter().any(|moved| *moved != step) {
+                return Err(fail(format!(
+                    "the gradient must move equally far from each image to the next, but moved by {moves:?} pixels"
+                ))
+                .into());
+            }
+            before = images;
         }
         println!(
-            "DMA {first}: {ROUNDS} restarts under load, at most {longest:?} after the stop, first pixels {expected:?}"
+            "DMA {first}: {ROUNDS} restarts at once, {pattern} moved by {} pixels per image and never showed an old image",
+            step.unwrap_or_default()
         );
+        println!("measurement: DMA {first}: at most {longest:?} from the stop until started");
         Ok(())
+    }
+
+    /// Stops the first channel while pulses and images arrive, and starts it again after
+    /// `pause`. Returns the time from the end of the stop until the end of the start, and
+    /// the [diagonals](Pixels::diagonals) of the first images after it.
+    fn restart_during_images(
+        &self,
+        round: u32,
+        pause: impl FnOnce() -> basler_framegrabber::Result<()>,
+    ) -> Outcome<(Duration, Vec<Vec<u16>>)> {
+        let [first, _] = self.channels;
+        self.send_pulses(3)?;
+        // Each time at another moment of a transfer.
+        sleep(Duration::from_micros(700) * round);
+        self.board.stop(first)?;
+        let stopped = Instant::now();
+        // A start is refused while the generator runs.
+        self.generator(TriggerState::SyncStop)?;
+        pause()?;
+        let before = self.counted_pulses()?;
+        self.board.start(first, self.buffers)?;
+        let paused = stopped.elapsed();
+        if self.pulses_since(before)? != 0 {
+            return Err("a pulse came after the generator was stopped".into());
+        }
+
+        self.send_pulses(5)?;
+        self.generator(TriggerState::SyncStop)?;
+        let mut images = vec![];
+        while let Some(image) = self.rest(first)? {
+            let number = images.len() as u64 + 1;
+            let frame = image.frame();
+            if (frame.number, frame.missing_before) != (number, 0) {
+                return Err(format!("restart {round}: expected image {number}: {image:?}").into());
+            }
+            let diagonals = Pixels::of(&image)?.diagonals();
+            images.push(diagonals.map_err(|error| {
+                format!("restart {round}: image {number} is not a whole one: {error}")
+            })?);
+            image.release()?;
+        }
+        let (taken, lost) = (images.len() as u64, self.board.lost(first)?);
+        let pulses = self.pulses_since(before)?;
+        if taken + lost != pulses || taken < 2 {
+            return Err(format!(
+                "restart {round}: {taken} images and {lost} lost for {pulses} pulses"
+            )
+            .into());
+        }
+        Ok((paused, images))
     }
 
     /// Starts the first channel again right after a stop, with the same buffers and then
@@ -509,6 +602,12 @@ fn report_delays(channel: u32, delays: &[f64], copies: &[Duration]) {
         copies[slowest],
         copies.iter().max()
     );
+}
+
+/// By how many pixels a gradient has moved to the left, given the values along its diagonals.
+/// `None` if it is another one.
+fn moved(before: &[u16], after: &[u16]) -> Option<usize> {
+    (0..after.len()).find(|moved| after[..after.len() - moved] == before[*moved..])
 }
 
 /// Every image must have been transferred after the one before, and all of them in about the
