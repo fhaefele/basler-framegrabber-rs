@@ -891,28 +891,42 @@ mod tests {
 
     #[test]
     fn pixels_are_copied_in_the_format_of_the_camera() {
-        let (sim, board) = board();
-        board.write(1, PIXEL_FORMAT, PixelFormat::Mono12).unwrap();
-        board.start(1, BUFFERS).unwrap();
-        let values: [u16; 8] = [0, 1, 0x123, 0xabc, 0xfff, 5, 6, 7];
-        let packed: Vec<u8> = values.iter().flat_map(|v| (v << 4).to_le_bytes()).collect();
-        sim.deliver(1, &packed);
-        let image = image(&board, 1);
-        assert_eq!(image.format(), PixelFormat::Mono12);
-        assert_eq!((image.width(), image.height()), (4, 2));
-        assert_eq!(image.raw(), packed);
-        let mut out = [0; 16];
-        image.copy_to(&mut out).unwrap();
-        let copied = out.as_chunks::<2>().0;
-        assert!(copied.iter().map(|v| u16::from_ne_bytes(*v)).eq(values));
-        assert_eq!(
-            image.copy_to(&mut [0; 17]),
-            Err(Error::DestinationSize {
-                channel: 1,
-                expected: 16,
-                actual: 17,
-            })
-        );
+        for (format, values, shift) in [
+            (PixelFormat::Mono8, [0, 1, 0x12, 0xab, 0xff, 5, 6, 7], 0),
+            (PixelFormat::Mono10, [0, 1, 0x123, 0x2bc, 0x3ff, 5, 6, 7], 6),
+            (PixelFormat::Mono12, [0, 1, 0x123, 0xabc, 0xfff, 5, 6, 7], 4),
+        ] {
+            let bytes = |value: u16, bytes: [u8; 2]| match format {
+                PixelFormat::Mono8 => vec![value as u8],
+                _ => bytes.to_vec(),
+            };
+            let packed = values.map(|v: u16| bytes(v, (v << shift).to_le_bytes()));
+            let (packed, pixels) = (
+                packed.concat(),
+                values.map(|v| bytes(v, v.to_ne_bytes())).concat(),
+            );
+            let (sim, board) = board();
+            board.write(1, PIXEL_FORMAT, format).unwrap();
+            board.start(1, BUFFERS).unwrap();
+            sim.deliver(1, &packed);
+            let image = image(&board, 1);
+            assert_eq!(image.format(), format);
+            assert_eq!((image.width(), image.height()), (4, 2));
+            assert_eq!(image.raw(), packed);
+            let mut out = vec![0xee; packed.len()];
+            image.copy_to(&mut out).unwrap();
+            assert_eq!(out, pixels);
+            for wrong in [0, packed.len() - 1, packed.len() + 1] {
+                assert_eq!(
+                    image.copy_to(&mut vec![0; wrong]),
+                    Err(Error::DestinationSize {
+                        channel: 1,
+                        expected: packed.len(),
+                        actual: wrong,
+                    })
+                );
+            }
+        }
     }
 
     mod example {
@@ -981,6 +995,9 @@ mod tests {
 
     #[test]
     fn a_wait_ends_at_its_deadline_without_a_busy_loop() {
+        // Short enough for 200 images per second, and long enough to leave the processor idle.
+        let sensible = Duration::from_micros(100)..=Duration::from_millis(1);
+        assert!(sensible.contains(&POLL_INTERVAL));
         let (sim, board) = running_board();
         let polls = || sim.count_steps(Operation::ReadStatus);
         let (before, begin) = (polls(), Instant::now());
@@ -1170,24 +1187,30 @@ mod tests {
 
     #[test]
     fn a_start_configures_dma_and_starts_the_camera_last() {
-        let (sim, board) = board();
-        board.write(1, PIXEL_FORMAT, PixelFormat::Mono12).unwrap();
-        sim.take_steps();
-        board.start(1, BUFFERS).unwrap();
-        assert_eq!(
-            summary(&sim.take_steps()),
-            [
-                "write a parameter 1: BufferFormat BufferFormat(Gray16)",
-                "write a parameter 1: LinkFormat LinkFormat(LinkFormat(Mono12))",
-                "write a parameter 1: BitAlignment BitAlignment(Left)",
-                "write a parameter 1: BufferWidth 4",
-                "write a parameter 1: BufferHeight 2",
-                "write a parameter 1: FG_TIMEOUT",
-                "allocate DMA buffers",
-                "start DMA 1",
-                "start the camera 1",
-            ]
-        );
+        for (format, dma) in [
+            (PixelFormat::Mono8, "Gray8"),
+            (PixelFormat::Mono10, "Gray16"),
+            (PixelFormat::Mono12, "Gray16"),
+        ] {
+            let (sim, board) = board();
+            board.write(1, PIXEL_FORMAT, format).unwrap();
+            sim.take_steps();
+            board.start(1, BUFFERS).unwrap();
+            assert_eq!(
+                summary(&sim.take_steps()),
+                [
+                    &*format!("write a parameter 1: BufferFormat BufferFormat({dma})"),
+                    &*format!("write a parameter 1: LinkFormat LinkFormat(LinkFormat({format:?}))"),
+                    "write a parameter 1: BitAlignment BitAlignment(Left)",
+                    "write a parameter 1: BufferWidth 4",
+                    "write a parameter 1: BufferHeight 2",
+                    "write a parameter 1: FG_TIMEOUT",
+                    "allocate DMA buffers",
+                    "start DMA 1",
+                    "start the camera 1",
+                ]
+            );
+        }
     }
 
     #[test]
@@ -1436,7 +1459,15 @@ mod tests {
                 );
             }
             sim.heal();
+            sim.take_steps();
             board.stop(1).unwrap();
+            // A camera that refused the start may send all the same.
+            let undone: &[_] = match operation {
+                Operation::AllocateBuffers => &[],
+                Operation::StartDma => &["stop DMA 1"],
+                _ => &["stop the camera 1", "stop DMA 1"],
+            };
+            assert_eq!(summary(&sim.take_steps()), undone);
             board.start(1, BUFFERS).unwrap();
             board.close().unwrap();
             sim.assert_released();
@@ -1807,6 +1838,18 @@ mod tests {
             ),
             (
                 Metadata {
+                    bytes: Some(9),
+                    ..correct()
+                },
+                Error::TransferSize {
+                    channel: 1,
+                    number: 2,
+                    expected: 8,
+                    actual: 9,
+                },
+            ),
+            (
+                Metadata {
                     ticks: Some(0),
                     ..correct()
                 },
@@ -1909,6 +1952,15 @@ mod tests {
             board.close().unwrap();
             sim.assert_released();
         }
+        // The count of lost images is read after the image was taken, or a loss in between
+        // would be left out.
+        let (sim, board) = running_board();
+        sim.deliver(1, &IMAGE);
+        sim.fail(Operation::TakeImage, 1, -2030);
+        let before = sim.count_steps(Operation::ReadStatus);
+        board.try_image(1).unwrap_err();
+        assert_eq!(sim.count_steps(Operation::ReadStatus), before + 1);
+
         for field in ["Number", "Bytes", "Ticks"] {
             let (sim, board) = running_board();
             sim.deliver(1, &IMAGE);

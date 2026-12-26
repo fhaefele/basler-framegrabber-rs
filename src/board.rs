@@ -543,6 +543,31 @@ mod tests {
     }
 
     #[test]
+    fn failures_of_a_dropped_board_are_printed() {
+        const CHILD: &str = "BASLER_FRAMEGRABBER_TEST_DROP";
+        if std::env::var_os(CHILD).is_some() {
+            let sim = Simulated::new(pair());
+            let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+            sim.fail(Operation::DisconnectCamera, 0, -1015);
+            drop(board);
+            return;
+        }
+        // Only another process shows what goes to its standard error.
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("board::tests::failures_of_a_dropped_board_are_printed")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let printed = String::from_utf8(child.stderr).unwrap();
+        assert!(child.status.success(), "{printed}");
+        assert!(
+            printed.contains("could not disconnect the camera (siso_genicam -1015"),
+            "{printed}"
+        );
+    }
+
+    #[test]
     fn a_late_camera_is_found_by_the_second_scan() {
         let sim = Simulated::new(pair());
         sim.state().blind_scans = 1;
