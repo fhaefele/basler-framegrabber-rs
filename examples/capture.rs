@@ -195,7 +195,7 @@ impl<'a> Rig<'a> {
     /// What else was counted, for the reader of an error. A missed event is a pulse that the
     /// camera did not answer, so without one the image was probably lost later. After a
     /// restart it can also stem from a pulse that came while the channel was stopped.
-    /// Missing acknowledgements prove nothing, because they also rise when no image is missing.
+    /// Missing acknowledgements prove nothing, because the image can come all the same.
     /// Only the channel that sends the pulses has meaningful events.
     fn hints(&self, channel: u32, since: &Readings) -> Outcome<String> {
         let now = Readings::of(self, channel)?;

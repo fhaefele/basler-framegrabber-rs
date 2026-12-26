@@ -44,8 +44,10 @@ pub enum Counter {
     /// the next [`Frame::number`](crate::Frame::number) without a gap, so the numbers of two
     /// cameras no longer belong to the same pulses.
     ///
-    /// This count alone does not tell that an image is missing, because it also rose when
-    /// none was. Compare the number of images with `PulsesOut`, and see
+    /// This count alone does not tell that an image is missing. With two packets per pulse it
+    /// also rose when none was. With one, as [`Board::open`](crate::Board::open) sets it, 8
+    /// acknowledgements and 8 images were missing in 54,004 pulses of one trial. Compare the
+    /// number of images with `PulsesOut`, and see
     /// [`Board::missed_events`](crate::Board::missed_events).
     TriggerAcksMissing,
     /// Triggers that the board did not send, because it was still sending the packet of the
