@@ -3,7 +3,8 @@ use crate::driver::{Applet, ImageField, NO_TIMEOUT, Status, Symbol, TRANSFER_NOT
 use crate::error::{Error, Result, Value};
 use crate::memory::{Layout, Memory};
 use crate::parameter::{
-    self, BitAlignment, BufferFormat, LinkFormat, PixelFormat, Reading, TriggerState,
+    self, BitAlignment, BufferFormat, LinkFormat, Parameter, PixelFormat, Reading, Setting,
+    TriggerState,
 };
 use std::fmt;
 use std::mem::ManuallyDrop;
@@ -387,12 +388,23 @@ impl Board {
             PixelFormat::Mono8 => BufferFormat::Gray8,
             PixelFormat::Mono10 | PixelFormat::Mono12 => BufferFormat::Gray16,
         };
-        self.store(channel, buffer::FORMAT, format)?;
-        self.store(channel, buffer::PIXEL_FORMAT, LinkFormat(layout.format))?;
-        self.store(channel, buffer::BIT_ALIGNMENT, BitAlignment::Left)?;
-        self.store(channel, buffer::WIDTH, layout.width)?;
-        self.store(channel, buffer::HEIGHT, layout.height)?;
-        Ok(())
+        self.configure(channel, buffer::FORMAT, format)?;
+        self.configure(channel, buffer::PIXEL_FORMAT, LinkFormat(layout.format))?;
+        self.configure(channel, buffer::BIT_ALIGNMENT, BitAlignment::Left)?;
+        self.configure(channel, buffer::WIDTH, layout.width)?;
+        self.configure(channel, buffer::HEIGHT, layout.height)
+    }
+
+    /// Writes a setting during a start, unless another channel has made the board unusable
+    /// while the start waited.
+    fn configure<T: Setting>(
+        &self,
+        channel: &Channel,
+        parameter: Parameter<T>,
+        value: T,
+    ) -> Result<()> {
+        self.driver.ownership().usable()?;
+        self.store(channel, parameter, value).map(drop)
     }
 
     /// Makes sure that the driver waits forever for the next image.
@@ -400,6 +412,7 @@ impl Board {
         let dma = channel.camera.dma;
         let parameter = "FG_TIMEOUT";
         let requested = Value::Int(NO_TIMEOUT.into());
+        self.driver.ownership().usable()?;
         self.driver
             .disable_timeout(self.grabber(), dma)
             .map_err(|fault| Error::Rejected {
@@ -1694,9 +1707,11 @@ mod tests {
 
     #[test]
     fn a_start_ends_before_the_next_step_if_another_channel_fails_to_stop() {
-        for (held, last) in [
-            (Operation::StopCamera, None),
-            (Operation::AllocateBuffers, Some("allocate DMA buffers")),
+        for (held, writes, last) in [
+            (Operation::StopCamera, 0, None),
+            // Only the write that was in progress.
+            (Operation::WriteParameter, 1, None),
+            (Operation::AllocateBuffers, 0, Some("allocate DMA buffers")),
         ] {
             let (sim, board) = board_that_cannot_stop();
             if held == Operation::StopCamera {
@@ -1714,6 +1729,7 @@ mod tests {
                 drop(hold);
                 assert_eq!(start.join().unwrap(), Err(unusable()));
             });
+            assert_eq!(sim.count_steps(Operation::WriteParameter), writes, "{held}");
             assert_eq!(memory_steps(&sim), Vec::from_iter(last));
             assert_eq!(sim.allocated(), 2);
             board.close().unwrap_err();
