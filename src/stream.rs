@@ -789,7 +789,7 @@ mod tests {
         std::thread::scope(|scope| {
             let waiting = scope.spawn(|| board.wait_image(1, late()));
             // The waiting thread has looked at least once.
-            sim.await_step(Operation::ReadStatus);
+            sim.await_steps(Operation::ReadStatus, 1);
             sim.deliver(1, &IMAGE);
             let Ok(Wait::Image(image)) = waiting.join().unwrap() else {
                 panic!("the image must be returned");
@@ -828,9 +828,7 @@ mod tests {
         std::thread::scope(|scope| {
             let stopped = [(); 2].map(|()| scope.spawn(|| board.wait_image(1, late())));
             let other = scope.spawn(|| board.wait_image(0, late()));
-            while sim.count_steps(Operation::ReadStatus) < 30 {
-                std::thread::yield_now();
-            }
+            sim.await_steps(Operation::ReadStatus, 30);
             board.stop(1).unwrap();
             for wait in stopped {
                 assert!(matches!(wait.join().unwrap(), Ok(Wait::Stopped)));
@@ -850,7 +848,7 @@ mod tests {
         sim.state().camera_stop_delay = Duration::from_millis(300);
         std::thread::scope(|scope| {
             let waiting = scope.spawn(|| (board.wait_image(1, late()), Instant::now()));
-            sim.await_step(Operation::ReadStatus);
+            sim.await_steps(Operation::ReadStatus, 1);
             board.stop(1).unwrap();
             let stopped = Instant::now();
             let (wait, ended) = waiting.join().unwrap();
@@ -865,7 +863,7 @@ mod tests {
         std::thread::scope(|scope| {
             let channel = board.channel(1).unwrap();
             let waiting = scope.spawn(|| board.wait_image(1, late()));
-            sim.await_step(Operation::ReadStatus);
+            sim.await_steps(Operation::ReadStatus, 1);
             // As if it had slept through a stop and the next start.
             let mut slot = lock(&channel.stream);
             let stream = slot.as_mut().unwrap();
@@ -924,9 +922,7 @@ mod tests {
         std::thread::scope(|scope| {
             let looks = sim.count_steps(Operation::ReadStatus);
             let waiting = scope.spawn(|| board.wait_image(1, late()));
-            while sim.count_steps(Operation::ReadStatus) == looks {
-                std::thread::yield_now();
-            }
+            sim.await_steps(Operation::ReadStatus, looks + 1);
             board.stop(1).unwrap_err();
             assert!(matches!(waiting.join().unwrap(), Ok(Wait::Stopped)));
         });

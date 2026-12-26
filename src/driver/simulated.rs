@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::num::NonZero;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const GRABBER: usize = 1;
 const CONTROL: usize = 2;
@@ -321,9 +321,11 @@ impl Simulated {
         state.steps.iter().filter(same).count()
     }
 
-    /// Waits until another thread has called an operation.
-    pub fn await_step(&self, operation: Operation) {
-        while self.count_steps(operation) == 0 {
+    /// Waits until other threads have called an operation `count` times.
+    pub fn await_steps(&self, operation: Operation, count: usize) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while self.count_steps(operation) < count {
+            assert!(Instant::now() < limit, "too few calls to {operation}");
             std::thread::yield_now();
         }
     }
