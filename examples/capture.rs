@@ -3,7 +3,7 @@
 //!
 //! Arguments: `SERIAL_1 SERIAL_2 WIDTH HEIGHT FORMAT EXPOSURE_US RATE_HZ IMAGES`
 //!
-//! Lines that begin with `measurement` are printed for a reader and never end the test.
+//! What is marked as `measurement` is printed for a reader and never ends the test.
 //! Nothing says yet which values would be wrong.
 //!
 //! All settings come from the arguments and stay in effect afterwards, but nothing is
@@ -71,10 +71,32 @@ struct Rig<'a> {
     pair: Pair<'a>,
     /// Images taken since the start.
     taken: [Cell<u64>; 2],
-    /// Pulses before the first image.
-    baseline: u32,
-    /// Trigger packets without an acknowledgement before the first image.
-    unanswered: [Count; 2],
+    /// Of each channel, before the first image.
+    start: [Readings; 2],
+}
+
+/// Counts at one moment. Only their differences mean something.
+struct Readings {
+    pulses: u32,
+    missing_acks: Count,
+    missed_events: u64,
+}
+
+impl Readings {
+    fn of(pair: &Pair, channel: u32) -> Outcome<Self> {
+        Ok(Self {
+            pulses: counted_pulses(pair)?,
+            missing_acks: pair.board.counter(channel, Counter::TriggerAcksMissing)?,
+            missed_events: pair.board.missed_events(channel)?,
+        })
+    }
+}
+
+fn counted_pulses(pair: &Pair) -> Outcome<u32> {
+    match pair.board.counter(pair.channels[0], Counter::PulsesOut)? {
+        Count::Valid(pulses) => Ok(pulses),
+        Count::Overflowed => Err("the pulse counter overflowed".into()),
+    }
 }
 
 fn main() -> Outcome<()> {
@@ -83,20 +105,17 @@ fn main() -> Outcome<()> {
 }
 
 fn run(board: &Board, settings: &Settings) -> Outcome<()> {
-    let mut rig = Rig {
-        pair: Pair::new(board, &settings.setup)?,
+    let pair = Pair::new(board, &settings.setup)?;
+    println!("{} buffers per channel", pair.buffers);
+    for channel in pair.channels {
+        board.start(channel, pair.buffers)?;
+    }
+    let [first, second] = pair.channels;
+    let rig = Rig {
+        start: [Readings::of(&pair, first)?, Readings::of(&pair, second)?],
+        pair,
         taken: Default::default(),
-        baseline: 0,
-        unanswered: [Count::Valid(0); 2],
     };
-    println!("{} buffers per channel", rig.buffers);
-    for channel in rig.channels {
-        board.start(channel, rig.buffers)?;
-    }
-    rig.baseline = rig.counted_pulses()?;
-    for (index, channel) in rig.channels.into_iter().enumerate() {
-        rig.unanswered[index] = board.counter(channel, Counter::TriggerAcksMissing)?;
-    }
 
     rig.wait_without_images()?;
     rig.capture(settings.images)?;
@@ -116,27 +135,15 @@ impl<'a> Deref for Rig<'a> {
 }
 
 impl<'a> Rig<'a> {
-    fn counted_pulses(&self) -> Outcome<u32> {
-        match self.board.counter(self.channels[0], Counter::PulsesOut)? {
-            Count::Valid(pulses) => Ok(pulses),
-            Count::Overflowed => Err("the pulse counter overflowed".into()),
-        }
-    }
-
     /// Since the counter had the value `before`.
     fn pulses_since(&self, before: u32) -> Outcome<u64> {
-        let pulses = self.counted_pulses()?.wrapping_sub(before) & 0xffff;
+        let pulses = counted_pulses(self)?.wrapping_sub(before) & 0xffff;
         Ok(pulses.into())
-    }
-
-    /// Since the start of both channels.
-    fn pulses(&self) -> Outcome<u64> {
-        self.pulses_since(self.baseline)
     }
 
     /// Lets the generator run until it has sent `count` pulses. It still runs then.
     fn send_pulses(&self, count: u64) -> Outcome<()> {
-        let before = self.counted_pulses()?;
+        let before = counted_pulses(self)?;
         let limit = Instant::now() + self.time_for(count);
         self.generator(TriggerState::Active)?;
         while self.pulses_since(before)? < count {
@@ -159,38 +166,46 @@ impl<'a> Rig<'a> {
 
     /// Every pulse since the start must have given an image, or a lost one.
     fn account(&self, channel: u32) -> Outcome<()> {
-        let (taken, lost) = (self.taken(channel).get(), self.board.lost(channel)?);
-        let pulses = self.pulses()?;
-        println!("DMA {channel}: {taken} images and {lost} lost for {pulses} pulses");
+        let images = self.taken(channel).get();
         println!(
-            "measurement: DMA {channel}: {} since the start",
-            self.unanswered(channel)?
+            "{}",
+            self.compare(channel, &self.start[self.index(channel)], images)?
         );
-        self.compare(channel, taken + lost, pulses)
+        Ok(())
     }
 
-    /// Names the trigger packets without an acknowledgement in the error, so that a trigger
-    /// that never reached the camera can be told from an image that was lost.
-    fn compare(&self, channel: u32, images: u64, pulses: u64) -> Outcome<()> {
-        if images == pulses {
-            return Ok(());
+    /// The same since another moment. `images` is the number of those taken since then.
+    /// Returns a line for the reader.
+    fn compare(&self, channel: u32, since: &Readings, images: u64) -> Outcome<String> {
+        let (lost, pulses) = (self.board.lost(channel)?, self.pulses_since(since.pulses)?);
+        let hints = self.hints(channel, since)?;
+        let line = format!(
+            "DMA {channel}: {images} images and {lost} lost for {pulses} pulses (measurement: {hints})"
+        );
+        if images + lost != pulses {
+            return Err(format!("images and pulses differ: {line}").into());
         }
-        Err(format!(
-            "DMA {channel}: {images} images, with the lost ones, for {pulses} pulses, and {} since the start. A camera that did not get a trigger packet sends no image for it",
-            self.unanswered(channel)?
-        )
-        .into())
+        Ok(line)
     }
 
-    fn unanswered(&self, channel: u32) -> Outcome<String> {
-        let before = self.unanswered[self.index(channel)];
-        let now = self.board.counter(channel, Counter::TriggerAcksMissing)?;
-        let (Count::Valid(before), Count::Valid(now)) = (before, now) else {
-            return Ok("an unknown number of missing acknowledgements".into());
+    /// What else was counted, for the reader of an error. A missed event is a pulse that the
+    /// camera did not answer, so without one the image was probably lost later. After a
+    /// restart it can also stem from a pulse that came while the channel was stopped.
+    /// Missing acknowledgements prove nothing, because they also rise when no image is missing.
+    /// Only the channel that sends the pulses has meaningful events.
+    fn hints(&self, channel: u32, since: &Readings) -> Outcome<String> {
+        let now = Readings::of(self, channel)?;
+        let acks = match (since.missing_acks, now.missing_acks) {
+            (Count::Valid(before), Count::Valid(now)) => now.saturating_sub(before).to_string(),
+            _ => "unknown".into(),
+        };
+        let events = if channel == self.channels[0] {
+            (now.missed_events - since.missed_events).to_string()
+        } else {
+            "not known for this channel".into()
         };
         Ok(format!(
-            "{} missing acknowledgements",
-            now.saturating_sub(before)
+            "missing acknowledgements {acks}, missed events {events}"
         ))
     }
 
@@ -295,10 +310,6 @@ impl<'a> Rig<'a> {
                 return Err(format!("DMA {channel}: lost images without an overflow").into());
             }
             check_times(channel, &ticks[index], frequency[index], self.rate)?;
-            println!(
-                "measurement: DMA {channel}: missed events {}",
-                self.board.missed_events(channel)?
-            );
         }
         Ok(())
     }
@@ -532,10 +543,10 @@ impl<'a> Rig<'a> {
         // A start is refused while the generator runs.
         self.generator(TriggerState::SyncStop)?;
         pause()?;
-        let before = self.counted_pulses()?;
+        let before = Readings::of(self, first)?;
         self.board.start(first, self.buffers)?;
         let paused = stopped.elapsed();
-        if self.pulses_since(before)? != 0 {
+        if self.pulses_since(before.pulses)? != 0 {
             return Err("a pulse came after the generator was stopped".into());
         }
 
@@ -554,12 +565,10 @@ impl<'a> Rig<'a> {
             })?);
             image.release()?;
         }
-        let (taken, lost) = (images.len() as u64, self.board.lost(first)?);
-        let pulses = self.pulses_since(before)?;
-        self.compare(first, taken + lost, pulses)
+        self.compare(first, &before, images.len() as u64)
             .map_err(|error| format!("restart {round}: {error}"))?;
-        if taken < 2 {
-            return Err(format!("restart {round}: only {taken} images").into());
+        if images.len() < 2 {
+            return Err(format!("restart {round}: only {} images", images.len()).into());
         }
         Ok((paused, images))
     }
@@ -583,7 +592,7 @@ impl<'a> Rig<'a> {
                 begin.elapsed()
             );
 
-            let before = self.counted_pulses()?;
+            let before = Readings::of(self, first)?;
             self.send_pulses(u64::from(buffers) + 3)?;
             self.end_pulses()?;
             let numbers: Vec<_> = self
@@ -591,10 +600,9 @@ impl<'a> Rig<'a> {
                 .iter()
                 .map(|frame| frame.number)
                 .collect();
-            let (lost, pulses) = (self.board.lost(first)?, self.pulses_since(before)?);
-            println!("DMA {first}: {pulses} pulses, images {numbers:?}, lost {lost}");
+            println!("DMA {first}: images {numbers:?}");
+            println!("{}", self.compare(first, &before, numbers.len() as u64)?);
             let complete = numbers.iter().copied().eq(1..=buffers.into());
-            self.compare(first, numbers.len() as u64 + lost, pulses)?;
             if !complete {
                 return Err(format!("expected the images 1 to {buffers} and the rest lost").into());
             }
