@@ -160,11 +160,12 @@ impl Board {
     ///
     /// # When to call this
     ///
-    /// Before the first pulse and after the last image. The channel may be started, and in
-    /// one trial both cameras answered then. Nobody has tried it while pulses are sent. Each
-    /// counter has to be selected in the camera first, so this sends several commands over the
-    /// link that also carries the triggers, and it is not known whether that can disturb them.
-    /// This call does not check whether a generator runs.
+    /// Before the first pulse and after the last image. On hardware it was only tried then,
+    /// with two cameras whose channels were started, and on an idle board. Nothing is proven
+    /// about a call while pulses are sent or images are transferred. Each counter has to be
+    /// selected in the camera first, so this sends several commands over the link that also
+    /// carries the triggers, and it is not known whether that can disturb triggers or images.
+    /// This call does not check whether a generator runs, nor does it keep one from starting.
     ///
     /// Settings of this camera, and a start or stop of its channel, wait until this call ends.
     /// The first call for a camera also reads its description, which takes longer.
@@ -174,7 +175,8 @@ impl Board {
     /// A counter that cannot be read has its error in [`LinkErrorCount::count`], and the
     /// others are still read. This call itself fails if the counters cannot be listed, or if
     /// the camera's selection could not be set back to what it was. The selection has no
-    /// effect on images.
+    /// effect on images. If the board becomes unusable meanwhile, no more counters are read,
+    /// but the selection is still set back.
     pub fn link_errors(&self, channel: u32) -> Result<LinkErrors> {
         let channel = self.channel(channel)?;
         let dma = channel.camera.dma;
@@ -194,18 +196,32 @@ impl Board {
             });
         }
         let selected = self.load(channel, SELECTOR)?;
-        let count = |name: &String| LinkErrorCount {
-            name: name.clone(),
-            count: self
-                .link_error_count(channel, name)
-                .map_err(|cause| Error::LinkErrorCount {
+        let (mut counts, mut unusable) = (vec![], None);
+        for name in names {
+            // Another channel may have made the board unusable meanwhile.
+            if let Err(error) = self.driver.ownership().usable() {
+                unusable = Some(error);
+                break;
+            }
+            let count = self.link_error_count(channel, name);
+            counts.push(LinkErrorCount {
+                name: name.clone(),
+                count: count.map_err(|cause| Error::LinkErrorCount {
                     channel: dma,
                     name: name.clone(),
                     cause: Box::new(cause),
                 }),
+            });
+        }
+        // On an unusable board too, because the camera outlives this process.
+        let restored = match counts.is_empty() {
+            true => Ok(()),
+            false => self.store(channel, SELECTOR, selected).map(drop),
         };
-        let counts = names.iter().map(count).collect();
-        self.store(channel, SELECTOR, selected)?;
+        match unusable {
+            Some(error) => return Err(error.with_failures(Vec::from_iter(restored.err()))),
+            None => restored?,
+        }
         Ok(LinkErrors {
             channel: dma,
             counts,
@@ -546,6 +562,60 @@ mod tests {
             sim.state().xml = list(names).into();
             let read = board.link_error_names(board.channel(1).unwrap());
             assert_eq!(read.unwrap(), names);
+        }
+    }
+
+    #[test]
+    fn a_board_that_becomes_unusable_ends_the_reading() {
+        for restored in [true, false] {
+            let (sim, board) = board();
+            board.start(0, 3).unwrap();
+            board.link_errors(1).unwrap();
+            sim.fail(Operation::StopDma, 0, -2042);
+            std::thread::scope(|scope| {
+                // The first counter is selected and not read yet.
+                let hold = sim.hold(Operation::ReadParameter);
+                let reading = scope.spawn(|| board.link_errors(1));
+                hold.reached();
+                board.stop(0).unwrap_err();
+                if !restored {
+                    sim.fail_parameter(
+                        Operation::WriteParameter,
+                        1,
+                        "CxpErrorCounterSelector",
+                        -1015,
+                    );
+                }
+                sim.take_steps();
+                drop(hold);
+                let error = reading.join().unwrap().unwrap_err();
+                let selects = |step: &crate::driver::simulated::Step, name| {
+                    step.detail.starts_with("CxpErrorCounterSelector ")
+                        && step.detail.contains(name)
+                };
+                let steps = sim.take_steps();
+                assert!(
+                    !steps.iter().any(|step| selects(step, "Second")),
+                    "{steps:?}"
+                );
+                assert!(steps.iter().any(|step| selects(step, "First")), "{steps:?}");
+                match (restored, &error) {
+                    (true, Error::BoardUnusable { .. }) => {}
+                    (
+                        false,
+                        Error::Cleanup {
+                            cause: Some(cause),
+                            failures,
+                        },
+                    ) => {
+                        assert!(matches!(**cause, Error::BoardUnusable { .. }), "{error}");
+                        assert!(matches!(failures[..], [Error::Rejected { .. }]), "{error}");
+                    }
+                    _ => panic!("{error}"),
+                }
+            });
+            assert_eq!(selected(&sim), Raw::Text("First".into()));
+            board.close().unwrap_err();
         }
     }
 
