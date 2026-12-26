@@ -125,7 +125,7 @@ mod stream;
 pub use board::{Board, Camera};
 pub use counter::{Count, Counter, CounterWidth};
 pub use error::{Error, Fault, Library, OpenFailure, Operation, OutputState, Result, Value};
-pub use link_errors::{LinkErrorCount, LinkErrorRise, LinkErrors};
+pub use link_errors::{LinkErrorCount, LinkErrorDifference, LinkErrorRise, LinkErrors};
 pub use parameter::{Limits, Parameter};
 pub use stream::{Frame, Image, Wait};
 

@@ -22,23 +22,53 @@ pub struct LinkErrorCount {
     pub count: Result<u64>,
 }
 
-/// What a counter did between two readings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LinkErrorRise {
-    /// It rose by this much, which can be 0.
-    Counted(u64),
-    /// It fell, so it began anew in between. How many errors there were is not known.
-    Restarted,
-    /// One of the readings does not have this value.
-    Unknown,
+/// What happened between two readings of all counters, see [`LinkErrors::since`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum LinkErrorDifference {
+    /// One entry for each counter. No counter fell.
+    Rises(Vec<LinkErrorRise>),
+    /// The counter `fell` is lower than before. The counters of a camera seem to begin anew
+    /// together, so nothing is known about the others either, not even about one that has the
+    /// same value as before.
+    Restarted { fell: String },
+    /// The readings are of two cameras.
+    OtherCamera,
+}
+
+/// The errors that one counter counted between two readings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LinkErrorRise {
+    /// The camera's own name for the counter.
+    pub name: String,
+    /// `None` if one of the two values could not be read.
+    pub errors: Option<u64>,
+}
+
+impl fmt::Display for LinkErrorDifference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rises(rises) => {
+                for (index, rise) in rises.iter().enumerate() {
+                    let separator = if index == 0 { "" } else { ", " };
+                    write!(f, "{separator}{rise}")?;
+                }
+                Ok(())
+            }
+            Self::Restarted { fell } => {
+                write!(f, "unknown, because the counters began anew ({fell} fell)")
+            }
+            Self::OtherCamera => f.write_str("unknown, because the readings are of two cameras"),
+        }
+    }
 }
 
 impl fmt::Display for LinkErrorRise {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Counted(errors) => write!(f, "{errors}"),
-            Self::Restarted => f.write_str("unknown, the counter began anew"),
-            Self::Unknown => f.write_str("unknown, a reading is missing"),
+        match self.errors {
+            Some(errors) => write!(f, "{} {errors}", self.name),
+            None => write!(f, "{} unknown because a reading failed", self.name),
         }
     }
 }
@@ -54,27 +84,31 @@ impl LinkErrors {
         &self.counts
     }
 
-    /// What each counter did since an `earlier` reading of the same camera.
+    /// What the counters counted since an `earlier` reading of the same camera.
     ///
-    /// Only this tells how good a link is. A counter seems to begin anew when the link comes
-    /// up, and had then already counted thousands of errors on one camera before the first
-    /// image. If it began anew and has passed its earlier value since, that does not show.
-    /// What it does at its largest value is not known.
-    pub fn since<'a>(
-        &'a self,
-        earlier: &LinkErrors,
-    ) -> impl Iterator<Item = (&'a str, LinkErrorRise)> {
-        self.counts.iter().map(move |now| {
+    /// Only this tells how good a link is. The counters seem to begin anew when the link comes
+    /// up, and one of them had then already counted thousands of errors on one camera before
+    /// the first image. This gives [`LinkErrorDifference::Restarted`], unless each counter that
+    /// could be read has reached its earlier value again, which does not show. What a counter
+    /// does at its largest value is not known.
+    pub fn since(&self, earlier: &LinkErrors) -> LinkErrorDifference {
+        if earlier.channel != self.channel {
+            return LinkErrorDifference::OtherCamera;
+        }
+        let mut rises = vec![];
+        for now in &self.counts {
             let before = earlier.counts.iter().find(|before| before.name == now.name);
-            let before = before.filter(|_| earlier.channel == self.channel);
-            let rise = match (before.map(|before| &before.count), &now.count) {
-                (Some(Ok(before)), Ok(now)) => now
-                    .checked_sub(*before)
-                    .map_or(LinkErrorRise::Restarted, LinkErrorRise::Counted),
-                _ => LinkErrorRise::Unknown,
+            let name = now.name.clone();
+            let errors = match (before.map(|before| &before.count), &now.count) {
+                (Some(Ok(before)), Ok(now)) if now < before => {
+                    return LinkErrorDifference::Restarted { fell: name };
+                }
+                (Some(Ok(before)), Ok(now)) => Some(now - before),
+                _ => None,
             };
-            (&*now.name, rise)
-        })
+            rises.push(LinkErrorRise { name, errors });
+        }
+        LinkErrorDifference::Rises(rises)
     }
 }
 
@@ -255,6 +289,13 @@ mod tests {
         (sim, board)
     }
 
+    fn rise(name: &str, errors: u64) -> LinkErrorRise {
+        LinkErrorRise {
+            name: name.into(),
+            errors: Some(errors),
+        }
+    }
+
     fn selected(sim: &Simulated) -> Raw {
         sim.state().cameras[0].features["CxpErrorCounterSelector"].clone()
     }
@@ -335,13 +376,18 @@ mod tests {
             "{error}"
         );
         assert_eq!(selected(&sim), Raw::Text("First".into()));
-        let rises: Vec<_> = errors.since(&before).collect();
+        let unknown = LinkErrorRise {
+            name: "First".into(),
+            errors: None,
+        };
+        let difference = errors.since(&before);
         assert_eq!(
-            rises,
-            [
-                ("First", LinkErrorRise::Unknown),
-                ("Second", LinkErrorRise::Counted(0)),
-            ]
+            difference.to_string(),
+            "First unknown because a reading failed, Second 0"
+        );
+        assert_eq!(
+            difference,
+            LinkErrorDifference::Rises(vec![unknown, rise("Second", 0)])
         );
 
         // A count is never taken for that of another counter.
@@ -376,24 +422,28 @@ mod tests {
     }
 
     #[test]
-    fn only_a_rise_between_two_readings_of_one_camera_counts() {
+    fn no_difference_is_known_if_one_counter_fell() {
         let (sim, board) = board();
-        let before = board.link_errors(1).unwrap();
-        set(&sim, 0, "First", 31);
-        // It began anew and has counted many errors since.
-        set(&sim, 0, "Second", 10_000);
-        let after = board.link_errors(1).unwrap();
-        let rises: Vec<_> = after.since(&before).collect();
+        let read = |first, second| {
+            set(&sim, 0, "First", first);
+            set(&sim, 0, "Second", second);
+            board.link_errors(1).unwrap()
+        };
+        let before = read(0, 20_000);
         assert_eq!(
-            rises,
-            [
-                ("First", LinkErrorRise::Counted(26)),
-                ("Second", LinkErrorRise::Restarted),
-            ]
+            read(26, 20_000).since(&before),
+            LinkErrorDifference::Rises(vec![rise("First", 26), rise("Second", 0)])
         );
+        // They began anew. The first one was 0 before and is again, or has risen since.
+        for first in [0, 26] {
+            let fell = "Second".into();
+            assert_eq!(
+                read(first, 3_000).since(&before),
+                LinkErrorDifference::Restarted { fell }
+            );
+        }
         let other = board.link_errors(0).unwrap();
-        let mut rises = after.since(&other);
-        assert!(rises.all(|(_, rise)| rise == LinkErrorRise::Unknown));
+        assert_eq!(other.since(&before), LinkErrorDifference::OtherCamera);
     }
 
     #[test]

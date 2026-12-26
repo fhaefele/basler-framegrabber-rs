@@ -36,13 +36,14 @@ fn show_link_errors(board: &Board, channel: u32) -> Result<()> {
         println!("the camera has no counters for errors of the link");
         return Ok(());
     }
-    println!("errors of the link that the camera counted, and their rise in {pause:?}:");
-    for (counter, (name, rise)) in after.counts().iter().zip(after.since(&before)) {
+    println!("errors of the link that the camera counted:");
+    for counter in after.counts() {
         match &counter.count {
-            Ok(count) => println!("  {name}: {count}, rise {rise}"),
-            Err(error) => println!("  {name}: {error}"),
+            Ok(count) => println!("  {}: {count}", counter.name),
+            Err(error) => println!("  {}: {error}", counter.name),
         }
     }
+    println!("  rise in {pause:?}: {}", after.since(&before));
     println!(
         "  A rise of 0 does not show that the link is good, because this board is idle. `capture` shows the rise while images are transferred."
     );

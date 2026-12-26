@@ -667,12 +667,12 @@ fn report_link_errors(before: Result<LinkErrors, Error>, after: Result<LinkError
     let channel = after.channel();
     if after.counts().is_empty() {
         println!("measurement: DMA {channel}: the camera has no counters for errors of the link");
+        return;
     }
-    for (name, rise) in after.since(&before) {
-        println!(
-            "measurement: DMA {channel}: errors of the link that the camera counted during these images: {name} {rise}"
-        );
-    }
+    println!(
+        "measurement: DMA {channel}: errors of the link that the camera counted during these images: {}",
+        after.since(&before)
+    );
     for error in after
         .counts()
         .iter()
