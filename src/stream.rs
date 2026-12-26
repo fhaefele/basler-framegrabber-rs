@@ -1,5 +1,5 @@
-use crate::board::{Board, Channel, lock};
-use crate::driver::{Buffers, ImageField, NO_TIMEOUT, Status};
+use crate::board::{Board, Channel, Control, lock};
+use crate::driver::{Applet, Buffers, ImageField, NO_TIMEOUT, Status, Symbol, TRANSFER_NOT_ACTIVE};
 use crate::error::{Error, Result, Value};
 use crate::parameter::{
     self, BitAlignment, BufferFormat, LinkFormat, PixelFormat, Reading, TriggerState,
@@ -11,9 +11,10 @@ pub(crate) struct Stream {
     layout: Layout,
     /// Number of the last delivered image, 0 before the first.
     last: u64,
-    /// These must be stopped before the buffers can go.
+    /// The start has succeeded and no stop was requested.
+    delivering: bool,
+    /// The driver may write into the buffers, so they must stay.
     dma_running: bool,
-    camera_running: bool,
 }
 
 /// One delivered image.
@@ -66,19 +67,20 @@ impl Board {
     /// Starts endless acquisition into `buffers` images of DMA memory.
     ///
     /// Triggers must be stopped, on this channel and on the one whose generator the
-    /// camera listens to. After an error call [`Board::stop`], which undoes a partial
-    /// start.
+    /// camera listens to, and stay stopped during the call. After an error call
+    /// [`Board::stop`], which undoes a partial start.
     pub fn start(&self, channel: u32, buffers: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let dma = channel.camera.dma;
-        let _serialized = lock(&channel.control);
+        let mut control = lock(&channel.control);
         let mut stream = lock(&channel.stream);
+        self.driver.ownership().usable()?;
         if stream.is_some() {
             return Err(Error::Acquiring { channel: dma });
         }
-        if self.load(channel, parameter::TRIGGER_STATE)? != TriggerState::SyncStop {
-            return Err(Error::TriggersRunning { channel: dma });
-        }
+        self.require_stopped_triggers(channel)?;
+        // A camera that still sends would start in the middle of an image.
+        self.stop_camera(channel, &mut control)?;
         let width = self.load(channel, parameter::WIDTH)?;
         let height = self.load(channel, parameter::HEIGHT)?;
         let format = match self.load(channel, parameter::PIXEL_FORMAT)? {
@@ -104,24 +106,52 @@ impl Board {
             .driver
             .allocate_buffers(self.grabber(), layout.total, buffers)
             .map_err(|fault| fault.on(dma))?;
+        // What may run is noted before each call, because it may run after a failed one.
         let stream = stream.insert(Stream {
             buffers: allocated,
             layout,
             last: 0,
-            dma_running: false,
-            camera_running: false,
+            delivering: false,
+            dma_running: true,
         });
         // The grabber must listen before the camera sends, or it may start in the
         // middle of an image.
         self.driver
             .start_dma(self.grabber(), dma, &stream.buffers)
             .map_err(|fault| fault.on(dma))?;
-        stream.dma_running = true;
-        // Set before the call, because a camera may run after a failed start.
-        stream.camera_running = true;
+        control.camera_running = true;
         self.driver
             .start_camera(&channel.handle)
-            .map_err(|fault| fault.on(dma))
+            .map_err(|fault| fault.on(dma))?;
+        stream.delivering = true;
+        Ok(())
+    }
+
+    /// Checks the channel's own generator and the one that its camera listens to.
+    fn require_stopped_triggers(&self, channel: &Channel) -> Result<()> {
+        let dma = channel.camera.dma;
+        let source = self.load(channel, parameter::LINK_TRIGGER_SOURCE)?;
+        let feeding = source.known().map(|source| source.0.channel());
+        let stopped = self
+            .driver
+            .code(Symbol::TriggerState(TriggerState::SyncStop));
+        for generator in [Some(dma), feeding].into_iter().flatten() {
+            let state = self
+                .driver
+                .word(self.grabber(), generator, Applet::TriggerState)
+                .map_err(|fault| Error::Unreadable {
+                    channel: generator,
+                    parameter: parameter::TRIGGER_STATE.name(),
+                    fault,
+                })?;
+            if state != stopped {
+                return Err(Error::TriggersRunning {
+                    channel: dma,
+                    generator,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn configure_buffers(&self, channel: &Channel, layout: &Layout) -> Result<()> {
@@ -171,33 +201,43 @@ impl Board {
     /// Stops acquisition and frees the buffers with all images that were not copied.
     /// Does nothing on a stopped channel.
     ///
-    /// The buffers stay allocated if the camera or DMA does not stop. The channel then
-    /// still counts as acquiring, and calling this again repeats what failed.
+    /// The camera and DMA are both stopped, whichever fails. Calling this again repeats
+    /// what failed.
+    ///
+    /// If DMA does not stop, the driver may still write into the buffers. The error then
+    /// contains [`Error::BoardUnusable`], no buffer of the board is freed any more, and
+    /// only the end of the process gives the board back.
     pub fn stop(&self, channel: u32) -> Result<()> {
-        Error::from_failures(self.stop_channel(self.channel(channel)?))
+        let channel = self.channel(channel)?;
+        let mut failures = self.stop_channel(channel, &mut lock(&channel.control));
+        self.add_unusable(&mut failures);
+        Error::from_failures(failures)
     }
 
-    pub(crate) fn stop_channel(&self, channel: &Channel) -> Vec<Error> {
+    pub(crate) fn stop_channel(&self, channel: &Channel, control: &mut Control) -> Vec<Error> {
         let dma = channel.camera.dma;
-        let _serialized = lock(&channel.control);
+        let mut failures = vec![];
+        failures.extend(self.stop_camera(channel, control).err());
         let mut slot = lock(&channel.stream);
         let Some(stream) = slot.as_mut() else {
-            return vec![];
+            return failures;
         };
-        let mut failures = vec![];
-        if stream.camera_running {
-            match self.driver.stop_camera(&channel.handle) {
-                Ok(()) => stream.camera_running = false,
-                Err(fault) => failures.push(fault.on(dma)),
-            }
-        }
+        stream.delivering = false;
         if stream.dma_running {
             match self.driver.stop_dma(self.grabber(), dma, &stream.buffers) {
                 Ok(()) => stream.dma_running = false,
-                Err(fault) => failures.push(fault.on(dma)),
+                // It ended by itself or never started.
+                Err(fault) if fault.code == TRANSFER_NOT_ACTIVE => stream.dma_running = false,
+                Err(fault) => {
+                    let cause = fault.on(dma);
+                    self.driver.ownership().condemn(cause.clone());
+                    failures.push(Error::BoardUnusable {
+                        cause: Box::new(cause),
+                    });
+                }
             }
         }
-        if !stream.camera_running && !stream.dma_running {
+        if !stream.dma_running && self.driver.ownership().usable().is_ok() {
             // SAFETY: DMA has stopped, and images are read only under the lock that is
             // held here. The handle is dropped after success.
             match unsafe { self.driver.free_buffers(self.grabber(), &stream.buffers) } {
@@ -206,6 +246,26 @@ impl Board {
             }
         }
         failures
+    }
+
+    /// Does nothing if the camera has confirmed its last stop.
+    fn stop_camera(&self, channel: &Channel, control: &mut Control) -> Result<()> {
+        if control.camera_running {
+            self.driver
+                .stop_camera(&channel.handle)
+                .map_err(|fault| fault.on(channel.camera.dma))?;
+            control.camera_running = false;
+        }
+        Ok(())
+    }
+
+    /// Completes a list of failures if the board is unusable for another reason.
+    pub(crate) fn add_unusable(&self, failures: &mut Vec<Error>) {
+        if let Err(unusable) = self.driver.ownership().usable()
+            && !failures.contains(&unusable)
+        {
+            failures.push(unusable);
+        }
     }
 
     /// Images discarded since the start because every buffer was occupied. The vendor
@@ -248,6 +308,7 @@ impl Board {
     pub fn try_copy(&self, channel: u32, out: &mut [u8]) -> Result<Option<Frame>> {
         let channel = self.channel(channel)?;
         let dma = channel.camera.dma;
+        self.driver.ownership().usable()?;
         let mut stream = lock(&channel.stream);
         let stream = running(stream.as_mut(), dma)?;
         if out.len() != stream.layout.bytes {
@@ -336,7 +397,7 @@ impl Board {
 
 fn running(stream: Option<&mut Stream>, channel: u32) -> Result<&mut Stream> {
     stream
-        .filter(|stream| stream.dma_running && stream.camera_running)
+        .filter(|stream| stream.delivering)
         .ok_or(Error::NotAcquiring { channel })
 }
 
@@ -357,8 +418,12 @@ fn unpack(source: &[u8], target: &mut [u8], format: PixelFormat) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::Driver;
     use crate::driver::simulated::{Metadata, Simulated, camera, fault, summary};
-    use crate::parameter::{HEIGHT, PIXEL_FORMAT, Raw, TRIGGER_STATE};
+    use crate::parameter::{
+        FRONT_OUTPUT_0, FrontOutput, Generator, HEIGHT, LINK_TRIGGER_SOURCE, LinkTriggerSource,
+        PIXEL_FORMAT, Raw, TRIGGER_STATE,
+    };
     use crate::{Library, Operation};
     use std::sync::Arc;
 
@@ -437,7 +502,10 @@ mod tests {
         board.write(1, TRIGGER_STATE, TriggerState::Active).unwrap();
         assert_eq!(
             board.start(1, BUFFERS),
-            Err(Error::TriggersRunning { channel: 1 })
+            Err(Error::TriggersRunning {
+                channel: 1,
+                generator: 1,
+            })
         );
         board
             .write(1, TRIGGER_STATE, TriggerState::SyncStop)
@@ -449,6 +517,34 @@ mod tests {
         );
         board.close().unwrap();
         sim.assert_released();
+    }
+
+    #[test]
+    fn a_start_is_refused_while_the_generator_that_feeds_the_camera_runs() {
+        let (sim, board) = board();
+        let from = |generator| LinkTriggerSource(generator);
+        board
+            .write(1, LINK_TRIGGER_SOURCE, from(Generator::A))
+            .unwrap();
+        board.write(0, TRIGGER_STATE, TriggerState::Active).unwrap();
+        let running = |generator| {
+            Err(Error::TriggersRunning {
+                channel: 1,
+                generator,
+            })
+        };
+        assert_eq!(board.start(1, BUFFERS), running(0));
+        // Generator D belongs to a channel without a camera.
+        board
+            .write(1, LINK_TRIGGER_SOURCE, from(Generator::D))
+            .unwrap();
+        let active = sim.code(Symbol::TriggerState(TriggerState::Active));
+        sim.state().words.insert((3, Applet::TriggerState), active);
+        assert_eq!(board.start(1, BUFFERS), running(3));
+        board
+            .write(1, LINK_TRIGGER_SOURCE, from(Generator::B))
+            .unwrap();
+        board.start(1, BUFFERS).unwrap();
     }
 
     #[test]
@@ -570,10 +666,12 @@ mod tests {
                     fault: fault(operation, library, -2040),
                 })
             );
-            assert_eq!(
-                board.try_copy(0, &mut [0; 8]),
-                Err(Error::NotAcquiring { channel: 0 })
-            );
+            for channel in [0, 1] {
+                assert_eq!(
+                    board.try_copy(channel, &mut [0; 8]),
+                    Err(Error::NotAcquiring { channel })
+                );
+            }
             sim.heal();
             board.stop(1).unwrap();
             board.start(1, BUFFERS).unwrap();
@@ -583,52 +681,146 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_tries_both_sides_and_can_be_repeated() {
-        for (failing, library, other) in [
-            (
-                Operation::StopCamera,
-                Library::SisoGenicam,
-                Operation::StopDma,
-            ),
-            (Operation::StopDma, Library::Fglib5, Operation::StopCamera),
-        ] {
-            let (sim, board) = running_board();
-            sim.fail(failing, 1, -2042);
-            sim.take_steps();
-            assert_eq!(
-                board.stop(1),
-                Err(Error::Cleanup {
-                    cause: None,
-                    failures: vec![on_channel(failing, library, -2042)],
-                })
-            );
-            let steps = sim.take_steps();
-            assert!(steps.iter().any(|step| step.operation == other));
-            assert!(
-                !steps
-                    .iter()
-                    .any(|step| step.operation == Operation::FreeBuffers)
-            );
-            assert_eq!(
-                board.start(1, BUFFERS),
-                Err(Error::Acquiring { channel: 1 })
-            );
+    fn a_camera_that_does_not_confirm_its_stop_keeps_no_buffers() {
+        let (sim, board) = running_board();
+        sim.fail(Operation::StopCamera, 1, -1015);
+        sim.take_steps();
+        let silent = on_channel(Operation::StopCamera, Library::SisoGenicam, -1015);
+        let failed = Err(Error::Cleanup {
+            cause: None,
+            failures: vec![silent.clone()],
+        });
+        assert_eq!(board.stop(1), failed);
+        assert_eq!(
+            summary(&sim.take_steps()),
+            ["stop the camera 1", "stop DMA 1", "free DMA buffers"]
+        );
+        // It may still send, so neither a stop nor a start forgets it.
+        assert_eq!(board.stop(1), failed);
+        assert_eq!(board.start(1, BUFFERS), Err(silent));
+        sim.take_steps();
 
-            sim.heal();
-            board.stop(1).unwrap();
-            let steps = sim.take_steps();
-            assert!(!steps.iter().any(|step| step.operation == other));
-            board.close().unwrap();
-            sim.assert_released();
+        sim.heal();
+        board.start(1, BUFFERS).unwrap();
+        assert_eq!(summary(&sim.take_steps())[0], "stop the camera 1");
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn dma_that_ended_by_itself_counts_as_stopped() {
+        let (sim, board) = running_board();
+        sim.end_dma(1);
+        board.stop(1).unwrap();
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn a_failed_dma_stop_frees_nothing_and_makes_the_board_unusable() {
+        let (sim, board) = running_board();
+        board.start(0, BUFFERS).unwrap();
+        sim.fail(Operation::StopDma, 1, -2042);
+        sim.take_steps();
+        let unusable = Error::BoardUnusable {
+            cause: Box::new(on_channel(Operation::StopDma, Library::Fglib5, -2042)),
+        };
+        let failed = Err(Error::Cleanup {
+            cause: None,
+            failures: vec![unusable.clone()],
+        });
+        assert_eq!(board.stop(1), failed);
+        assert_eq!(
+            summary(&sim.take_steps()),
+            ["stop the camera 1", "stop DMA 1"]
+        );
+
+        assert_eq!(board.try_copy(0, &mut [0; 8]), Err(unusable.clone()));
+        assert_eq!(board.start(1, BUFFERS), Err(unusable.clone()));
+        for state in [TriggerState::Active, TriggerState::SyncStop] {
+            let written = board.write(0, TRIGGER_STATE, state);
+            let stops = state == TriggerState::SyncStop;
+            assert_eq!(written.is_ok(), stops);
         }
+        assert_eq!(sim.take_steps().len(), 1);
+
+        // A repeated stop may succeed, but does not bring the board back.
+        sim.heal();
+        assert_eq!(board.stop(1), failed);
+        assert_eq!(board.stop(0), failed);
+        assert_eq!(board.close(), failed);
+        let steps = summary(&sim.take_steps());
+        assert_eq!(steps, ["stop DMA 1", "stop the camera 0", "stop DMA 0"]);
+        assert_eq!(sim.allocated(), 2);
+        let reopened = Board::open_with(sim.clone(), None, &[]);
+        assert_eq!(reopened.err(), Some(unusable));
+        assert_eq!(sim.take_steps(), []);
+    }
+
+    #[test]
+    fn a_failed_dma_stop_at_release_keeps_the_board_open() {
+        for dropped in [false, true] {
+            let (sim, board) = running_board();
+            board.start(0, BUFFERS).unwrap();
+            board
+                .write(0, FRONT_OUTPUT_0, FrontOutput::FrontInput1)
+                .unwrap();
+            board.write(1, TRIGGER_STATE, TriggerState::Active).unwrap();
+            sim.fail(Operation::StopDma, 1, -2042);
+            sim.take_steps();
+            let unusable = Error::BoardUnusable {
+                cause: Box::new(on_channel(Operation::StopDma, Library::Fglib5, -2042)),
+            };
+            if dropped {
+                drop(board);
+            } else {
+                assert_eq!(
+                    board.close(),
+                    Err(Error::Cleanup {
+                        cause: None,
+                        failures: vec![unusable.clone()],
+                    })
+                );
+            }
+            assert_eq!(
+                summary(&sim.take_steps()),
+                [
+                    "write a parameter 1: TriggerState TriggerState(SyncStop)",
+                    "write a parameter 1: FrontOutput0 FrontOutput(Ground)",
+                    "stop the camera 1",
+                    "stop DMA 1",
+                    "stop the camera 0",
+                    "stop DMA 0",
+                ]
+            );
+            let reopened = Board::open_with(sim.clone(), None, &[]);
+            assert_eq!(reopened.err(), Some(unusable));
+        }
+    }
+
+    #[test]
+    fn buffers_that_cannot_be_freed_keep_the_board_open() {
+        let (sim, board) = running_board();
+        sim.fail(Operation::FreeBuffers, None, -2100);
+        sim.take_steps();
+        assert_eq!(
+            board.close(),
+            Err(Error::Cleanup {
+                cause: None,
+                failures: vec![on_channel(Operation::FreeBuffers, Library::Fglib5, -2100)],
+            })
+        );
+        assert_eq!(
+            summary(&sim.take_steps()),
+            ["stop the camera 1", "stop DMA 1", "free DMA buffers"]
+        );
+        let reopened = Board::open_with(sim.clone(), None, &[]);
+        assert!(matches!(reopened.err(), Some(Error::BoardUnusable { .. })));
     }
 
     #[test]
     fn buffers_that_were_not_freed_are_freed_by_the_next_stop() {
         let (sim, board) = running_board();
-        sim.fail(Operation::StopCamera, None, -1015);
-        board.stop(1).unwrap_err();
-        sim.heal();
         sim.fail(Operation::FreeBuffers, None, -2100);
         assert_eq!(
             board.stop(1),

@@ -42,6 +42,9 @@ pub(crate) struct Channel {
 pub(crate) struct Control {
     /// The trigger system may be running.
     pub triggers: bool,
+    /// The camera may be sending images. Independent of the buffers, because a camera
+    /// that lost its link never confirms a stop.
+    pub camera_running: bool,
     /// The event for missing camera responses while the driver may still have its
     /// callback, or 0. Tells what to remove, not whether counting works.
     pub registered_event: u64,
@@ -206,6 +209,10 @@ impl Board {
     /// Stops triggers and acquisition, sets outputs that were used to ground and gives
     /// the board back. All steps are tried, and the error names each that failed.
     ///
+    /// If DMA did not stop or buffers could not be freed, now or in an earlier
+    /// [`Board::stop`], the board stays open with all its memory, because the driver may
+    /// still write into it. End the process then.
+    ///
     /// The vendor library leaves threads running in the process.
     pub fn close(mut self) -> Result<()> {
         Error::from_failures(self.release())
@@ -245,8 +252,15 @@ impl Board {
             }
         }
         for channel in &self.channels {
-            failures.extend(self.stop_channel(channel));
+            failures.extend(self.stop_channel(channel, &mut lock(&channel.control)));
             failures.extend(self.disable_missed_events(channel));
+        }
+        self.add_unusable(&mut failures);
+        let allocated = |channel: &Channel| lock(&channel.stream).is_some();
+        if self.driver.ownership().usable().is_err() || self.channels.iter().any(allocated) {
+            // The vendor's release frees all buffers without knowing whether DMA has
+            // stopped. The handles have no destructor, so nothing is released.
+            return failures;
         }
         for Channel { camera, handle, .. } in self.channels.drain(..) {
             let disconnected = self.driver.disconnect_camera(&handle);
@@ -257,9 +271,8 @@ impl Board {
             unsafe { self.driver.free_camera_control(control) };
         }
         if let Some(grabber) = self.grabber.take() {
-            // SAFETY: Camera control and all channels are gone, and no image is being
-            // read, because `self` is borrowed exclusively. If DMA could not be stopped
-            // before, the vendor states that this call stops it.
+            // SAFETY: Camera control and all channels are gone, DMA has stopped and all
+            // buffers are free.
             let freed = unsafe { self.driver.free_grabber(grabber) };
             failures.extend(freed.err().map(Error::from));
         }

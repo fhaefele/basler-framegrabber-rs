@@ -101,9 +101,11 @@ pub enum Error {
     NotAcquiring {
         channel: u32,
     },
-    /// Triggers must be stopped before a channel starts.
+    /// Triggers must be stopped before a channel starts, on the channel itself and on
+    /// the one whose generator its camera listens to. `generator` is the one that runs.
     TriggersRunning {
         channel: u32,
+        generator: u32,
     },
     /// The image size and buffer count cannot be allocated.
     InvalidLayout {
@@ -402,9 +404,10 @@ impl fmt::Display for Error {
             Self::NotAcquiring { channel } => {
                 write!(f, "DMA channel {channel}: acquisition is stopped")
             }
-            Self::TriggersRunning { channel } => {
-                write!(f, "DMA channel {channel}: stop triggers before starting")
-            }
+            Self::TriggersRunning { channel, generator } => write!(
+                f,
+                "DMA channel {channel}: stop the triggers of channel {generator} before starting"
+            ),
             Self::InvalidLayout {
                 channel,
                 width,

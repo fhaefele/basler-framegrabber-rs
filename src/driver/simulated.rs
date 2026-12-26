@@ -311,6 +311,19 @@ impl Simulated {
         self.events.record(event & state.registered & state.enabled);
     }
 
+    /// The driver ends a transfer without being asked.
+    pub fn end_dma(&self, channel: u32) {
+        let mut state = self.state();
+        let mut rings = state.rings.values_mut();
+        let ring = rings.find(|ring| ring.channel == Some(channel));
+        ring.expect("DMA runs on this channel").channel = None;
+    }
+
+    /// The number of rings that were not freed.
+    pub fn allocated(&self) -> usize {
+        self.state().rings.len()
+    }
+
     /// A camera sends an image.
     pub fn deliver(&self, channel: u32, pixels: &[u8]) {
         self.deliver_with(channel, pixels, Metadata::default());

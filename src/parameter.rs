@@ -602,6 +602,11 @@ impl Generator {
     pub fn of_channel(channel: u32) -> Option<Self> {
         Self::ALL.get(usize::try_from(channel).ok()?).copied()
     }
+
+    /// The DMA channel that this generator belongs to.
+    pub const fn channel(self) -> u32 {
+        self as u32
+    }
 }
 impl fmt::Display for Generator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

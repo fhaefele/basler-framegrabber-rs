@@ -85,6 +85,10 @@ impl Board {
         let active = Symbol::TriggerState(TriggerState::Active);
         let activates =
             is_trigger && value.encode(&*self.driver) == Raw::Word(self.driver.code(active));
+        if activates || !is_trigger {
+            // Stopping a generator is allowed on every board.
+            self.driver.ownership().usable()?;
+        }
         // Remember what to undo before the write, because a failed write may still
         // have an effect.
         control.triggers |= activates;
