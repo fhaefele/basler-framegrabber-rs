@@ -21,8 +21,10 @@ use basler_framegrabber::parameter::*;
 use basler_framegrabber::{Board, Count, Counter, Error, Frame, Image, Wait};
 use shared::{Outcome, Pair, Pixels, Setup, moving_pattern, test_board};
 use std::cell::Cell;
+use std::hint::black_box;
 use std::ops::Deref;
-use std::thread::{ScopedJoinHandle, scope, sleep};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::{Scope, scope, sleep};
 use std::time::{Duration, Instant};
 
 const USAGE: &str =
@@ -250,56 +252,59 @@ impl<'a> Rig<'a> {
 
     /// Holds one image of each camera at a time and copies both at once.
     pub fn capture(&self, images: u64) -> Outcome<()> {
-        let mut pixels = [vec![], vec![]];
         let [first, second] = self.channels;
         let mut times = [
             Times::new(first, self.board.frequency(first)?),
             Times::new(second, self.board.frequency(second)?),
         ];
+        let mut steps = vec![];
         let begin = Instant::now();
         let mut waiting = Duration::ZERO;
-        self.generator(TriggerState::Active)?;
-        for number in 1..=images {
-            let processor = processor_time();
-            let mut group = vec![];
-            for times in &mut times {
-                let called = begin.elapsed();
-                let image = self.next(times.channel)?;
-                times.received(image.frame().ticks, called, begin.elapsed());
-                group.push(image);
-            }
-            waiting += processor_time() - processor;
-            for image in &group {
-                let frame = image.frame();
-                if (frame.number, frame.missing_before, frame.lost_since_start) != (number, 0, 0) {
-                    let ring = f64::from(self.buffers) / self.rate * 1e3;
-                    let [first, second] = times.each_ref().map(Times::latest);
-                    return Err(format!(
-                        "expected image {number} without a loss: {image:?}. {first}. {second}. The buffers last for {ring:.3} ms"
-                    )
-                    .into());
+        // The threads last for all images. They end when their `Copier` is dropped.
+        scope(|scope| -> Outcome<()> {
+            let copiers = [Copier::start(scope), Copier::start(scope)];
+            self.generator(TriggerState::Active)?;
+            for number in 1..=images {
+                let processor = processor_time();
+                let mut group = vec![];
+                for times in &mut times {
+                    let called = begin.elapsed();
+                    let image = self.next(times.channel)?;
+                    times.received(image.frame().ticks, called, begin.elapsed());
+                    group.push(image);
+                }
+                waiting += processor_time() - processor;
+                for image in &group {
+                    let frame = image.frame();
+                    if (frame.number, frame.missing_before, frame.lost_since_start)
+                        != (number, 0, 0)
+                    {
+                        let ring = f64::from(self.buffers) / self.rate * 1e3;
+                        let [first, second] = times.each_ref().map(Times::latest);
+                        return Err(format!(
+                            "expected image {number} without a loss: {image:?}. {first}. {second}. The last copy step took the receiving thread {}. The buffers last for {ring:.3} ms",
+                            last(&steps)
+                        )
+                        .into());
+                    }
+                }
+                let step = Instant::now();
+                for (copier, image) in copiers.iter().zip(group) {
+                    copier.begin(image);
+                }
+                let mut copied = vec![];
+                for (copier, times) in copiers.iter().zip(&mut times) {
+                    let (image, took) = copier.finish()?;
+                    times.copies.push(took);
+                    copied.push(image);
+                }
+                steps.push(step.elapsed());
+                for image in copied {
+                    image.release()?;
                 }
             }
-            let copied = scope(|scope| {
-                let mut running = vec![];
-                for (image, pixels) in group.iter().zip(&mut pixels) {
-                    pixels.resize(image.frame().bytes, 0);
-                    running.push(scope.spawn(|| {
-                        let begin = Instant::now();
-                        image.copy_to(pixels).map(|()| begin.elapsed())
-                    }));
-                }
-                let join = |copy: ScopedJoinHandle<_>| copy.join().expect("a copy does not panic");
-                let copied: Result<Vec<Duration>, Error> = running.into_iter().map(join).collect();
-                copied
-            })?;
-            for (times, took) in times.iter_mut().zip(copied) {
-                times.copies.push(took);
-            }
-            for image in group {
-                image.release()?;
-            }
-        }
+            Ok(())
+        })?;
         let elapsed = begin.elapsed();
         self.end_pulses()?;
         println!("captured {images} images of each camera");
@@ -307,6 +312,10 @@ impl<'a> Rig<'a> {
         for times in &times {
             times.report();
         }
+        println!(
+            "measurement: longest copy step of the receiving thread {:?}",
+            steps.iter().max()
+        );
         for times in &times {
             let channel = times.channel;
             // The generator may have sent more pulses before it stopped.
@@ -567,7 +576,8 @@ impl<'a> Rig<'a> {
     }
 
     /// Starts the first channel and sends at least this many pulses. Returns the time of the
-    /// start and the [diagonals](Pixels::diagonals) of all images, one for each pulse.
+    /// start and the [diagonals](Pixels::diagonals) of all images, one for each pulse. A lost
+    /// image is an error, because nothing else shows it if it is the last one.
     fn start_and_look(&self, buffers: u32, pulses: u64) -> Outcome<(Instant, Vec<Vec<u16>>)> {
         let [first, _] = self.channels;
         let before = Readings::of(self, first)?;
@@ -592,7 +602,10 @@ impl<'a> Rig<'a> {
             );
             image.release()?;
         }
-        self.compare(first, &before, images.len() as u64)?;
+        let line = self.compare(first, &before, images.len() as u64)?;
+        if self.board.lost(first)? != 0 {
+            return Err(format!("the images are not all there: {line}").into());
+        }
         Ok((started, images))
     }
 
@@ -634,6 +647,53 @@ impl<'a> Rig<'a> {
     }
 }
 
+/// A thread that copies images. Starting one for each image could delay the images after it.
+struct Copier<'a> {
+    images: Sender<Image<'a>>,
+    copied: Receiver<Result<(Image<'a>, Duration), Error>>,
+}
+
+impl<'a> Copier<'a> {
+    fn start<'scope>(scope: &'scope Scope<'scope, '_>) -> Self
+    where
+        'a: 'scope,
+    {
+        let (images, received) = channel::<Image>();
+        let (sender, copied) = channel();
+        scope.spawn(move || {
+            let mut pixels = vec![];
+            for image in received {
+                pixels.resize(image.frame().bytes, 0);
+                let begin = Instant::now();
+                let result = image.copy_to(&mut pixels);
+                let took = begin.elapsed();
+                // Nothing reads the copy, but it must be made.
+                black_box(&pixels);
+                if sender.send(result.map(|()| (image, took))).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { images, copied }
+    }
+
+    fn begin(&self, image: Image<'a>) {
+        self.images.send(image).expect("the thread runs");
+    }
+
+    /// Waits for the copy of the image and returns it, with the time that copying took.
+    fn finish(&self) -> Result<(Image<'a>, Duration), Error> {
+        self.copied.recv().expect("the thread runs")
+    }
+}
+
+fn last(times: &[Duration]) -> String {
+    match times.last() {
+        Some(took) => format!("{took:?}"),
+        None => "none".into(),
+    }
+}
+
 /// When the images of one channel were transferred and taken, and what the program did in
 /// between.
 pub struct Times {
@@ -647,7 +707,7 @@ pub struct Times {
     delays: Vec<f64>,
     /// How long each call took that returned an image.
     waits: Vec<Duration>,
-    /// How long it took to copy each image.
+    /// How long it took to copy each image, without the time until its thread began.
     copies: Vec<Duration>,
 }
 
@@ -687,17 +747,13 @@ impl Times {
             Some(index) if index < late.len() => format!("{:.3} ms", late[index]),
             _ => "none".into(),
         };
-        let took = |times: &[Duration]| match times.last() {
-            Some(took) => format!("{took:?}"),
-            None => "none".into(),
-        };
         format!(
             "DMA {}: taken later than the fastest image: this one {}, the one before {}; last copy {}, last wait {}",
             self.channel,
             image(1),
             image(2),
-            took(&self.copies),
-            took(&self.waits)
+            last(&self.copies),
+            last(&self.waits)
         )
     }
 

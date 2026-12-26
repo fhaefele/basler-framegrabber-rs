@@ -3,7 +3,8 @@ use crate::driver::{Applet, ImageField, NO_TIMEOUT, Status, Symbol, TRANSFER_NOT
 use crate::error::{Error, Result, Value};
 use crate::memory::{Layout, Memory};
 use crate::parameter::{
-    self, BitAlignment, BufferFormat, LinkFormat, PixelFormat, Reading, TriggerState,
+    self, BitAlignment, BufferFormat, LinkFormat, Parameter, PixelFormat, Reading, Setting,
+    TriggerState,
 };
 use std::fmt;
 use std::mem::ManuallyDrop;
@@ -91,7 +92,7 @@ pub struct Frame {
     /// The same for all channels that were started without a pulse in between. A start after
     /// a pulse gives a larger one. So the images of two channels can belong to the same pulse
     /// only if both `session` and `number` are equal. If only one of the channels was
-    /// restarted, the sessions differ until both are started again.
+    /// restarted after a pulse, the sessions differ until both are started again.
     ///
     /// Pulses are assumed to have come if any generator of the board was started, or if an
     /// image of the latest session was taken from any channel.
@@ -393,12 +394,23 @@ impl Board {
             PixelFormat::Mono8 => BufferFormat::Gray8,
             PixelFormat::Mono10 | PixelFormat::Mono12 => BufferFormat::Gray16,
         };
-        self.store(channel, buffer::FORMAT, format)?;
-        self.store(channel, buffer::PIXEL_FORMAT, LinkFormat(layout.format))?;
-        self.store(channel, buffer::BIT_ALIGNMENT, BitAlignment::Left)?;
-        self.store(channel, buffer::WIDTH, layout.width)?;
-        self.store(channel, buffer::HEIGHT, layout.height)?;
-        Ok(())
+        self.configure(channel, buffer::FORMAT, format)?;
+        self.configure(channel, buffer::PIXEL_FORMAT, LinkFormat(layout.format))?;
+        self.configure(channel, buffer::BIT_ALIGNMENT, BitAlignment::Left)?;
+        self.configure(channel, buffer::WIDTH, layout.width)?;
+        self.configure(channel, buffer::HEIGHT, layout.height)
+    }
+
+    /// Writes a setting during a start, unless another channel has made the board unusable
+    /// while the start waited.
+    fn configure<T: Setting>(
+        &self,
+        channel: &Channel,
+        parameter: Parameter<T>,
+        value: T,
+    ) -> Result<()> {
+        self.driver.ownership().usable()?;
+        self.store(channel, parameter, value).map(drop)
     }
 
     /// Makes sure that the driver waits forever for the next image.
@@ -406,6 +418,7 @@ impl Board {
         let dma = channel.camera.dma;
         let parameter = "FG_TIMEOUT";
         let requested = Value::Int(NO_TIMEOUT.into());
+        self.driver.ownership().usable()?;
         self.driver
             .disable_timeout(self.grabber(), dma)
             .map_err(|fault| Error::Rejected {
@@ -457,7 +470,11 @@ impl Board {
     /// thread is in the middle of that, which can be a camera that takes long to start. While
     /// such a camera never answers, this call does not return either, so a thread that stops
     /// one channel after another does not reach the next one. It does not wait for an
-    /// allocation.
+    /// allocation, nor for a start that is writing a setting of its applet channel. That write
+    /// can still end after this call, but moves no memory, and the start ends after it.
+    ///
+    /// All this goes for every later call as well, whichever channel it stops and whether that
+    /// succeeds, because each returns [`Error::BoardUnusable`].
     pub fn stop(&self, channel: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let mut control = lock(&channel.control);
@@ -471,12 +488,8 @@ impl Board {
             }
         }
         let mut failures = self.stop_channel(channel, &mut control);
-        let stopped = !self.may_acquire(channel);
         drop(control);
-        if !stopped {
-            self.driver.ownership().wait_for_permits();
-        }
-        failures.extend(self.driver.ownership().usable().err());
+        failures.extend(self.driver.ownership().settled().err());
         Error::from_failures(failures)
     }
 
@@ -592,6 +605,9 @@ impl Board {
     }
 
     /// Takes the oldest image that waits, or returns `None` if there is none yet.
+    ///
+    /// If another channel fails to stop and makes the board unusable during this call, it can
+    /// still return an image. That image is complete and stays valid. Every later call fails.
     pub fn try_image(&self, channel: u32) -> Result<Option<Image<'_>>> {
         let channel = self.channel(channel)?;
         let mut stream = lock(&channel.stream);
@@ -608,6 +624,9 @@ impl Board {
     /// another thread starts the same channel or stops its DMA, this call returns only after
     /// that, also if the deadline has passed. A start with other buffers can take about 0.1 s
     /// longer than one with the same, and it does not end while the camera does not answer.
+    ///
+    /// An image can still come if the board becomes unusable during this call, see
+    /// [`Board::try_image`].
     ///
     /// # Errors
     ///
@@ -630,7 +649,7 @@ impl Board {
     /// without a number, see [`Board::lost`].
     ///
     /// ```no_run
-    /// # use basler_framegrabber::{Board, Image, Result, Wait};
+    /// # use basler_framegrabber::{Board, Image, Wait};
     /// # use std::cmp::Ordering;
     /// # use std::time::{Duration, Instant};
     #[doc = include_str!("receive_pair.rs")]
@@ -944,7 +963,7 @@ mod tests {
     }
 
     mod example {
-        use crate::{Board, Image, Result, Wait};
+        use crate::{Board, Image, Wait};
         use std::cmp::Ordering;
         use std::time::{Duration, Instant};
         include!("receive_pair.rs");
@@ -993,7 +1012,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pair_does_not_cross_a_restart() {
+    fn channels_that_were_not_started_together_give_no_pairs_and_can_restart() {
         for restarted in [0, 1] {
             let other = 1 - restarted;
             let (sim, board) = board();
@@ -1001,10 +1020,6 @@ mod tests {
                 board.start(channel, BUFFERS).unwrap();
             }
             let mut held = [None, None];
-            let mut receive = || {
-                let pair = example::receive_pair(&board, &mut held).unwrap();
-                pair.map(|pair| pair.map(|image| image.raw()[0]))
-            };
             let restart = |channel| {
                 board.stop(channel).unwrap();
                 board.start(channel, BUFFERS).unwrap();
@@ -1013,18 +1028,33 @@ mod tests {
                 board.write(0, TRIGGER_STATE, state).unwrap();
             }
             sim.deliver(other, &[1; 8]);
-            assert_eq!(receive(), None);
+            let pair = example::receive_pair(&board, &mut held);
+            assert!(pair.unwrap().is_none());
             restart(restarted);
-            sim.deliver(restarted, &[2; 8]);
-            assert_eq!(receive(), None, "both have the number 1");
-            // Later images do not fit either.
-            sim.deliver(0, &[3; 8]);
-            sim.deliver(1, &[3; 8]);
-            assert_eq!(receive(), None);
-            // Not even if the other channel follows, because images came in between.
-            restart(other);
-            sim.deliver(other, &[4; 8]);
-            assert_eq!(receive(), None);
+
+            // Both have the number 1. The images do not fit later either, not even if the
+            // other channel follows, because images came in between.
+            for round in 0..2 {
+                sim.deliver(restarted, &[2; 8]);
+                let error = example::receive_pair(&board, &mut held).unwrap_err();
+                assert!(error.to_string().contains("started together"), "{error}");
+                assert!(
+                    held.iter().all(Option::is_none),
+                    "{round}: an image is held"
+                );
+                restart(other);
+                sim.deliver(other, &[3; 8]);
+            }
+
+            for channel in [0, 1] {
+                board.stop(channel).unwrap();
+            }
+            for channel in [0, 1] {
+                board.start(channel, BUFFERS).unwrap();
+                sim.deliver(channel, &[4; 8]);
+            }
+            let pair = example::receive_pair(&board, &mut held).unwrap();
+            assert_eq!(pair.unwrap().map(|image| image.raw()[0]), [4, 4]);
         }
     }
 
@@ -1706,9 +1736,11 @@ mod tests {
 
     #[test]
     fn a_start_ends_before_the_next_step_if_another_channel_fails_to_stop() {
-        for (held, last) in [
-            (Operation::StopCamera, None),
-            (Operation::AllocateBuffers, Some("allocate DMA buffers")),
+        for (held, writes, last) in [
+            (Operation::StopCamera, 0, None),
+            // Only the write that was in progress.
+            (Operation::WriteParameter, 1, None),
+            (Operation::AllocateBuffers, 0, Some("allocate DMA buffers")),
         ] {
             let (sim, board) = board_that_cannot_stop();
             if held == Operation::StopCamera {
@@ -1726,6 +1758,7 @@ mod tests {
                 drop(hold);
                 assert_eq!(start.join().unwrap(), Err(unusable()));
             });
+            assert_eq!(sim.count_steps(Operation::WriteParameter), writes, "{held}");
             assert_eq!(memory_steps(&sim), Vec::from_iter(last));
             assert_eq!(sim.allocated(), 2);
             board.close().unwrap_err();
@@ -1753,10 +1786,22 @@ mod tests {
                     std::thread::yield_now();
                 }
                 make_safe(&board);
+                // The driver accepts the second try, but the board stays unusable.
+                sim.heal();
+                let again = scope.spawn(|| board.stop(0));
                 std::thread::sleep(Duration::from_millis(50));
-                assert!(!stop.is_finished(), "{held} can still happen");
+                for stop in [&stop, &again] {
+                    assert!(!stop.is_finished(), "{held} can still happen");
+                }
                 drop(hold);
-                stop.join().unwrap().unwrap_err();
+                for stop in [stop, again] {
+                    let failures = vec![unusable()];
+                    let cause = None;
+                    assert_eq!(
+                        stop.join().unwrap(),
+                        Err(Error::Cleanup { cause, failures })
+                    );
+                }
                 sim.take_steps();
                 assert_eq!(start.join().unwrap(), started);
                 assert_eq!(sim.take_steps(), [], "{held}");

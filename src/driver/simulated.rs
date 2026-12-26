@@ -1077,6 +1077,8 @@ impl Driver for Simulated {
     }
 
     fn event_mask(&self, _: &Grabber, name: &str) -> u64 {
+        // Has no operation of its own. It only comes before the registration.
+        self.pause(Operation::RegisterEvent);
         let channel = name
             .strip_prefix("FG_MISSING_CAM")
             .and_then(|rest| rest.strip_suffix("_FRAME_RESPONSE"))

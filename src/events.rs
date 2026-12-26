@@ -10,7 +10,7 @@ impl Board {
         let channel = self.channel(channel)?;
         let dma = channel.camera.dma;
         let mut control = lock(&channel.control);
-        let permit = self.driver.ownership().permit()?;
+        self.driver.ownership().usable()?;
         if channel.counted_event.load(Ordering::Relaxed) != 0 {
             return Ok(());
         }
@@ -22,6 +22,8 @@ impl Board {
             return Err(Error::MissedEventsUnavailable { channel: dma });
         }
         self.driver.events().reset(event);
+        // Only now, because a failed stop of another channel waits for it.
+        let permit = self.driver.ownership().permit()?;
         self.driver
             .register_event(permit, self.grabber(), event)
             .map_err(|fault| fault.on(dma))?;
@@ -84,6 +86,7 @@ mod tests {
     use crate::driver::simulated::{Simulated, camera, fault, summary};
     use crate::{Library, Operation};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     fn board() -> (Arc<Simulated>, Board) {
         let sim = Simulated::new(vec![camera("cam-x", 1, 0), camera("cam-y", 0, 3)]);
@@ -124,6 +127,34 @@ mod tests {
             board.enable_missed_events(1),
             Err(Error::MissedEventsUnavailable { channel: 1 })
         );
+    }
+
+    #[test]
+    fn nothing_is_registered_after_another_channel_failed_to_stop() {
+        let (sim, board) = board();
+        board.start(0, 3).unwrap();
+        sim.fail(Operation::StopDma, 0, -2042);
+        std::thread::scope(|scope| {
+            let hold = sim.hold(Operation::RegisterEvent);
+            let enable = scope.spawn(|| board.enable_missed_events(1));
+            hold.reached();
+            // Does not wait for the slow lookup of the event.
+            let stop = scope.spawn(|| board.stop(0));
+            let limit = Instant::now() + Duration::from_secs(10);
+            while !stop.is_finished() {
+                assert!(Instant::now() < limit, "the stop waits for the lookup");
+                std::thread::yield_now();
+            }
+            stop.join().unwrap().unwrap_err();
+            drop(hold);
+            let enabled = enable.join().unwrap();
+            assert!(
+                matches!(enabled, Err(Error::BoardUnusable { .. })),
+                "{enabled:?}"
+            );
+        });
+        assert_eq!(sim.count_steps(Operation::RegisterEvent), 0);
+        board.close().unwrap_err();
     }
 
     #[test]
