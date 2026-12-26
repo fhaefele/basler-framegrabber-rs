@@ -33,6 +33,12 @@ pub enum Counter {
     /// Frames delivered with damaged pixels.
     FramesCorrupt,
     /// Trigger packets that the camera did not acknowledge in time.
+    ///
+    /// A camera that never got the packet sends no image for this pulse. The next image has
+    /// the next [`Frame::number`](crate::Frame::number) without a gap, so the numbers of two
+    /// cameras no longer belong to the same pulses, and no other counter shows it. If only
+    /// the acknowledgement was lost, the image should come all the same. To tell the two
+    /// apart, compare the number of images with `PulsesOut`.
     TriggerAcksMissing,
 }
 
