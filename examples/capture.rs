@@ -16,7 +16,7 @@ mod shared;
 
 use basler_framegrabber::parameter::*;
 use basler_framegrabber::{Board, Count, Counter, Error, Frame, Image, Wait};
-use shared::{BUFFERS, Outcome, Pair, Setup, test_board};
+use shared::{Outcome, Pair, Setup, test_board};
 use std::cell::Cell;
 use std::ops::Deref;
 use std::thread::{ScopedJoinHandle, scope, sleep};
@@ -79,8 +79,9 @@ fn run(board: &Board, settings: &Settings) -> Outcome<()> {
         taken: Default::default(),
         baseline: 0,
     };
-    for channel in rig.pair.channels {
-        board.start(channel, BUFFERS)?;
+    println!("{} buffers per channel", rig.buffers);
+    for channel in rig.channels {
+        board.start(channel, rig.buffers)?;
     }
     rig.baseline = rig.counted_pulses()?;
 
@@ -123,7 +124,7 @@ impl<'a> Rig<'a> {
     /// Lets the generator run until it has sent `count` pulses. It still runs then.
     fn send_pulses(&self, count: u64) -> Outcome<()> {
         let before = self.counted_pulses()?;
-        let limit = Instant::now() + Duration::from_secs(10);
+        let limit = Instant::now() + self.time_for(count);
         self.generator(TriggerState::Active)?;
         while self.pulses_since(before)? < count {
             if Instant::now() > limit {
@@ -264,7 +265,7 @@ impl<'a> Rig<'a> {
         self.generator(TriggerState::Active)?;
         let held = self.next(stalled)?;
         let before = held.raw().to_vec();
-        for _ in 0..2 * BUFFERS + 5 {
+        for _ in 0..2 * self.buffers + 5 {
             self.next(healthy)?.release()?;
         }
         self.generator(TriggerState::SyncStop)?;
@@ -278,7 +279,7 @@ impl<'a> Rig<'a> {
             self.board.lost(stalled)?
         );
         held.release()?;
-        if !unchanged || waiting.len() as u32 != BUFFERS - 1 {
+        if !unchanged || waiting.len() as u32 != self.buffers - 1 {
             return Err("the held image changed or a buffer is missing".into());
         }
 
@@ -374,7 +375,7 @@ impl<'a> Rig<'a> {
         let mut longest = Duration::ZERO;
         let mut pattern = 0;
         self.board.write(first, TEST_PATTERN, patterns[pattern])?;
-        self.board.start(first, BUFFERS)?;
+        self.board.start(first, self.buffers)?;
         for round in 0..ROUNDS {
             self.send_pulses(3)?;
             // Each time at another moment of a transfer.
@@ -389,7 +390,7 @@ impl<'a> Rig<'a> {
                 self.board.write(first, TEST_PATTERN, patterns[pattern])?;
             }
             let before = self.counted_pulses()?;
-            self.board.start(first, BUFFERS)?;
+            self.board.start(first, self.buffers)?;
             longest = longest.max(stopped.elapsed());
             if self.pulses_since(before)? != 0 {
                 return Err("a pulse came after the generator was stopped".into());
@@ -438,9 +439,9 @@ impl<'a> Rig<'a> {
     fn restart(&self) -> Outcome<()> {
         let [first, _] = self.channels;
         for (buffers, kind) in [
-            (BUFFERS, "the same buffers"),
-            (BUFFERS, "the same buffers"),
-            (BUFFERS + 2, "other buffers"),
+            (self.buffers, "the same buffers"),
+            (self.buffers, "the same buffers"),
+            (self.buffers + 2, "other buffers"),
         ] {
             // Does nothing the first time.
             self.board.stop(first)?;

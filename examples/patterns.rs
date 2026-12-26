@@ -21,7 +21,7 @@ mod shared;
 
 use basler_framegrabber::parameter::*;
 use basler_framegrabber::{Board, Image};
-use shared::{BUFFERS, Outcome, Pair, Setup, test_board};
+use shared::{Outcome, Pair, Setup, test_board};
 
 const USAGE: &str = "arguments: SERIAL_1 SERIAL_2 WIDTH HEIGHT fixed|moving";
 const FORMATS: [PixelFormat; 3] = [PixelFormat::Mono8, PixelFormat::Mono10, PixelFormat::Mono12];
@@ -70,7 +70,7 @@ fn start(pair: &Pair, format: PixelFormat, pattern: &str) -> Outcome<()> {
         pair.board.write(channel, TEST_PATTERN, pattern)?;
     }
     for channel in pair.channels {
-        pair.board.start(channel, BUFFERS)?;
+        pair.board.start(channel, pair.buffers)?;
     }
     pair.generator(TriggerState::Active)
 }
@@ -130,7 +130,7 @@ fn moving(pair: &Pair) -> Outcome<()> {
             let mut previous = (held.frame().number, gradient);
             let mut moves = vec![];
             // Each of the other buffers is used several times.
-            for _ in 0..3 * BUFFERS {
+            for _ in 0..3 * pair.buffers {
                 let image = pair.next(channel)?;
                 let number = image.frame().number;
                 if image.raw() == before {

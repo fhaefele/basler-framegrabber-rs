@@ -5,8 +5,6 @@ use std::time::{Duration, Instant};
 
 pub type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 
-pub const BUFFERS: u32 = 10;
-
 pub struct Setup {
     pub serials: [String; 2],
     pub width: i64,
@@ -39,8 +37,10 @@ pub fn test_board(serials: &[String; 2], test: impl FnOnce(&Board) -> Outcome<()
 pub struct Pair<'a> {
     pub board: &'a Board,
     pub channels: [u32; 2],
-    /// Longest time until the next image while the generator runs.
-    patience: Duration,
+    /// Of each channel.
+    pub buffers: u32,
+    /// Hertz.
+    pub rate: f64,
     /// Longest time until the last image after the generator was stopped.
     quiet: Duration,
 }
@@ -63,8 +63,9 @@ impl<'a> Pair<'a> {
         Ok(Self {
             board,
             channels,
-            // After an overflow the first images are lost as well.
-            patience: Duration::from_secs(1) + Duration::from_secs_f64(4. / setup.rate),
+            // For 0.1 s, because an image was once received 15 ms late.
+            buffers: (setup.rate / 10.).ceil().max(10.) as u32,
+            rate: setup.rate,
             quiet: Duration::from_millis(100) + Duration::from_secs_f64(setup.exposure / 1e6),
         })
     }
@@ -91,9 +92,15 @@ impl<'a> Pair<'a> {
         result.and(ended)
     }
 
+    /// Longest time until the generator has sent `pulses` and their images have arrived.
+    pub fn time_for(&self, pulses: u64) -> Duration {
+        Duration::from_secs(1) + Duration::from_secs_f64(pulses as f64 / self.rate)
+    }
+
     /// The next image, which must come.
     pub fn next(&self, channel: u32) -> Outcome<Image<'a>> {
-        let deadline = Instant::now() + self.patience;
+        // After an overflow the first images are lost as well.
+        let deadline = Instant::now() + self.time_for(4);
         match self.board.wait_image(channel, deadline)? {
             Wait::Image(image) => Ok(image),
             other => Err(format!("DMA {channel}: no image but {other:?}").into()),
