@@ -267,8 +267,12 @@ impl Board {
     /// Triggers must be stopped, on this channel and on those whose generators the camera
     /// listens to: the one of [`LINK_TRIGGER_SOURCE`](parameter::LINK_TRIGGER_SOURCE) and, if it
     /// is not at ground, the one of [`LINK_TRIGGER_1_SOURCE`](parameter::LINK_TRIGGER_1_SOURCE).
-    /// During the call this library does not start them. After an error
-    /// call [`Board::stop`], which undoes a partial start.
+    /// During the call this library does not start them. After an error call [`Board::stop`],
+    /// which undoes a partial start.
+    ///
+    /// The start is refused if the second source is a value that this crate does not name. The
+    /// board's default for the first one is such a value, so there it is allowed, and nothing
+    /// is checked for it.
     pub fn start(&self, channel: u32, buffers: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let dma = channel.camera.dma;
@@ -355,8 +359,18 @@ impl Board {
         let dma = channel.camera.dma;
         let source = self.load(channel, parameter::LINK_TRIGGER_SOURCE)?;
         let start = source.known().map(|source| source.0);
-        let source = self.load(channel, parameter::LINK_TRIGGER_1_SOURCE)?;
-        let end = source.known().and_then(|source| source.generator());
+        let parameter = parameter::LINK_TRIGGER_1_SOURCE;
+        let end = match self.load(channel, parameter)? {
+            Reading::Known(source) => source.generator(),
+            // It could be a generator that runs. Opening the board set another value.
+            Reading::Unlisted(value) => {
+                return Err(Error::UnexpectedValue {
+                    channel: dma,
+                    parameter: parameter.name(),
+                    value,
+                });
+            }
+        };
         let feeding = [start, end].into_iter().flatten();
         let stopped = self
             .driver
@@ -1465,6 +1479,25 @@ mod tests {
         let end = LinkTrigger1Source::Ground;
         board.write(1, LINK_TRIGGER_1_SOURCE, end).unwrap();
         board.start(1, BUFFERS).unwrap();
+    }
+
+    #[test]
+    fn an_unknown_source_of_the_second_packet_is_refused_before_a_start() {
+        let (sim, board) = board();
+        // The end of a pulse could come from a generator that runs.
+        board.write(1, TRIGGER_STATE, TriggerState::Active).unwrap();
+        let left_behind = (0, "LinkTrigger1Source".to_owned());
+        sim.state().stuck.insert(left_behind, Raw::Word(54));
+        sim.take_steps();
+        assert_eq!(
+            board.start(0, BUFFERS),
+            Err(Error::UnexpectedValue {
+                channel: 0,
+                parameter: "CxpLinkTrigger1Source",
+                value: Value::Int(54),
+            })
+        );
+        assert_eq!(sim.take_steps(), []);
     }
 
     #[test]
