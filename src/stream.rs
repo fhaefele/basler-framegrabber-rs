@@ -601,23 +601,29 @@ impl Board {
     /// waits at the deadline is still returned. Several threads can wait, also for the
     /// same channel. No other call is blocked meanwhile.
     ///
+    /// # Errors
+    ///
+    /// [`Error::TransferSize`], [`Error::MissingTimestamp`] and [`Error::Discontinuity`]
+    /// concern one image. It was refused and its buffer returned, and the next call continues
+    /// with the image after it. All other errors concern the channel or the board, except
+    /// that [`Error::BufferNotReturned`] can stem from an image that was dropped before. If
+    /// a refused image cannot be returned either, its error is the cause of an
+    /// [`Error::Cleanup`].
+    ///
+    /// A channel that was never started gives [`Error::NotAcquiring`].
+    ///
+    /// # Two cameras
+    ///
+    /// An image can come after the deadline or not at all, so the images of two calls need
+    /// not belong together. Compare their numbers. They count from the start of each channel,
+    /// so equal numbers belong to the same pulse if both channels were started before the
+    /// first one and nothing was lost without a number, see [`Board::lost`].
+    ///
     /// ```no_run
-    /// # use basler_framegrabber::{Board, Result, Wait};
+    /// # use basler_framegrabber::{Board, Image, Result, Wait};
+    /// # use std::cmp::Ordering;
     /// # use std::time::{Duration, Instant};
-    /// /// Receives one image of each camera before it copies any of them.
-    /// fn receive(board: &Board, pixels: &mut [Vec<u8>; 2]) -> Result<bool> {
-    ///     let deadline = Instant::now() + Duration::from_millis(100);
-    ///     let (Wait::Image(left), Wait::Image(right)) =
-    ///         (board.wait_image(0, deadline)?, board.wait_image(1, deadline)?)
-    ///     else {
-    ///         return Ok(false);
-    ///     };
-    ///     for (image, pixels) in [left, right].into_iter().zip(pixels) {
-    ///         image.copy_to(pixels)?;
-    ///         image.release()?;
-    ///     }
-    ///     Ok(true)
-    /// }
+    #[doc = include_str!("receive_pair.rs")]
     /// ```
     pub fn wait_image(&self, channel: u32, deadline: Instant) -> Result<Wait<'_>> {
         let channel = self.channel(channel)?;
@@ -907,6 +913,55 @@ mod tests {
                 actual: 17,
             })
         );
+    }
+
+    mod example {
+        use crate::{Board, Image, Result, Wait};
+        use std::cmp::Ordering;
+        use std::time::{Duration, Instant};
+        include!("receive_pair.rs");
+    }
+
+    #[test]
+    fn the_documented_example_pairs_only_equal_numbers() {
+        let (sim, board) = board();
+        for channel in [0, 1] {
+            board.start(channel, 5).unwrap();
+        }
+        let mut held = [None, None];
+        let mut receive = || {
+            let pair = example::receive_pair(&board, &mut held).unwrap();
+            pair.map(|pair| pair.map(|image| (image.channel(), image.frame().number)))
+        };
+        let pair = |number| Some([(0, number), (1, number)]);
+        // The second image comes only after the deadline.
+        sim.deliver(0, &IMAGE);
+        assert_eq!(receive(), None);
+        sim.deliver(0, &IMAGE);
+        sim.deliver(1, &IMAGE);
+        assert_eq!(receive(), pair(1));
+        // Images 2 and 3 of one camera and image 4 of the other one are missing.
+        let numbered = |channel, number| {
+            let number = Some(number);
+            let metadata = Metadata {
+                number,
+                ..Metadata::default()
+            };
+            sim.deliver_with(channel, &IMAGE, metadata);
+        };
+        numbered(1, 4);
+        numbered(1, 5);
+        numbered(0, 3);
+        numbered(0, 5);
+        assert_eq!(receive(), pair(5));
+
+        // The image that waits for its partner keeps its channel from stopping.
+        numbered(0, 6);
+        assert_eq!(receive(), None);
+        board.stop(0).unwrap_err();
+        board.stop(1).unwrap();
+        assert_eq!(receive(), None);
+        board.stop(0).unwrap();
     }
 
     #[test]
