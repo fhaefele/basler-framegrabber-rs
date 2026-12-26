@@ -88,13 +88,13 @@ const POLL_INTERVAL: Duration = Duration::from_micros(250);
 pub struct Frame {
     /// Counts the images of this acquisition from 1, with 64 bits. Lost images count too.
     pub number: u64,
-    /// The same for all channels that were started without a pulse in between, and larger
-    /// after each later start. So the images of two channels can belong to the same pulse
+    /// The same for all channels that were started without a pulse in between. A start after
+    /// a pulse gives a larger one. So the images of two channels can belong to the same pulse
     /// only if both `session` and `number` are equal. If only one of the channels was
-    /// restarted, they differ from then on until both are started again.
+    /// restarted, the sessions differ until both are started again.
     ///
-    /// Pulses are assumed to have come if any generator of the board was started or an image
-    /// was taken from any channel.
+    /// Pulses are assumed to have come if any generator of the board was started, or if an
+    /// image of the latest session was taken from any channel.
     pub session: u64,
     /// Images between the previous delivered one and this one that were not delivered.
     /// They were lost because every buffer was occupied, or refused with an error such as
@@ -666,7 +666,7 @@ impl Board {
             .driver
             .take_image(self.grabber(), dma, stream.memory.buffers())
             .map_err(|fault| fault.on(dma))?;
-        lock(&self.session).pulse();
+        lock(&self.session).image(stream.session);
         match self.inspect(channel, stream, index) {
             Ok((frame, pixels)) => {
                 stream.last = frame.number;
@@ -1041,13 +1041,20 @@ mod tests {
         restart(0);
         assert_eq!([0, 1].map(session), [2, 2]);
 
+        // An older image that is taken late does not count.
+        sim.deliver(0, &IMAGE);
+        restart(1);
+        drop(image(&board, 0));
+        restart(0);
+        assert_eq!([0, 1].map(session), [3, 3]);
+
         // Pulses can also come without an image that is taken.
         restart(1);
         for state in [TriggerState::Active, TriggerState::SyncStop] {
             board.write(1, TRIGGER_STATE, state).unwrap();
         }
         restart(0);
-        assert_eq!([0, 1].map(session), [4, 3]);
+        assert_eq!([0, 1].map(session), [5, 4]);
     }
 
     #[test]

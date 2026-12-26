@@ -81,9 +81,15 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    /// Call this before a generator starts, and when an image shows that pulses came.
+    /// Call this before a generator starts.
     pub fn pulse(&mut self) {
         self.pulsed = true;
+    }
+
+    /// An image was taken from a channel that started in `session`. One from an earlier
+    /// session tells nothing about this one.
+    pub fn image(&mut self, session: u64) {
+        self.pulsed |= session == self.number;
     }
 
     /// The session of a channel that starts now, with its triggers stopped.
