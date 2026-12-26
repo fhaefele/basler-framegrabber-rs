@@ -48,6 +48,7 @@ fn main() -> Result<()> {
         show(&board, channel, TRIGGER_STATE);
         show(&board, channel, AREA_TRIGGER_MODE);
         show(&board, channel, LINK_TRIGGER_SOURCE);
+        show(&board, channel, LINK_TRIGGER_1_SOURCE);
         show(&board, channel, FRONT_INPUTS);
         show(&board, channel, FRONT_OUTPUT_0);
         show(&board, channel, FRONT_OUTPUT_1);

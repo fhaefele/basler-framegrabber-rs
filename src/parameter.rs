@@ -190,6 +190,20 @@ pub const LINK_TRIGGER_SOURCE: Parameter<LinkTriggerSource> = Parameter::new(
     "CxpLinkTrigger0Source",
     AppletWord(Applet::LinkTriggerSource),
 );
+/// The signal sent to the camera as CoaXPress trigger 1.
+///
+/// Trigger 0 marks the start of a pulse and trigger 1 its end, each with a packet of its
+/// own. The applet begins with the falling edge of the generator of the same channel, which
+/// reads as [`Reading::Unlisted`]. So a camera that listens to its own channel gets two
+/// packets for each pulse, and one that listens to another channel gets only the first.
+///
+/// By the vendor's manual a camera whose `ExposureMode` is `Timed` needs only trigger 0,
+/// so [`LinkTrigger1Source::Ground`] saves the second packet. A camera whose exposure ends
+/// with the pulse needs the falling edge of the generator that sends trigger 0.
+pub const LINK_TRIGGER_1_SOURCE: Parameter<LinkTrigger1Source> = Parameter::new(
+    "CxpLinkTrigger1Source",
+    AppletWord(Applet::LinkTrigger1Source),
+);
 /// The signal counted by [`Counter::PulsesOut`](crate::Counter::PulsesOut).
 pub const TRIGGER_OUT_STATISTICS_SOURCE: Parameter<StatisticsSource> = Parameter::new(
     "TriggerOutStatisticsSource",
@@ -620,6 +634,36 @@ symbolic!(LinkTriggerSource, Generator::ALL.map(Self));
 impl fmt::Display for LinkTriggerSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}RisingEdge", self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LinkTrigger1Source {
+    /// Sends nothing.
+    Ground,
+    /// The end of each pulse of a generator.
+    FallingEdge(Generator),
+}
+symbolic!(
+    LinkTrigger1Source,
+    [Self::Ground]
+        .into_iter()
+        .chain(Generator::ALL.map(Self::FallingEdge))
+);
+impl LinkTrigger1Source {
+    pub(crate) fn generator(self) -> Option<Generator> {
+        match self {
+            Self::Ground => None,
+            Self::FallingEdge(generator) => Some(generator),
+        }
+    }
+}
+impl fmt::Display for LinkTrigger1Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ground => f.write_str("GND"),
+            Self::FallingEdge(generator) => write!(f, "{generator}FallingEdge"),
+        }
     }
 }
 

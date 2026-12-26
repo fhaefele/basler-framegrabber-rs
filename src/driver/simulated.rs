@@ -273,6 +273,7 @@ impl Simulated {
             let words = named.map(|(parameter, code)| ((channel, parameter), code));
             state.words.extend(words);
             state.words.insert((channel, Applet::LinkTriggerSource), 0);
+            state.words.insert((channel, Applet::LinkTrigger1Source), 6);
             state.reals.extend([
                 ((channel, Applet::TriggerOutputFrequency), 8.),
                 ((channel, Applet::PulseGeneratorWidth), 4.),

@@ -327,12 +327,15 @@ impl Board {
         lock(&channel.stream).as_ref().is_some_and(Stream::may_run)
     }
 
-    /// Checks the channel's own generator and the one that its camera listens to, and lets
-    /// neither start until the result is dropped. They can still be stopped meanwhile.
+    /// Checks the channel's own generator and those that its camera listens to, and lets
+    /// none start until the result is dropped. They can still be stopped meanwhile.
     fn keep_triggers_stopped(&self, channel: &Channel) -> Result<StoppedGenerators<'_>> {
         let dma = channel.camera.dma;
         let source = self.load(channel, parameter::LINK_TRIGGER_SOURCE)?;
-        let feeding = source.known().map(|source| source.0.channel());
+        let start = source.known().map(|source| source.0);
+        let source = self.load(channel, parameter::LINK_TRIGGER_1_SOURCE)?;
+        let end = source.known().and_then(|source| source.generator());
+        let feeding = [start, end].into_iter().flatten();
         let stopped = self
             .driver
             .code(Symbol::TriggerState(TriggerState::SyncStop));
@@ -340,7 +343,10 @@ impl Board {
             board: self,
             channels: vec![],
         };
-        for generator in [Some(dma), feeding].into_iter().flatten() {
+        for generator in [dma]
+            .into_iter()
+            .chain(feeding.map(|generator| generator.channel()))
+        {
             let mut locked = lock(self.generator(generator));
             let state = self
                 .driver
@@ -765,7 +771,8 @@ mod tests {
     use crate::driver::simulated::{Metadata, Simulated, camera, fault, summary};
     use crate::parameter::{
         FRONT_INPUTS, FRONT_OUTPUT_0, FRONT_OUTPUT_1, FrontOutput, GAIN, Generator, HEIGHT,
-        LINK_TRIGGER_SOURCE, LinkTriggerSource, PIXEL_FORMAT, Raw, TRIGGER_STATE,
+        LINK_TRIGGER_1_SOURCE, LINK_TRIGGER_SOURCE, LinkTrigger1Source, LinkTriggerSource,
+        PIXEL_FORMAT, Raw, TRIGGER_STATE,
     };
     use crate::{Counter, Library, Operation};
     use std::sync::Arc;
@@ -1317,6 +1324,11 @@ mod tests {
         board
             .write(1, LINK_TRIGGER_SOURCE, from(Generator::B))
             .unwrap();
+        let end = LinkTrigger1Source::FallingEdge(Generator::D);
+        board.write(1, LINK_TRIGGER_1_SOURCE, end).unwrap();
+        assert_eq!(board.start(1, BUFFERS), running(3));
+        let end = LinkTrigger1Source::Ground;
+        board.write(1, LINK_TRIGGER_1_SOURCE, end).unwrap();
         board.start(1, BUFFERS).unwrap();
     }
 
