@@ -59,6 +59,7 @@ impl<'a> Pair<'a> {
         for channel in channels {
             configure(board, channel, channels[0], setup)?;
         }
+        check_rate(board, channels, setup.rate)?;
         Ok(Self {
             board,
             channels,
@@ -108,6 +109,30 @@ impl<'a> Pair<'a> {
             Wait::Stopped => Err(format!("DMA {channel} stopped").into()),
         }
     }
+}
+
+/// Above these rates a camera skips pulses. It takes the size, the format and the exposure
+/// into account.
+fn check_rate(board: &Board, channels: [u32; 2], rate: f64) -> Outcome<()> {
+    let mut refused = vec![];
+    for channel in channels {
+        let sensor = board.read(channel, RESULTING_ACQUISITION_FRAME_RATE)?;
+        let link = board.read(channel, RESULTING_TRANSFER_FRAME_RATE)?;
+        println!(
+            "DMA {channel}: with these settings the camera allows {sensor:.3} Hz for the sensor and {link:.3} Hz for the transfer"
+        );
+        if ![sensor, link].iter().all(|highest| rate <= *highest) {
+            refused.push(format!(
+                "DMA {channel} allows at most {:.3} Hz",
+                sensor.min(link)
+            ));
+        }
+    }
+    if !refused.is_empty() {
+        let refused = refused.join(" and ");
+        return Err(format!("{rate} Hz is too fast for these settings: {refused}").into());
+    }
+    Ok(())
 }
 
 fn configure(board: &Board, channel: u32, generator: u32, setup: &Setup) -> Outcome<()> {
