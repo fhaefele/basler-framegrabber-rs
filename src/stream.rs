@@ -92,7 +92,8 @@ pub enum Wait<'a> {
     Image(Image<'a>),
     /// The deadline passed. The channel still runs.
     TimedOut,
-    /// [`Board::stop`] was called for this channel.
+    /// [`Board::stop`] was called for this channel after its last start, whether it
+    /// succeeded or not.
     Stopped,
 }
 
@@ -596,7 +597,11 @@ impl Board {
     /// ```
     pub fn wait_image(&self, channel: u32, deadline: Instant) -> Result<Wait<'_>> {
         let channel = self.channel(channel)?;
-        let start = running(lock(&channel.stream).as_mut(), channel.camera.dma)?.start;
+        // Another thread may have stopped the channel since the last wait.
+        let start = match lock(&channel.stream).as_mut() {
+            Some(stream) if stream.phase == Phase::Stopped => return Ok(Wait::Stopped),
+            stream => running(stream, channel.camera.dma)?.start,
+        };
         loop {
             let mut slot = lock(&channel.stream);
             // The channel may have been stopped and started again during the sleep.
@@ -930,10 +935,36 @@ mod tests {
             sim.deliver(0, &IMAGE);
             assert!(matches!(other.join().unwrap(), Ok(Wait::Image(_))));
         });
-        assert_eq!(
-            board.wait_image(1, late()).map(drop),
-            Err(Error::NotAcquiring { channel: 1 })
-        );
+    }
+
+    #[test]
+    fn a_stop_between_two_waits_is_no_error() {
+        let (sim, board) = board();
+        let wait = || board.wait_image(1, late()).map(|wait| format!("{wait:?}"));
+        let never_started = Err(Error::NotAcquiring { channel: 1 });
+        assert_eq!(wait(), never_started);
+        board.stop(1).unwrap();
+        assert_eq!(wait(), never_started);
+
+        board.start(1, BUFFERS).unwrap();
+        sim.deliver(1, &IMAGE);
+        let held = image(&board, 1);
+        let stopped = Ok("Stopped".to_owned());
+        board.stop(1).unwrap_err();
+        assert_eq!(wait(), stopped);
+        drop(held);
+        board.stop(1).unwrap();
+        assert_eq!(wait(), stopped);
+
+        board.start(1, BUFFERS).unwrap();
+        sim.deliver(1, &IMAGE);
+        assert!(matches!(board.wait_image(1, late()), Ok(Wait::Image(_))));
+        board.stop(1).unwrap();
+
+        // Without a stop, a failed start is not a stopped channel.
+        sim.fail(Operation::StartCamera, 1, -1015);
+        board.start(1, BUFFERS).unwrap_err();
+        assert_eq!(wait(), never_started);
     }
 
     #[test]
