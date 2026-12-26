@@ -599,6 +599,9 @@ impl Board {
     }
 
     /// Takes the oldest image that waits, or returns `None` if there is none yet.
+    ///
+    /// If another channel fails to stop and makes the board unusable during this call, it can
+    /// still return an image. That image is complete and stays valid. Every later call fails.
     pub fn try_image(&self, channel: u32) -> Result<Option<Image<'_>>> {
         let channel = self.channel(channel)?;
         let mut stream = lock(&channel.stream);
@@ -615,6 +618,9 @@ impl Board {
     /// another thread starts the same channel or stops its DMA, this call returns only after
     /// that, also if the deadline has passed. A start with other buffers can take about 0.1 s
     /// longer than one with the same, and it does not end while the camera does not answer.
+    ///
+    /// An image can still come if the board becomes unusable during this call, see
+    /// [`Board::try_image`].
     ///
     /// # Errors
     ///
