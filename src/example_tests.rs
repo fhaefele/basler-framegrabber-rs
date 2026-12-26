@@ -5,6 +5,7 @@ use crate::Counter;
 use crate::board::Board;
 use crate::driver::Applet;
 use crate::driver::simulated::{Metadata, Simulated, camera};
+use crate::error::Error;
 use crate::parameter::{PixelFormat, Raw};
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use std::time::Duration;
 mod capture;
 
 use capture::shared::{Outcome, Setup};
-use capture::{Rig, Times, even_move, longest, outer_rows_match};
+use capture::{Rig, Times, even_move, link_error_rise, longest, outer_rows_match};
 
 const WIDTH: usize = 64;
 const HEIGHT: usize = 4;
@@ -219,6 +220,16 @@ fn a_missing_image_is_reported_with_the_errors_of_the_links() {
         "DMA 0: errors of the link that the camera counted meanwhile: Errors 0",
     ] {
         assert!(error.contains(part), "{part}: {error}");
+    }
+}
+
+#[test]
+fn both_failed_readings_of_link_errors_are_reported() {
+    let before = Error::UnknownChannel { channel: 1 };
+    let after = Error::NotAcquiring { channel: 1 };
+    let line = link_error_rise(Err(before.clone()), Err(after.clone()));
+    for error in [before, after] {
+        assert!(line.contains(&error.to_string()), "{line}");
     }
 }
 

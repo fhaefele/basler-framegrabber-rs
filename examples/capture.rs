@@ -669,11 +669,20 @@ impl<'a> Rig<'a> {
     }
 }
 
-fn link_error_rise(before: Result<LinkErrors, Error>, after: Result<LinkErrors, Error>) -> String {
+pub fn link_error_rise(
+    before: Result<LinkErrors, Error>,
+    after: Result<LinkErrors, Error>,
+) -> String {
     let (before, after) = match (before, after) {
         (Ok(before), Ok(after)) => (before, after),
-        (Err(error), _) | (_, Err(error)) => {
-            return format!("errors of the link that a camera counted: {error}");
+        // The second one can say that the camera was left with a changed setting.
+        (before, after) => {
+            let errors = [before.err(), after.err()].into_iter().flatten();
+            let errors: Vec<_> = errors.map(|error| error.to_string()).collect();
+            return format!(
+                "errors of the link that a camera counted: {}",
+                errors.join("; ")
+            );
         }
     };
     let mut line = format!(
