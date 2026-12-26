@@ -26,6 +26,8 @@
 //!   ends, so end it then. Until that, only what makes the outputs safe is possible:
 //!   stopping generators, setting the front outputs to ground, and readings. All else is
 //!   refused with [`Error::BoardUnusable`].
+//! - If a camera does not confirm its stop, it may still send, so the buffers of its channel
+//!   are kept and [`Board::close`] leaves the board open. End the process then as well.
 //! - If the last process that has the device `/dev/menable0` open dies during a transfer,
 //!   driver 5.6.0 frees the image memory before it stops the transfer, so the board can
 //!   write into memory that belongs to something else. This was found by reading the
