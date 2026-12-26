@@ -13,7 +13,7 @@ use std::time::Duration;
 mod capture;
 
 use capture::shared::{Outcome, Setup};
-use capture::{Rig, Times, even_move};
+use capture::{Rig, Times, even_move, longest};
 
 const WIDTH: usize = 64;
 const HEIGHT: usize = 4;
@@ -174,6 +174,13 @@ fn a_pause_before_the_last_image_is_visible_and_its_absence_too() {
     };
     assert_eq!(latest(143), expected("102.000 ms"));
     assert_eq!(latest(42), expected("1.000 ms"));
+}
+
+#[test]
+fn the_longest_time_is_shown_with_its_image() {
+    let times = [1, 4, 2].map(Duration::from_millis);
+    assert_eq!(longest(&times), "4ms at image 2");
+    assert_eq!(longest(&[]), "none");
 }
 
 #[test]
