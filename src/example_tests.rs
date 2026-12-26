@@ -17,6 +17,9 @@ use capture::{Rig, Times, even_move};
 
 const WIDTH: usize = 64;
 const HEIGHT: usize = 4;
+const RATE: f64 = 100.;
+/// The simulated clock has 1e9 ticks per second.
+const TICKS_PER_PULSE: u64 = 10_000_000;
 
 /// What goes wrong at one moment.
 #[derive(Clone, Copy, PartialEq)]
@@ -64,7 +67,7 @@ fn with_cameras(
             let count = (1, Applet::Counter(Counter::PulsesOut));
             *sim.state().words.entry(count).or_default() += 1;
             if sim.ring(0).is_some() {
-                deliver(sim, 0, sent);
+                deliver(sim, 0, sent, sent);
             }
             let Some((current, delivered)) = sim.ring(1) else {
                 continue;
@@ -79,7 +82,7 @@ fn with_cameras(
                 let again = ring.replace(current) == Some(current);
                 late = u32::from(again && wrong == Wrong::Late);
             }
-            deliver(sim, 1, position - late);
+            deliver(sim, 1, position - late, sent);
         }
     }));
     let board = Board::open_with(sim.clone(), None, &[]).unwrap();
@@ -89,7 +92,7 @@ fn with_cameras(
         height: HEIGHT as i64,
         format: PixelFormat::Mono8,
         exposure: 1000.,
-        rate: 100.,
+        rate: RATE,
     };
     let result = Rig::start(&board, &setup).and_then(|rig| test(&rig));
     board.close().unwrap();
@@ -97,12 +100,17 @@ fn with_cameras(
     result
 }
 
-fn deliver(sim: &Simulated, channel: u32, position: u32) {
+/// Transfers the image of the pulse with the number `sent`.
+fn deliver(sim: &Simulated, channel: u32, position: u32, sent: u32) {
     let pixel = |index| (index % WIDTH + index / WIDTH) as u32 + position;
     let pixels: Vec<_> = (0..WIDTH * HEIGHT)
         .map(|index| pixel(index) as u8)
         .collect();
-    sim.deliver_with(channel, &pixels, Metadata::default());
+    let metadata = Metadata {
+        ticks: Some(TICKS_PER_PULSE * u64::from(sent)),
+        ..Metadata::default()
+    };
+    sim.deliver_with(channel, &pixels, metadata);
 }
 
 #[test]
@@ -117,6 +125,20 @@ fn a_skipped_pulse_is_noticed_before_the_channel_stops() {
 }
 
 #[test]
+fn images_are_copied_and_accounted_for() {
+    let capture = |wrong, images| with_cameras(wrong, vec![8], |rig| rig.capture(images));
+    // Also if the generator sent more than asked for.
+    for images in [8, 5] {
+        capture(Wrong::Nothing, images).unwrap();
+    }
+    let error = capture(Wrong::Skips, 5).unwrap_err().to_string();
+    assert!(
+        error.contains("DMA 1: 7 images and 0 lost for 8 pulses"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_lost_image_is_reported_with_the_times_of_both_channels() {
     // 10 buffers.
     let error = with_cameras(Wrong::Nothing, vec![12], |rig| rig.capture(12));
@@ -126,6 +148,7 @@ fn a_lost_image_is_reported_with_the_times_of_both_channels() {
         "lost_since_start: 2",
         "DMA 0: taken later than the fastest image: this one 0.000 ms, the one before none; last copy none, last wait ",
         "DMA 1: taken later",
+        "The last copy step took the receiving thread none",
         "The buffers last for 100.000 ms",
     ] {
         assert!(error.contains(part), "{part}: {error}");
