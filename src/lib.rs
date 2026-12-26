@@ -8,8 +8,9 @@
 //!
 //! Keep triggers stopped until every channel has started. A frame number is local to
 //! one acquisition of one channel, and a timestamp describes a transfer. Neither proves
-//! that images were exposed together. [`Frame::missing_before`] and [`Board::lost`] tell about
-//! images that arrived while every buffer was occupied.
+//! that images were exposed together. [`Board::lost`] counts the
+//! images that arrived while every buffer was occupied, and [`Frame::missing_before`] also
+//! those that were refused with an error.
 //!
 //! Except for [`Board::close`], all methods take `&self`, so threads can share a board.
 //! Camera settings and writes wait for each other per channel, and writes to a front
@@ -42,7 +43,8 @@
 //! An expiring `FG_TIMEOUT` can hang the whole machine with driver 5.6.0. This crate turns
 //! it off before every start and refuses to start if it stays on. No other value can be
 //! set, and applet configuration files, which could contain one, cannot be loaded. The
-//! only limit for a wait is the deadline of [`Board::wait_image`].
+//! only limit for a wait is the deadline of [`Board::wait_image`], and a start or stop of
+//! the same channel can delay its end.
 //!
 //! # Supported hardware
 //!

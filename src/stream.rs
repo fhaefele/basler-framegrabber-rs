@@ -583,6 +583,11 @@ impl Board {
     /// waits at the deadline is still returned. Several threads can wait, also for the
     /// same channel. No other call is blocked meanwhile.
     ///
+    /// The deadline does not limit the time that the driver or the camera takes. While
+    /// another thread starts the same channel or stops its DMA, this call returns only after
+    /// that, also if the deadline has passed. A start with other buffers can take about 0.1 s
+    /// longer than one with the same, and it does not end while the camera does not answer.
+    ///
     /// # Errors
     ///
     /// [`Error::TransferSize`], [`Error::MissingTimestamp`] and [`Error::Discontinuity`]
