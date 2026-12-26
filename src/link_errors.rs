@@ -195,13 +195,15 @@ impl Board {
     fn link_error_names(&self, channel: &Channel) -> Result<Vec<String>> {
         let description = self.description(channel)?;
         let description = String::from_utf8_lossy(&description);
-        // Otherwise an unusable text would look like a camera without counters.
-        if !description.contains("<RegisterDescription") {
-            return Err(Error::UnexpectedValue {
-                channel: channel.camera.dma,
-                parameter: "camera description",
-                value: Value::Text(description.chars().take(40).collect()),
-            });
+        // Otherwise an unusable or cut text would look like a camera without counters.
+        for part in ["<RegisterDescription", "</RegisterDescription>"] {
+            if !description.contains(part) {
+                return Err(Error::UnexpectedValue {
+                    channel: channel.camera.dma,
+                    parameter: "camera description",
+                    value: Value::Text(format!("a text without {part}")),
+                });
+            }
         }
         Ok(entries(&description, SELECTOR.name()))
     }
@@ -444,6 +446,17 @@ mod tests {
         }
         let other = board.link_errors(0).unwrap();
         assert_eq!(other.since(&before), LinkErrorDifference::OtherCamera);
+    }
+
+    #[test]
+    fn a_cut_description_does_not_look_like_a_camera_without_counters() {
+        let (sim, board) = board();
+        let end = DESCRIPTION.find("<Enumeration").unwrap();
+        sim.state().xml = DESCRIPTION[..end].into();
+        let cut = board.link_errors(1);
+        assert!(matches!(cut, Err(Error::UnexpectedValue { .. })), "{cut:?}");
+        sim.state().xml = DESCRIPTION.into();
+        assert_eq!(board.link_errors(1).unwrap().counts().len(), 2);
     }
 
     #[test]
