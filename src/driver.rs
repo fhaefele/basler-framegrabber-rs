@@ -64,9 +64,9 @@ macro_rules! handles {
         // - The text cache of a camera, whose pointers the next call may invalidate, is
         //   used and copied under the same lock.
         // - The registers of the front outputs change only under `front_outputs`.
-        // - DMA, the state of its ring and the memory of the images are used only under
-        //   the channel's `stream` lock. The driver writes only to buffers that were not
-        //   taken.
+        // - DMA and the state of its ring are used only under the channel's `stream` lock.
+        // - The memory of a taken image is only read, by any thread. The driver writes to
+        //   it only after it was returned, and it is freed only when no image is held.
         // - Applet registers, counters and the clock are read without a lock. A read
         //   controls nothing, and returns the value from before or after a write that
         //   happens at the same time.
@@ -274,15 +274,8 @@ pub trait Driver: Send + Sync {
         buffers: &Buffers,
         status: Status,
     ) -> Call<u64>;
-    /// Takes the oldest waiting image out of the ring. Waits for one up to `timeout`
-    /// seconds.
-    fn take_image(
-        &self,
-        grabber: &Grabber,
-        channel: u32,
-        buffers: &Buffers,
-        timeout: u32,
-    ) -> Call<i64>;
+    /// Takes the oldest waiting image out of the ring. Fails at once if none waits.
+    fn take_image(&self, grabber: &Grabber, channel: u32, buffers: &Buffers) -> Call<i64>;
     fn image_field(
         &self,
         grabber: &Grabber,
@@ -300,7 +293,7 @@ pub trait Driver: Send + Sync {
         buffers: &Buffers,
         index: i64,
     ) -> Call<NonNull<u8>>;
-    /// Gives the buffer of a taken image back to the driver.
+    /// Gives the buffer of one taken image back to the driver.
     ///
     /// # Safety
     /// Nothing may read the image afterwards.

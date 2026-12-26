@@ -72,7 +72,7 @@ pub use board::{Board, Camera};
 pub use counter::{Count, Counter, CounterWidth};
 pub use error::{Error, Fault, Library, Operation, Result, Value};
 pub use parameter::{Limits, Parameter};
-pub use stream::Frame;
+pub use stream::{Frame, Image, Wait};
 
 /// The applet that must be installed on the board.
 pub const APPLET: &str = "Acq_QuadCXP12Area";

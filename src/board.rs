@@ -25,8 +25,8 @@ pub struct Camera {
 
 /// One connected camera with its DMA channel.
 ///
-/// Take `control` before `stream`. Only `stream` is held while an image is copied, so
-/// that a trigger can be switched meanwhile.
+/// Take `control` before `stream`. Only `stream` is held while an image is taken, so that
+/// a trigger can be switched meanwhile, and none while images are read or waited for.
 pub(crate) struct Channel {
     pub camera: Camera,
     pub handle: CameraHandle,
@@ -45,6 +45,8 @@ pub(crate) struct Control {
     /// The camera may be sending images. Independent of the buffers, because a camera
     /// that lost its link never confirms a stop.
     pub camera_running: bool,
+    /// How often acquisition was started.
+    pub starts: u64,
     /// The event for missing camera responses while the driver may still have its
     /// callback, or 0. Tells what to remove, not whether counting works.
     pub registered_event: u64,
@@ -252,7 +254,9 @@ impl Board {
             }
         }
         for channel in &self.channels {
-            failures.extend(self.stop_channel(channel, &mut lock(&channel.control)));
+            // SAFETY: Images borrow the board, which is borrowed exclusively here. A count
+            // of held images can only come from forgotten ones, which nothing reads.
+            failures.extend(unsafe { self.stop_channel(channel, &mut lock(&channel.control)) });
             failures.extend(self.disable_missed_events(channel));
         }
         self.add_unusable(&mut failures);

@@ -4,6 +4,10 @@ use crate::error::{Error, Result, Value};
 use crate::parameter::{
     self, BitAlignment, BufferFormat, LinkFormat, PixelFormat, Reading, TriggerState,
 };
+use std::fmt;
+use std::mem::ManuallyDrop;
+use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 
 /// Acquisition on one channel, from the allocation of its buffers until they are free.
 pub(crate) struct Stream {
@@ -13,18 +17,157 @@ pub(crate) struct Stream {
     last: u64,
     /// The start has succeeded and no stop was requested.
     delivering: bool,
+    /// Tells this acquisition from later ones on the same channel.
+    start: u64,
+    /// Images that the caller holds. They read the buffers without a lock.
+    borrowed: usize,
+    /// What failed while images were dropped, until a call can return it.
+    unreported: Vec<Error>,
     /// The driver may write into the buffers, so they must stay.
     dma_running: bool,
 }
 
-/// One delivered image.
+/// How often a waiting call looks for an image. The vendor's own wait uses a whole
+/// processor core and cannot tell a stop from its time limit.
+const POLL_INTERVAL: Duration = Duration::from_micros(250);
+
+/// What the driver says about one delivered image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
-    /// Counts the images of this acquisition from 1, with 64 bits.
+    /// Counts the images of this acquisition from 1, with 64 bits. Lost images count too.
     pub number: u64,
-    /// When the image was transferred, in ticks of [`Board::frequency`], with 64 bits.
+    /// Images between the previous delivered one and this one that were not delivered.
+    /// They were lost, or refused with an error such as [`Error::TransferSize`].
+    pub missing: u64,
+    /// Images that the driver had discarded since the start when this one was taken,
+    /// because every buffer was occupied. It covers all losses before this image, and can
+    /// include later ones, which show as `missing` only at the image after them.
+    pub lost: u64,
+    /// When the transfer ended, in ticks of [`Board::frequency`], with 64 bits.
     pub ticks: u64,
+    /// The transferred length, which is always that of a whole image.
     pub bytes: usize,
+}
+
+/// The result of [`Board::wait_image`].
+#[derive(Debug)]
+#[must_use]
+pub enum Wait<'a> {
+    Image(Image<'a>),
+    /// The deadline passed. The channel still runs.
+    TimedOut,
+    /// [`Board::stop`] was called for this channel.
+    Stopped,
+}
+
+/// A delivered image in the memory that the board wrote it to.
+///
+/// The driver does not touch this buffer until the image is released or dropped, so an
+/// image that is held for long leaves fewer buffers for the next ones. Images can be
+/// read and released on any thread. While one is held, its channel cannot be stopped and
+/// its board cannot be closed:
+///
+/// ```compile_fail,E0505
+/// # use basler_framegrabber::{Board, Result};
+/// fn close_too_early(board: Board) -> Result<()> {
+///     let image = board.try_image(0)?;
+///     board.close()?;
+///     drop(image);
+///     Ok(())
+/// }
+/// ```
+pub struct Image<'a> {
+    board: &'a Board,
+    channel: &'a Channel,
+    /// The vendor's number of the buffer.
+    index: i64,
+    pixels: NonNull<u8>,
+    format: PixelFormat,
+    frame: Frame,
+}
+
+// SAFETY: The pixels are plain memory that nobody writes while the image exists. All else
+// is `Send` and `Sync`, and the buffer goes back under the lock of the channel.
+unsafe impl Send for Image<'_> {}
+// SAFETY: As above. A shared image only reads.
+unsafe impl Sync for Image<'_> {}
+
+impl Image<'_> {
+    pub fn frame(&self) -> Frame {
+        self.frame
+    }
+
+    /// The DMA channel that delivered the image.
+    pub fn channel(&self) -> u32 {
+        self.channel.camera.dma
+    }
+
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    /// The bytes as the board wrote them. Pixels above 8 bits are little-endian 16-bit
+    /// words with the value in the high bits, see [`Image::copy_to`].
+    pub fn raw(&self) -> &[u8] {
+        // SAFETY: The transfer filled exactly one buffer with this many bytes. The driver
+        // leaves it alone until it is returned, and it is not freed while `borrowed`
+        // counts this image or the board is borrowed.
+        unsafe { std::slice::from_raw_parts(self.pixels.as_ptr(), self.frame.bytes) }
+    }
+
+    /// Copies the pixels. Those above 8 bits become native `u16` with the value in the
+    /// low bits. `out` must have [`Frame::bytes`] bytes.
+    pub fn copy_to(&self, out: &mut [u8]) -> Result<()> {
+        if out.len() != self.frame.bytes {
+            return Err(Error::DestinationSize {
+                channel: self.channel(),
+                expected: self.frame.bytes,
+                actual: out.len(),
+            });
+        }
+        unpack(self.raw(), out, self.format);
+        Ok(())
+    }
+
+    /// Gives the buffer back to the driver. Dropping the image does the same, but then a
+    /// failure is returned by the next call that takes an image from this channel or
+    /// stops it.
+    pub fn release(self) -> Result<()> {
+        // The destructor must not return the buffer again.
+        let image = ManuallyDrop::new(self);
+        match lock(&image.channel.stream).as_mut() {
+            Some(stream) => image.give_back(stream),
+            None => Ok(()),
+        }
+    }
+
+    /// Must be called once, by whoever ends the image. The stream exists because
+    /// `borrowed` counts the image.
+    fn give_back(&self, stream: &mut Stream) -> Result<()> {
+        stream.borrowed -= 1;
+        // SAFETY: The image ends with this call, so nothing reads it any more.
+        unsafe { self.board.return_buffer(self.channel(), stream, self.index) }
+    }
+}
+
+impl Drop for Image<'_> {
+    fn drop(&mut self) {
+        if let Some(stream) = lock(&self.channel.stream).as_mut()
+            && let Err(error) = self.give_back(stream)
+        {
+            stream.unreported.push(error);
+        }
+    }
+}
+
+impl fmt::Debug for Image<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Image")
+            .field("channel", &self.channel())
+            .field("frame", &self.frame)
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,12 +249,16 @@ impl Board {
             .driver
             .allocate_buffers(self.grabber(), layout.total, buffers)
             .map_err(|fault| fault.on(dma))?;
+        control.starts += 1;
         // What may run is noted before each call, because it may run after a failed one.
         let stream = stream.insert(Stream {
             buffers: allocated,
             layout,
             last: 0,
             delivering: false,
+            start: control.starts,
+            borrowed: 0,
+            unreported: vec![],
             dma_running: true,
         });
         // The grabber must listen before the camera sends, or it may start in the
@@ -198,8 +345,13 @@ impl Board {
         }
     }
 
-    /// Stops acquisition and frees the buffers with all images that were not copied.
-    /// Does nothing on a stopped channel.
+    /// Stops acquisition and frees the buffers with all images that were not taken.
+    /// Does nothing on a stopped channel. Read [`Board::lost`] before.
+    ///
+    /// From this call on the channel gives no more images, and [`Board::wait_image`]
+    /// returns [`Wait::Stopped`] on every thread. While images are still held this is
+    /// all that happens, and the error is [`Error::ImagesBorrowed`]. Release them and call
+    /// this again.
     ///
     /// The camera and DMA are both stopped, whichever fails. Calling this again repeats
     /// what failed.
@@ -209,20 +361,40 @@ impl Board {
     /// only the end of the process gives the board back.
     pub fn stop(&self, channel: u32) -> Result<()> {
         let channel = self.channel(channel)?;
-        let mut failures = self.stop_channel(channel, &mut lock(&channel.control));
+        let mut control = lock(&channel.control);
+        if let Some(stream) = lock(&channel.stream).as_mut() {
+            stream.delivering = false;
+            if stream.borrowed > 0 {
+                return Err(Error::ImagesBorrowed {
+                    channel: channel.camera.dma,
+                    count: stream.borrowed,
+                });
+            }
+        }
+        // SAFETY: No image is held, and there will be no new one, because `delivering` is
+        // set only by a start, which needs the lock that is held here.
+        let mut failures = unsafe { self.stop_channel(channel, &mut control) };
         self.add_unusable(&mut failures);
         Error::from_failures(failures)
     }
 
-    pub(crate) fn stop_channel(&self, channel: &Channel, control: &mut Control) -> Vec<Error> {
+    /// # Safety
+    /// Nothing may hold an image of this channel.
+    pub(crate) unsafe fn stop_channel(
+        &self,
+        channel: &Channel,
+        control: &mut Control,
+    ) -> Vec<Error> {
         let dma = channel.camera.dma;
         let mut failures = vec![];
+        // Without the lock of the stream, so that waiting calls can end meanwhile.
         failures.extend(self.stop_camera(channel, control).err());
         let mut slot = lock(&channel.stream);
         let Some(stream) = slot.as_mut() else {
             return failures;
         };
         stream.delivering = false;
+        failures.append(&mut stream.unreported);
         if stream.dma_running {
             match self.driver.stop_dma(self.grabber(), dma, &stream.buffers) {
                 Ok(()) => stream.dma_running = false,
@@ -238,8 +410,8 @@ impl Board {
             }
         }
         if !stream.dma_running && self.driver.ownership().usable().is_ok() {
-            // SAFETY: DMA has stopped, and images are read only under the lock that is
-            // held here. The handle is dropped after success.
+            // SAFETY: DMA has stopped, and the caller states that nothing reads an image.
+            // The handle is dropped after success.
             match unsafe { self.driver.free_buffers(self.grabber(), &stream.buffers) } {
                 Ok(()) => *slot = None,
                 Err(fault) => failures.push(fault.on(dma)),
@@ -270,28 +442,23 @@ impl Board {
 
     /// Images discarded since the start because every buffer was occupied. The vendor
     /// does not document the width of the driver's counter.
+    ///
+    /// Each [`Frame`] carries this count as well. Call this after the last image to find
+    /// losses that no later image shows.
     pub fn lost(&self, channel: u32) -> Result<u64> {
+        self.running_status(channel, Status::Lost)
+    }
+
+    /// Images that wait to be taken.
+    pub fn waiting(&self, channel: u32) -> Result<u64> {
+        self.running_status(channel, Status::Waiting)
+    }
+
+    fn running_status(&self, channel: u32, status: Status) -> Result<u64> {
         let channel = self.channel(channel)?;
         let mut stream = lock(&channel.stream);
         let stream = running(stream.as_mut(), channel.camera.dma)?;
-        self.status(channel, stream, Status::Lost)
-    }
-
-    /// Images that wait to be copied, or [`Error::LostImages`] once one was lost.
-    pub fn ready(&self, channel: u32) -> Result<u64> {
-        let channel = self.channel(channel)?;
-        let mut stream = lock(&channel.stream);
-        self.waiting(channel, running(stream.as_mut(), channel.camera.dma)?)
-    }
-
-    fn waiting(&self, channel: &Channel, stream: &Stream) -> Result<u64> {
-        match self.status(channel, stream, Status::Lost)? {
-            0 => self.status(channel, stream, Status::Waiting),
-            count => Err(Error::LostImages {
-                channel: channel.camera.dma,
-                count,
-            }),
-        }
+        self.status(channel, stream, status)
     }
 
     fn status(&self, channel: &Channel, stream: &Stream, status: Status) -> Result<u64> {
@@ -301,53 +468,100 @@ impl Board {
             .map_err(|fault| fault.on(dma))
     }
 
-    /// Copies the next image, or returns `None` if there is none yet.
-    ///
-    /// Pixels above 8 bits arrive as native `u16` with the value in the low bits.
-    /// `out` must have the size of one image. Its content is undefined after an error.
-    pub fn try_copy(&self, channel: u32, out: &mut [u8]) -> Result<Option<Frame>> {
+    /// Takes the oldest image that waits, or returns `None` if there is none yet.
+    pub fn try_image(&self, channel: u32) -> Result<Option<Image<'_>>> {
         let channel = self.channel(channel)?;
+        let mut stream = lock(&channel.stream);
+        self.take(channel, running(stream.as_mut(), channel.camera.dma)?)
+    }
+
+    /// Takes the oldest image, and waits for one until `deadline` if there is none.
+    ///
+    /// The channel is polled every 250 µs and the thread sleeps in between. An image that
+    /// waits at the deadline is still returned. Several threads can wait, also for the
+    /// same channel. No other call is blocked meanwhile.
+    ///
+    /// ```no_run
+    /// # use basler_framegrabber::{Board, Result, Wait};
+    /// # use std::time::{Duration, Instant};
+    /// /// Receives one image of each camera before it copies any of them.
+    /// fn receive(board: &Board, pixels: &mut [Vec<u8>; 2]) -> Result<bool> {
+    ///     let deadline = Instant::now() + Duration::from_millis(100);
+    ///     let (Wait::Image(left), Wait::Image(right)) =
+    ///         (board.wait_image(0, deadline)?, board.wait_image(1, deadline)?)
+    ///     else {
+    ///         return Ok(false);
+    ///     };
+    ///     for (image, pixels) in [left, right].into_iter().zip(pixels) {
+    ///         image.copy_to(pixels)?;
+    ///         image.release()?;
+    ///     }
+    ///     Ok(true)
+    /// }
+    /// ```
+    pub fn wait_image(&self, channel: u32, deadline: Instant) -> Result<Wait<'_>> {
+        let channel = self.channel(channel)?;
+        let start = running(lock(&channel.stream).as_mut(), channel.camera.dma)?.start;
+        loop {
+            let mut slot = lock(&channel.stream);
+            // The channel may have been stopped and started again during the sleep.
+            let same = |stream: &&mut Stream| stream.delivering && stream.start == start;
+            let Some(stream) = slot.as_mut().filter(same) else {
+                return Ok(Wait::Stopped);
+            };
+            if let Some(image) = self.take(channel, stream)? {
+                return Ok(Wait::Image(image));
+            }
+            drop(slot);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(Wait::TimedOut);
+            }
+            std::thread::sleep(remaining.min(POLL_INTERVAL));
+        }
+    }
+
+    fn take<'a>(&'a self, channel: &'a Channel, stream: &mut Stream) -> Result<Option<Image<'a>>> {
         let dma = channel.camera.dma;
         self.driver.ownership().usable()?;
-        let mut stream = lock(&channel.stream);
-        let stream = running(stream.as_mut(), dma)?;
-        if out.len() != stream.layout.bytes {
-            return Err(Error::DestinationSize {
-                channel: dma,
-                expected: stream.layout.bytes,
-                actual: out.len(),
-            });
+        if let Some(error) = stream.unreported.pop() {
+            return Err(error);
         }
-        if self.waiting(channel, stream)? == 0 {
+        if self.status(channel, stream, Status::Waiting)? == 0 {
             return Ok(None);
         }
         let index = self
             .driver
-            .take_image(self.grabber(), dma, &stream.buffers, 0)
+            .take_image(self.grabber(), dma, &stream.buffers)
             .map_err(|fault| fault.on(dma))?;
-        let delivery = self.copy_image(channel, stream, index, out);
-        // SAFETY: The copy has ended, and nothing else reads this image.
-        let returned = unsafe {
-            self.driver
-                .return_buffer(self.grabber(), dma, &stream.buffers, index)
-        };
-        match returned {
-            Ok(()) => delivery.map(Some),
-            Err(fault) => Err(Error::BufferNotReturned {
-                channel: dma,
-                delivery: delivery.map_err(Box::new),
-                fault,
-            }),
+        match self.inspect(channel, stream, index) {
+            Ok((frame, pixels)) => {
+                stream.last = frame.number;
+                stream.borrowed += 1;
+                Ok(Some(Image {
+                    board: self,
+                    channel,
+                    index,
+                    pixels,
+                    format: stream.layout.format,
+                    frame,
+                }))
+            }
+            Err(error) => {
+                // SAFETY: Nothing has read this image.
+                let returned = unsafe { self.return_buffer(dma, stream, index) };
+                Err(error.with_failures(returned.err().into_iter().collect()))
+            }
         }
     }
 
-    fn copy_image(
+    /// Checks a taken image and finds its pixels.
+    fn inspect(
         &self,
         channel: &Channel,
-        stream: &mut Stream,
+        stream: &Stream,
         index: i64,
-        out: &mut [u8],
-    ) -> Result<Frame> {
+    ) -> Result<(Frame, NonNull<u8>)> {
         let dma = channel.camera.dma;
         let field = |field| {
             self.driver
@@ -357,7 +571,9 @@ impl Board {
         let number = field(ImageField::Number)?;
         let bytes = field(ImageField::Bytes)?;
         let ticks = field(ImageField::Ticks)?;
-        if stream.last.checked_add(1) != Some(number) {
+        // After the image was taken, so that no loss before it is left out.
+        let lost = self.status(channel, stream, Status::Lost)?;
+        if number <= stream.last {
             return Err(Error::Discontinuity {
                 channel: dma,
                 previous: stream.last,
@@ -378,20 +594,29 @@ impl Board {
                 number,
             });
         }
-        let image = self
+        let pixels = self
             .driver
             .image(self.grabber(), dma, &stream.buffers, index)
             .map_err(|fault| fault.on(dma))?;
-        // SAFETY: The transfer filled exactly one buffer of this size, and the driver
-        // leaves it alone until it is returned after this copy.
-        let pixels = unsafe { std::slice::from_raw_parts(image.as_ptr(), stream.layout.bytes) };
-        unpack(pixels, out, stream.layout.format);
-        stream.last = number;
-        Ok(Frame {
+        let frame = Frame {
             number,
+            missing: number - stream.last - 1,
+            lost,
             ticks,
             bytes: stream.layout.bytes,
-        })
+        };
+        Ok((frame, pixels))
+    }
+
+    /// # Safety
+    /// Nothing may read the image any more.
+    unsafe fn return_buffer(&self, channel: u32, stream: &Stream, index: i64) -> Result<()> {
+        // SAFETY: As stated by the caller.
+        let returned = unsafe {
+            self.driver
+                .return_buffer(self.grabber(), channel, &stream.buffers, index)
+        };
+        returned.map_err(|fault| Error::BufferNotReturned { channel, fault })
     }
 }
 
@@ -444,6 +669,16 @@ mod tests {
         (sim, board)
     }
 
+    /// Takes an image that must be there.
+    fn image(board: &Board, channel: u32) -> Image<'_> {
+        board.try_image(channel).unwrap().expect("an image waits")
+    }
+
+    /// Far enough that a test which reaches it has failed.
+    fn late() -> Instant {
+        Instant::now() + Duration::from_secs(20)
+    }
+
     fn on_channel(operation: Operation, library: Library, code: i32) -> Error {
         Error::Driver {
             channel: Some(1),
@@ -454,23 +689,264 @@ mod tests {
     #[test]
     fn images_arrive_in_order_with_their_metadata() {
         let (sim, board) = running_board();
-        let mut out = [0; 8];
-        assert_eq!(board.try_copy(1, &mut out), Ok(None));
+        assert!(board.try_image(1).unwrap().is_none());
         for round in 1..=3 * u64::from(BUFFERS) {
-            let image = IMAGE.map(|pixel| pixel + 10 * round as u8);
-            sim.deliver(1, &image);
-            assert_eq!(board.ready(1), Ok(1));
+            let pixels = IMAGE.map(|pixel| pixel + 10 * round as u8);
+            sim.deliver(1, &pixels);
+            assert_eq!(board.waiting(1), Ok(1));
+            let image = image(&board, 1);
             assert_eq!(
-                board.try_copy(1, &mut out),
-                Ok(Some(Frame {
+                image.frame(),
+                Frame {
                     number: round,
+                    missing: 0,
+                    lost: 0,
                     ticks: 1000 * round,
                     bytes: 8
-                }))
+                }
             );
-            assert_eq!(out, image);
+            assert_eq!((image.channel(), image.raw()), (1, &pixels[..]));
+            image.release().unwrap();
         }
         board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn held_images_of_all_channels_stay_unchanged_while_their_rings_overflow() {
+        let (sim, board) = running_board();
+        board.start(0, BUFFERS).unwrap();
+        let pixels = |channel: u8, number: u8| [100 * channel + number; 8];
+        for channel in [0, 1] {
+            sim.deliver(channel.into(), &pixels(channel, 1));
+            sim.deliver(channel.into(), &pixels(channel, 2));
+        }
+        let held = [image(&board, 1), image(&board, 0), image(&board, 1)];
+        for number in 3..20 {
+            sim.deliver(0, &pixels(0, number));
+            sim.deliver(1, &pixels(1, number));
+        }
+        // Other threads may read and release them.
+        std::thread::scope(|scope| {
+            for (image, expected) in held.into_iter().zip([(1, 1), (0, 1), (1, 2)]) {
+                scope.spawn(move || {
+                    let (channel, number) = expected;
+                    assert_eq!(image.frame().number, number.into());
+                    assert_eq!(image.raw(), pixels(channel, number));
+                });
+            }
+        });
+        // One more buffer was occupied on channel 1.
+        assert_eq!([0, 1].map(|channel| board.waiting(channel)), [Ok(2), Ok(1)]);
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn each_buffer_goes_back_when_its_own_image_ends() {
+        let (sim, board) = running_board();
+        for _ in 0..BUFFERS {
+            sim.deliver(1, &IMAGE);
+        }
+        let [first, second, third] = [(); 3].map(|()| image(&board, 1));
+        sim.take_steps();
+        drop(second);
+        third.release().unwrap();
+        let returned = |buffer| format!("return a buffer 1: {buffer}");
+        assert_eq!(summary(&sim.take_steps()), [returned(2), returned(3)]);
+        drop(first);
+        assert_eq!(summary(&sim.take_steps()), [returned(1)]);
+    }
+
+    #[test]
+    fn pixels_are_copied_in_the_format_of_the_camera() {
+        let (sim, board) = board();
+        board.write(1, PIXEL_FORMAT, PixelFormat::Mono12).unwrap();
+        board.start(1, BUFFERS).unwrap();
+        let values: [u16; 8] = [0, 1, 0x123, 0xabc, 0xfff, 5, 6, 7];
+        let packed: Vec<u8> = values.iter().flat_map(|v| (v << 4).to_le_bytes()).collect();
+        sim.deliver(1, &packed);
+        let image = image(&board, 1);
+        assert_eq!(image.format(), PixelFormat::Mono12);
+        assert_eq!(image.raw(), packed);
+        let mut out = [0; 16];
+        image.copy_to(&mut out).unwrap();
+        let copied = out.as_chunks::<2>().0;
+        assert!(copied.iter().map(|v| u16::from_ne_bytes(*v)).eq(values));
+        assert_eq!(
+            image.copy_to(&mut [0; 17]),
+            Err(Error::DestinationSize {
+                channel: 1,
+                expected: 16,
+                actual: 17,
+            })
+        );
+    }
+
+    #[test]
+    fn a_wait_returns_an_image_that_arrives_meanwhile() {
+        let (sim, board) = running_board();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| board.wait_image(1, late()));
+            // The waiting thread has looked at least once.
+            sim.await_step(Operation::ReadStatus);
+            sim.deliver(1, &IMAGE);
+            let Ok(Wait::Image(image)) = waiting.join().unwrap() else {
+                panic!("the image must be returned");
+            };
+            assert_eq!(image.raw(), IMAGE);
+        });
+    }
+
+    #[test]
+    fn a_wait_ends_at_its_deadline_without_a_busy_loop() {
+        let (sim, board) = running_board();
+        let polls = || sim.count_steps(Operation::ReadStatus);
+        let (before, begin) = (polls(), Instant::now());
+        let deadline = begin + Duration::from_millis(30);
+        assert!(matches!(board.wait_image(1, deadline), Ok(Wait::TimedOut)));
+        let (end, polls) = (Instant::now(), polls() - before);
+        assert!(end >= deadline);
+        // One look before each sleep of at least the interval, except for the last sleep.
+        let sleeps = (end - begin).as_micros() / POLL_INTERVAL.as_micros();
+        assert!(
+            polls as u128 <= sleeps + 2,
+            "{polls} looks, {sleeps} sleeps"
+        );
+        assert!(polls >= 2);
+
+        // An image that waits is returned even if the deadline has passed.
+        sim.deliver(1, &IMAGE);
+        assert!(matches!(board.wait_image(1, begin), Ok(Wait::Image(_))));
+        assert!(matches!(board.wait_image(1, begin), Ok(Wait::TimedOut)));
+    }
+
+    #[test]
+    fn a_stop_ends_every_wait_for_this_channel_only() {
+        let (sim, board) = running_board();
+        board.start(0, BUFFERS).unwrap();
+        std::thread::scope(|scope| {
+            let stopped = [(); 2].map(|()| scope.spawn(|| board.wait_image(1, late())));
+            let other = scope.spawn(|| board.wait_image(0, late()));
+            while sim.count_steps(Operation::ReadStatus) < 30 {
+                std::thread::yield_now();
+            }
+            board.stop(1).unwrap();
+            for wait in stopped {
+                assert!(matches!(wait.join().unwrap(), Ok(Wait::Stopped)));
+            }
+            sim.deliver(0, &IMAGE);
+            assert!(matches!(other.join().unwrap(), Ok(Wait::Image(_))));
+        });
+        assert_eq!(
+            board.wait_image(1, late()).map(drop),
+            Err(Error::NotAcquiring { channel: 1 })
+        );
+    }
+
+    #[test]
+    fn a_wait_ends_before_a_slow_camera_has_stopped() {
+        let (sim, board) = running_board();
+        sim.state().camera_stop_delay = Duration::from_millis(300);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| (board.wait_image(1, late()), Instant::now()));
+            sim.await_step(Operation::ReadStatus);
+            board.stop(1).unwrap();
+            let stopped = Instant::now();
+            let (wait, ended) = waiting.join().unwrap();
+            assert!(matches!(wait, Ok(Wait::Stopped)));
+            assert!(ended < stopped);
+        });
+    }
+
+    #[test]
+    fn a_wait_does_not_continue_in_a_later_acquisition() {
+        let (sim, board) = running_board();
+        std::thread::scope(|scope| {
+            let channel = board.channel(1).unwrap();
+            let waiting = scope.spawn(|| board.wait_image(1, late()));
+            sim.await_step(Operation::ReadStatus);
+            // As if it had slept through a stop and the next start.
+            let mut slot = lock(&channel.stream);
+            let stream = slot.as_mut().unwrap();
+            stream.start += 1;
+            drop(slot);
+            assert!(matches!(waiting.join().unwrap(), Ok(Wait::Stopped)));
+        });
+        // Each start has its own number.
+        let start = || {
+            lock(&board.channel(1).unwrap().stream)
+                .as_ref()
+                .unwrap()
+                .start
+        };
+        board.stop(1).unwrap();
+        board.start(1, BUFFERS).unwrap();
+        let first = start();
+        board.stop(1).unwrap();
+        board.start(1, BUFFERS).unwrap();
+        assert_ne!(start(), first);
+    }
+
+    #[test]
+    fn a_channel_is_not_stopped_while_an_image_is_held() {
+        let (sim, board) = running_board();
+        for _ in 0..3 {
+            sim.deliver(1, &IMAGE);
+        }
+        let [first, second] = [(); 2].map(|()| image(&board, 1));
+        sim.take_steps();
+        let held = |count| Err(Error::ImagesBorrowed { channel: 1, count });
+        assert_eq!(board.stop(1), held(2));
+        drop(first);
+        assert_eq!(board.stop(1), held(1));
+        assert_eq!(
+            summary(&sim.take_steps()),
+            ["return a buffer 1: 1"],
+            "neither the camera nor DMA is stopped"
+        );
+        assert_eq!(second.raw(), IMAGE);
+        // No more images, or a consumer could keep the channel from stopping for ever.
+        let refused = Err(Error::NotAcquiring { channel: 1 });
+        assert_eq!(board.try_image(1).map(drop), refused);
+        assert_eq!(board.start(1, 2), Err(Error::Acquiring { channel: 1 }));
+        drop(second);
+        board.stop(1).unwrap();
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn a_stop_that_is_refused_ends_waits_as_well() {
+        let (sim, board) = running_board();
+        sim.deliver(1, &IMAGE);
+        let held = image(&board, 1);
+        std::thread::scope(|scope| {
+            let looks = sim.count_steps(Operation::ReadStatus);
+            let waiting = scope.spawn(|| board.wait_image(1, late()));
+            while sim.count_steps(Operation::ReadStatus) == looks {
+                std::thread::yield_now();
+            }
+            board.stop(1).unwrap_err();
+            assert!(matches!(waiting.join().unwrap(), Ok(Wait::Stopped)));
+        });
+        drop(held);
+    }
+
+    #[test]
+    fn a_forgotten_image_blocks_a_stop_but_not_the_release() {
+        let (sim, board) = running_board();
+        sim.deliver(1, &IMAGE);
+        std::mem::forget(image(&board, 1));
+        let held = Error::ImagesBorrowed {
+            channel: 1,
+            count: 1,
+        };
+        assert_eq!(board.stop(1), Err(held));
+        board.close().unwrap();
+        // The simulated board cannot know that nothing reads the image any more.
+        let violations = std::mem::take(&mut sim.state().violations);
+        assert_eq!(violations, ["free DMA buffers: an image is in use"]);
         sim.assert_released();
     }
 
@@ -668,7 +1144,7 @@ mod tests {
             );
             for channel in [0, 1] {
                 assert_eq!(
-                    board.try_copy(channel, &mut [0; 8]),
+                    board.try_image(channel).map(drop),
                     Err(Error::NotAcquiring { channel })
                 );
             }
@@ -735,7 +1211,8 @@ mod tests {
             ["stop the camera 1", "stop DMA 1"]
         );
 
-        assert_eq!(board.try_copy(0, &mut [0; 8]), Err(unusable.clone()));
+        assert_eq!(board.try_image(0).map(drop), Err(unusable.clone()));
+        assert_eq!(board.wait_image(0, late()).map(drop), Err(unusable.clone()));
         assert_eq!(board.start(1, BUFFERS), Err(unusable.clone()));
         for state in [TriggerState::Active, TriggerState::SyncStop] {
             let written = board.write(0, TRIGGER_STATE, state);
@@ -837,53 +1314,65 @@ mod tests {
     }
 
     #[test]
-    fn images_lost_on_one_channel_do_not_stop_the_other() {
+    fn lost_images_are_counted_and_leave_a_gap_on_their_channel_only() {
         let (sim, board) = running_board();
         board.start(0, BUFFERS).unwrap();
+        let frame = |channel| {
+            let Frame {
+                number,
+                missing,
+                lost,
+                ..
+            } = image(&board, channel).frame();
+            (number, missing, lost)
+        };
         for _ in 0..BUFFERS + 2 {
             sim.deliver(1, &IMAGE);
         }
         sim.deliver(0, &IMAGE);
-        let lost = Error::LostImages {
-            channel: 1,
-            count: 2,
-        };
-        assert_eq!(board.lost(1), Ok(2));
-        assert_eq!(board.ready(1), Err(lost.clone()));
-        assert_eq!(board.try_copy(1, &mut [0; 8]), Err(lost));
-        assert_eq!(board.lost(0), Ok(0));
-        assert!(board.try_copy(0, &mut [0; 8]).unwrap().is_some());
+        assert_eq!([0, 1].map(|channel| board.lost(channel)), [Ok(0), Ok(2)]);
+        // Images 4 and 5 are lost already, but the gap comes later.
+        assert_eq!(
+            [(); 3].map(|()| frame(1)),
+            [(1, 0, 2), (2, 0, 2), (3, 0, 2)]
+        );
+        // The driver had directed image 6 to its spare buffer.
+        sim.deliver(1, &IMAGE);
+        assert!(board.try_image(1).unwrap().is_none());
+        assert_eq!(board.lost(1), Ok(3));
+        sim.deliver(1, &IMAGE);
+        sim.deliver(1, &IMAGE);
+        assert_eq!([(); 2].map(|()| frame(1)), [(7, 3, 3), (8, 0, 3)]);
+        assert_eq!(frame(0), (1, 0, 0));
     }
 
     #[test]
     fn a_damaged_delivery_is_refused_and_its_buffer_returned() {
+        let correct = Metadata::default;
+        let discontinuity = |actual| Error::Discontinuity {
+            channel: 1,
+            previous: 1,
+            actual,
+        };
         for (metadata, expected) in [
             (
                 Metadata {
-                    number: Some(3),
-                    ..Metadata::default()
+                    number: Some(1),
+                    ..correct()
                 },
-                Error::Discontinuity {
-                    channel: 1,
-                    previous: 1,
-                    actual: 3,
-                },
+                discontinuity(1),
             ),
             (
                 Metadata {
-                    number: Some(1),
-                    ..Metadata::default()
+                    number: Some(0),
+                    ..correct()
                 },
-                Error::Discontinuity {
-                    channel: 1,
-                    previous: 1,
-                    actual: 1,
-                },
+                discontinuity(0),
             ),
             (
                 Metadata {
                     bytes: Some(7),
-                    ..Metadata::default()
+                    ..correct()
                 },
                 Error::TransferSize {
                     channel: 1,
@@ -895,7 +1384,7 @@ mod tests {
             (
                 Metadata {
                     ticks: Some(0),
-                    ..Metadata::default()
+                    ..correct()
                 },
                 Error::MissingTimestamp {
                     channel: 1,
@@ -905,51 +1394,72 @@ mod tests {
         ] {
             let (sim, board) = running_board();
             sim.deliver(1, &IMAGE);
-            board.try_copy(1, &mut [0; 8]).unwrap();
+            drop(image(&board, 1));
             sim.deliver_with(1, &IMAGE, metadata);
-            assert_eq!(board.try_copy(1, &mut [0; 8]), Err(expected));
-            // The simulated board counts buffers that were not returned.
+            sim.deliver(1, &IMAGE);
+            assert_eq!(board.try_image(1).map(drop), Err(expected));
+            // The next image tells that one is missing.
+            assert_eq!(image(&board, 1).frame().missing, 1);
+            for _ in 0..BUFFERS {
+                sim.deliver(1, &IMAGE);
+            }
+            assert_eq!(board.lost(1), Ok(0), "all buffers are back");
             board.close().unwrap();
             sim.assert_released();
         }
     }
 
     #[test]
-    fn a_buffer_that_was_not_returned_reports_what_became_of_its_image() {
-        let returned = fault(Operation::ReturnBuffer, Library::Fglib5, -9);
+    fn a_buffer_that_does_not_go_back_is_reported_once() {
+        let returned = Error::BufferNotReturned {
+            channel: 1,
+            fault: fault(Operation::ReturnBuffer, Library::Fglib5, -9),
+        };
+        let board = || {
+            let (sim, board) = running_board();
+            sim.fail(Operation::ReturnBuffer, 1, -9);
+            sim.deliver(1, &IMAGE);
+            (sim, board)
+        };
 
-        let (sim, board) = running_board();
-        sim.fail(Operation::ReturnBuffer, 1, -9);
-        sim.deliver(1, &IMAGE);
-        let mut out = [0; 8];
-        assert_eq!(
-            board.try_copy(1, &mut out),
-            Err(Error::BufferNotReturned {
-                channel: 1,
-                delivery: Ok(Frame {
-                    number: 1,
-                    ticks: 1000,
-                    bytes: 8
-                }),
-                fault: returned.clone(),
-            })
-        );
-        assert_eq!(out, IMAGE);
+        let (sim, released) = board();
+        assert_eq!(image(&released, 1).release(), Err(returned.clone()));
+        released.stop(1).unwrap();
+        released.close().unwrap();
+        sim.assert_released();
 
-        let (sim, board) = running_board();
-        sim.fail(Operation::ReturnBuffer, 1, -9);
+        // A destructor cannot return an error, so the next call for the channel does.
+        let (sim, taken) = board();
+        drop(image(&taken, 1));
+        assert_eq!(taken.try_image(1).map(drop), Err(returned.clone()));
+        assert!(taken.try_image(1).unwrap().is_none());
+        taken.close().unwrap();
+        sim.assert_released();
+
+        let failed = Err(Error::Cleanup {
+            cause: None,
+            failures: vec![returned.clone()],
+        });
+        let (sim, stopped) = board();
+        drop(image(&stopped, 1));
+        assert_eq!(stopped.stop(1), failed);
+        stopped.stop(1).unwrap();
+        stopped.close().unwrap();
+        sim.assert_released();
+
+        let (_sim, closed) = board();
+        drop(image(&closed, 1));
+        assert_eq!(closed.close(), failed);
+
+        // The image itself was refused as well.
+        let (sim, refused) = board();
         sim.fail(Operation::LocateImage, 1, -10);
-        sim.deliver(1, &IMAGE);
+        let cause = on_channel(Operation::LocateImage, Library::Fglib5, -10);
         assert_eq!(
-            board.try_copy(1, &mut out),
-            Err(Error::BufferNotReturned {
-                channel: 1,
-                delivery: Err(Box::new(on_channel(
-                    Operation::LocateImage,
-                    Library::Fglib5,
-                    -10
-                ))),
-                fault: returned,
+            refused.try_image(1).map(drop),
+            Err(Error::Cleanup {
+                cause: Some(Box::new(cause)),
+                failures: vec![returned],
             })
         );
     }
@@ -965,26 +1475,26 @@ mod tests {
             let (sim, board) = running_board();
             sim.deliver(1, &IMAGE);
             sim.fail(operation, 1, -2030);
-            assert_eq!(
-                board.try_copy(1, &mut [0; 8]),
-                Err(on_channel(operation, Library::Fglib5, -2030))
-            );
+            let failed = Err(on_channel(operation, Library::Fglib5, -2030));
+            assert_eq!(board.try_image(1).map(drop), failed);
+            sim.deliver(1, &IMAGE);
+            assert_eq!(board.wait_image(1, late()).map(drop), failed);
+            // A failed call keeps no buffer.
+            sim.heal();
+            board.stop(1).unwrap();
+            board.close().unwrap();
+            sim.assert_released();
         }
-    }
-
-    #[test]
-    fn a_destination_of_another_size_takes_no_image() {
+        for field in ["Number", "Bytes", "Ticks"] {
+            let (sim, board) = running_board();
+            sim.deliver(1, &IMAGE);
+            sim.fail_parameter(Operation::ReadImageField, 1, field, -2030);
+            assert!(board.try_image(1).is_err(), "{field}");
+        }
         let (sim, board) = running_board();
         sim.deliver(1, &IMAGE);
-        assert_eq!(
-            board.try_copy(1, &mut [0; 9]),
-            Err(Error::DestinationSize {
-                channel: 1,
-                expected: 8,
-                actual: 9,
-            })
-        );
-        assert_eq!(board.ready(1), Ok(1));
+        sim.fail_parameter(Operation::ReadStatus, 1, "Lost", -2030);
+        assert!(board.try_image(1).is_err());
     }
 
     #[test]
@@ -992,8 +1502,7 @@ mod tests {
         let (sim, board) = running_board();
         for _ in 0..2 {
             sim.deliver(1, &IMAGE);
-            let frame = board.try_copy(1, &mut [0; 8]).unwrap().unwrap();
-            assert_eq!(frame.number, 1);
+            assert_eq!(image(&board, 1).frame().number, 1);
             board.stop(1).unwrap();
             board.start(1, BUFFERS).unwrap();
         }

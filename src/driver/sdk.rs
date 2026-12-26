@@ -778,24 +778,20 @@ impl Driver for Sdk {
         u64::try_from(value).map_err(|_| index_or_fault(Operation::ReadStatus, value))
     }
 
-    fn take_image(
-        &self,
-        grabber: &Grabber,
-        channel: u32,
-        buffers: &Buffers,
-        timeout: u32,
-    ) -> Call<i64> {
-        // SAFETY: The handles are live.
+    fn take_image(&self, grabber: &Grabber, channel: u32, buffers: &Buffers) -> Call<i64> {
+        // SAFETY: The handles are live. A limit of 0 seconds makes the call return at once.
         let index = unsafe {
             sdk::Fg_getImageEx(
                 grabber.raw(),
                 sdk::SEL_NEXT_IMAGE as i32,
                 0,
                 channel,
-                timeout,
+                0,
                 buffers.raw(),
             )
         };
+        // Also keeps a wrong index out of `return_buffer`, where a negative one would
+        // return every buffer at once.
         if index > 0 {
             Ok(index)
         } else {

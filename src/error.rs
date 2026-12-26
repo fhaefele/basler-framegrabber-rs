@@ -1,4 +1,3 @@
-use crate::Frame;
 use crate::parameter::Tolerance;
 use std::fmt;
 
@@ -120,12 +119,14 @@ pub enum Error {
         expected: usize,
         actual: usize,
     },
-    /// Images arrived while every buffer was occupied and were discarded.
-    LostImages {
+    /// The channel cannot be stopped while `count` of its images are held. It gives no
+    /// more images. Release those and stop again.
+    ImagesBorrowed {
         channel: u32,
-        count: u64,
+        count: usize,
     },
-    /// Image numbers must rise by one from 1 after each start.
+    /// Image numbers must rise from 1 after each start. A gap is no error, see
+    /// [`Frame::missing`](crate::Frame::missing).
     Discontinuity {
         channel: u32,
         previous: u64,
@@ -143,11 +144,10 @@ pub enum Error {
         channel: u32,
         number: u64,
     },
-    /// A buffer did not go back to the driver, so the ring has one buffer less.
-    /// `delivery` tells whether the image itself had been copied.
+    /// The buffer of an image did not go back to the driver, so the ring has one buffer
+    /// less until the channel is stopped.
     BufferNotReturned {
         channel: u32,
-        delivery: std::result::Result<Frame, Box<Error>>,
         fault: Fault,
     },
     /// [`Board::enable_missed_events`](crate::Board::enable_missed_events) was not
@@ -425,9 +425,9 @@ impl fmt::Display for Error {
                 f,
                 "DMA channel {channel}: the destination has {actual} bytes, an image {expected}"
             ),
-            Self::LostImages { channel, count } => write!(
+            Self::ImagesBorrowed { channel, count } => write!(
                 f,
-                "DMA channel {channel}: lost {count} images while all buffers were occupied"
+                "DMA channel {channel}: release the {count} images in use before stopping"
             ),
             Self::Discontinuity {
                 channel,
@@ -449,16 +449,8 @@ impl fmt::Display for Error {
             Self::MissingTimestamp { channel, number } => {
                 write!(f, "DMA channel {channel}: image {number} has no timestamp")
             }
-            Self::BufferNotReturned {
-                channel,
-                delivery,
-                fault,
-            } => {
-                write!(f, "DMA channel {channel}: {fault} after ")?;
-                match delivery {
-                    Ok(frame) => write!(f, "copying image {}", frame.number),
-                    Err(error) => write!(f, "a failed delivery: {error}"),
-                }
+            Self::BufferNotReturned { channel, fault } => {
+                write!(f, "DMA channel {channel}: {fault}")
             }
             Self::MissedEventsUnavailable { channel } => write!(
                 f,
