@@ -468,7 +468,8 @@ impl Board {
     /// can still end after this call, but moves no memory, and the start ends after it.
     ///
     /// All this goes for every later call as well, whichever channel it stops and whether that
-    /// succeeds, because each returns [`Error::BoardUnusable`].
+    /// succeeds, because each returns [`Error::BoardUnusable`], unless images of its channel
+    /// are held. Then it returns [`Error::ImagesBorrowed`] at once.
     pub fn stop(&self, channel: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let mut control = lock(&channel.control);
