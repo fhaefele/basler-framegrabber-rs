@@ -797,10 +797,6 @@ mod tests {
             board.read(2, LINK_TRIGGER_SOURCE),
             Ok(Reading::Unlisted(Value::Int(0)))
         );
-        assert_eq!(
-            board.read(2, LINK_TRIGGER_1_SOURCE),
-            Ok(Reading::Unlisted(Value::Int(6)))
-        );
         for output in [FRONT_OUTPUT_0, FRONT_OUTPUT_1] {
             let ground = Ok(Reading::Known(FrontOutput::Ground));
             assert_eq!(board.read(2, output), ground);

@@ -193,13 +193,14 @@ pub const LINK_TRIGGER_SOURCE: Parameter<LinkTriggerSource> = Parameter::new(
 /// The signal sent to the camera as CoaXPress trigger 1.
 ///
 /// Trigger 0 marks the start of a pulse and trigger 1 its end, each with a packet of its
-/// own. The applet begins with the falling edge of the generator of the same channel, which
-/// reads as [`Reading::Unlisted`]. So a camera that listens to its own channel gets two
-/// packets for each pulse, and one that listens to another channel gets only the first.
+/// own. By the vendor's manual a camera whose `ExposureMode` is `Timed` needs only trigger
+/// 0, so [`Board::open`](crate::Board::open) sets this to [`LinkTrigger1Source::Ground`]
+/// for every camera. A camera whose exposure ends with the pulse needs the falling edge of
+/// the generator that sends trigger 0.
 ///
-/// By the vendor's manual a camera whose `ExposureMode` is `Timed` needs only trigger 0,
-/// so [`LinkTrigger1Source::Ground`] saves the second packet. A camera whose exposure ends
-/// with the pulse needs the falling edge of the generator that sends trigger 0.
+/// The vendor's default is the falling edge of the channel's own generator. A camera that
+/// listens to its own channel then gets two packets for each pulse, and one that listens to
+/// another channel only the first.
 pub const LINK_TRIGGER_1_SOURCE: Parameter<LinkTrigger1Source> = Parameter::new(
     "CxpLinkTrigger1Source",
     AppletWord(Applet::LinkTrigger1Source),
