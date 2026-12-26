@@ -1754,6 +1754,27 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_that_succeeds_does_not_wait_for_another_channel() {
+        let (sim, board) = running_board();
+        std::thread::scope(|scope| {
+            let hold = sim.hold(Operation::StartCamera);
+            let start = scope.spawn(|| board.start(0, BUFFERS));
+            hold.reached();
+            let stop = scope.spawn(|| board.stop(1));
+            let limit = late();
+            while !stop.is_finished() {
+                assert!(Instant::now() < limit, "the stop waits for the start");
+                std::thread::yield_now();
+            }
+            stop.join().unwrap().unwrap();
+            drop(hold);
+            start.join().unwrap().unwrap();
+        });
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
     fn a_failed_stop_returns_when_no_signal_starts_any_more() {
         let trigger = |board: &Board| {
             board
