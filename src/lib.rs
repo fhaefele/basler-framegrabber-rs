@@ -2,16 +2,41 @@
 //!
 //! [`Board::open`] finds the board and its cameras. [`Board::write`] and
 //! [`Board::read`] reach the settings listed in [`parameter`], [`Board::start`] begins
-//! acquisition on one DMA channel and [`Board::try_copy`] copies the next image into
-//! memory of the caller. No DMA address leaves this crate.
+//! acquisition on one DMA channel and [`Board::wait_image`] lends the next image from the
+//! memory that the board wrote it to. Receive the images of all cameras before copying
+//! one, because a copy delays whatever comes after it.
 //!
 //! Keep triggers stopped until every channel has started. A frame number is local to
 //! one acquisition of one channel, and a timestamp describes a transfer. Neither proves
-//! that images were exposed together.
+//! that images were exposed together. [`Frame::missing`] and [`Board::lost`] tell about
+//! images that arrived while every buffer was occupied.
 //!
-//! All methods take `&self`, so threads can share a board. Camera settings and writes
-//! wait for each other per channel, and writes to a front output only for each other.
-//! Applet readings such as counters and front inputs never wait.
+//! Except for [`Board::close`], all methods take `&self`, so threads can share a board.
+//! Camera settings and writes wait for each other per channel, and writes to a front
+//! output only for each other. Applet readings such as counters and front inputs never
+//! wait, and waiting for an image blocks no other call.
+//!
+//! # Processes
+//!
+//! The vendor's library and driver set limits that this crate cannot remove:
+//!
+//! - A process can open the board once. A second opening crashed inside the vendor's
+//!   library, so [`Board::open`] refuses it. Every recovery needs a new process.
+//! - If DMA cannot be stopped, its buffers and the board stay allocated and every further
+//!   use is refused with [`Error::BoardUnusable`]. End the process then.
+//! - If the last process that has the device `/dev/menable0` open dies during a transfer,
+//!   driver 5.6.0 frees the image memory before it stops the transfer, so the board can
+//!   write into memory that belongs to something else. This was found by reading the
+//!   driver. Run this crate in a helper process and keep the device open in another
+//!   one, without using it, from before the helper starts until about a second after it
+//!   has ended.
+//! - A trigger generator keeps running after its process was killed, until a process opens
+//!   the board again. Opening stops it.
+//!
+//! An expiring `FG_TIMEOUT` can hang the whole machine with driver 5.6.0. This crate turns
+//! it off before every start and refuses to start if it stays on. No other value can be
+//! set, and applet configuration files, which could contain one, cannot be loaded. The
+//! only limit for a wait is the deadline of [`Board::wait_image`].
 //!
 //! # Supported hardware
 //!
@@ -50,13 +75,13 @@
 //! cargo run --features sdk --example inspect
 //! ```
 //!
-//! `capture` records 120 frames at 60 Hz from two cameras with the internal generator. It
-//! overwrites trigger settings and sets both front outputs to ground. The cameras must
-//! already use the trigger source `CxpTrigger0` and the selector `FrameStart`. With
-//! `STALL_TEST=1` it then overflows the buffers of one camera on purpose.
+//! `capture` tests waiting, borrowing, an overflow and stopping with two cameras and the
+//! internal generator. It sets both front outputs to ground, and the cameras to the size,
+//! format, exposure time in microseconds and rate in hertz from its arguments. The last
+//! argument is the number of images.
 //!
 //! ```sh
-//! cargo run --features sdk --example capture -- SERIAL_1 SERIAL_2
+//! cargo run --features sdk --example capture -- SERIAL_1 SERIAL_2 2448 2048 Mono8 4000 60 600
 //! ```
 
 mod board;
