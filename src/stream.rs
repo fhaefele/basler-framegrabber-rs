@@ -475,7 +475,13 @@ impl Board {
     ///
     /// All this goes for every later call as well, whichever channel it stops and whether that
     /// succeeds, because each returns [`Error::BoardUnusable`], unless images of its channel
-    /// are held. Then it returns [`Error::ImagesBorrowed`] at once.
+    /// are held. Then it returns [`Error::ImagesBorrowed`] without waiting for the other
+    /// channels.
+    ///
+    /// Every call of this function first waits until no other thread is in the middle of
+    /// starting or stopping the same channel, using its camera or writing one of its settings,
+    /// other than [`TRIGGER_STATE`](crate::parameter::TRIGGER_STATE). It does not wait for the
+    /// end of [`Board::wait_image`].
     pub fn stop(&self, channel: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let mut control = lock(&channel.control);
