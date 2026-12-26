@@ -8,6 +8,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 /// Channels, connectors and therefore cameras of a board.
 pub(crate) const CHANNELS: u32 = 4;
@@ -40,14 +41,25 @@ pub(crate) struct Channel {
 /// What this board changed on a channel and has to undo.
 #[derive(Default)]
 pub(crate) struct Control {
-    /// The camera may be sending images. Independent of the buffers, because a camera
-    /// that lost its link never confirms a stop.
-    pub camera_running: bool,
+    pub camera: Sending,
     /// How often acquisition was started.
     pub starts: u64,
     /// The event for missing camera responses while the driver may still have its
     /// callback, or 0. Tells what to remove, not whether counting works.
     pub registered_event: u64,
+}
+
+/// Whether the camera of a channel sends images. Independent of DMA, because a camera that
+/// lost its link never confirms a stop.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum Sending {
+    /// It was not started.
+    #[default]
+    Never,
+    /// It was started, even if that failed, and has not confirmed a stop since.
+    Possible,
+    /// It confirmed its stop at this time or before it.
+    Ended(Instant),
 }
 
 /// The generator of one channel.
@@ -261,8 +273,8 @@ impl Board {
     /// the board stays open with this memory, because it may still write to it. End the
     /// process then.
     ///
-    /// Buffers are freed at the earliest 100 ms after their channel was stopped, so this
-    /// call can take that long.
+    /// Buffers are freed at the earliest 100 ms after both DMA and the camera of their channel
+    /// have stopped, so this call can take that long.
     ///
     /// The vendor library leaves threads running in the process.
     pub fn close(mut self) -> Result<()> {

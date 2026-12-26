@@ -104,6 +104,7 @@ mod counter;
 mod driver;
 mod error;
 mod events;
+mod memory;
 pub mod parameter;
 mod stream;
 

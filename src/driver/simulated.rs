@@ -50,6 +50,7 @@ pub struct SimulatedCamera {
     pub features: HashMap<String, Raw>,
     connected: bool,
     acquiring: bool,
+    stopped: Option<Instant>,
 }
 
 pub struct State {
@@ -191,6 +192,7 @@ pub fn camera(serial: &str, channel: u32, connector: u32) -> SimulatedCamera {
         features: features.map(|(name, v)| (name.into(), v)).into(),
         connected: false,
         acquiring: false,
+        stopped: None,
     }
 }
 
@@ -691,7 +693,10 @@ impl Driver for Simulated {
         drop(state);
         std::thread::sleep(delay);
         let (mut state, position) = self.camera_call(Operation::StopCamera, camera, "")?;
-        state.cameras[position].acquiring = false;
+        let camera = &mut state.cameras[position];
+        if std::mem::take(&mut camera.acquiring) {
+            camera.stopped = Some(Instant::now());
+        }
         Ok(())
     }
 
@@ -851,9 +856,13 @@ impl Driver for Simulated {
         if let Some((channel, since)) = ring.stopped {
             let ended = since.elapsed() >= state.dma_stop_delay;
             state.require(ended, operation, "DMA is still stopping");
-            let mut cameras = state.cameras.iter();
-            let sends = cameras.any(|camera| camera.channel == channel && camera.acquiring);
-            state.require(!sends, operation, "the camera may still send");
+            let of_channel = |camera: &&SimulatedCamera| camera.channel == channel;
+            if let Some(camera) = state.cameras.iter().find(of_channel) {
+                // What it sent last can still be on its way.
+                let recent = |since: Instant| since.elapsed() < state.dma_stop_delay;
+                let sends = camera.acquiring || camera.stopped.is_some_and(recent);
+                state.require(!sends, operation, "the camera may still send");
+            }
         }
         let readable = ring.images.iter().any(|image| image.readable);
         state.require(!readable, operation, "an image is in use");
@@ -1047,14 +1056,14 @@ mod tests {
         let camera = sim.camera(&control, 0).unwrap();
         let delay = sim.state().dma_stop_delay;
         sim.disable_timeout(&grabber, 1).unwrap();
+        let stopping = "free DMA buffers: DMA is still stopping";
+        let sends = "free DMA buffers: the camera may still send";
+        let [early, late] = [Some(false), Some(true)];
         for (camera_stops, waits, violations) in [
-            (true, true, &[][..]),
-            (true, false, &["free DMA buffers: DMA is still stopping"]),
-            (
-                false,
-                true,
-                &["free DMA buffers: the camera may still send"],
-            ),
+            (early, true, &[][..]),
+            (early, false, &[stopping, sends]),
+            (late, true, &[sends]),
+            (None, true, &[sends]),
         ] {
             let buffers = sim.allocate_buffers(&grabber, 8, 2).unwrap();
             // Starting again while DMA is still stopping is allowed.
@@ -1063,11 +1072,14 @@ mod tests {
                 sim.start_camera(&camera).unwrap();
                 sim.stop_dma(&grabber, 1, &buffers).unwrap();
             }
-            if camera_stops {
+            if camera_stops == early {
                 sim.stop_camera(&camera).unwrap();
             }
             if waits {
                 std::thread::sleep(delay);
+            }
+            if camera_stops == late {
+                sim.stop_camera(&camera).unwrap();
             }
             // SAFETY: The simulated handles point to nothing.
             unsafe { sim.free_buffers(&grabber, &buffers) }.unwrap();
