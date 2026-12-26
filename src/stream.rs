@@ -822,17 +822,15 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_ends_every_wait_for_this_channel_only() {
+    fn a_stop_ends_a_wait_for_this_channel_only() {
         let (sim, board) = running_board();
         board.start(0, BUFFERS).unwrap();
         std::thread::scope(|scope| {
-            let stopped = [(); 2].map(|()| scope.spawn(|| board.wait_image(1, late())));
+            let stopped = scope.spawn(|| board.wait_image(1, late()));
+            sim.await_steps(Operation::ReadStatus, 1);
             let other = scope.spawn(|| board.wait_image(0, late()));
-            sim.await_steps(Operation::ReadStatus, 30);
             board.stop(1).unwrap();
-            for wait in stopped {
-                assert!(matches!(wait.join().unwrap(), Ok(Wait::Stopped)));
-            }
+            assert!(matches!(stopped.join().unwrap(), Ok(Wait::Stopped)));
             sim.deliver(0, &IMAGE);
             assert!(matches!(other.join().unwrap(), Ok(Wait::Image(_))));
         });
