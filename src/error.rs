@@ -335,7 +335,7 @@ impl fmt::Display for OpenFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let outputs = match self.outputs {
             OutputState::Untouched => "were not touched",
-            OutputState::Grounded => "are at ground",
+            OutputState::Grounded => "were at ground",
             OutputState::Unknown => "may be at any level",
         };
         write!(f, "{} (the front outputs {outputs})", self.error)
