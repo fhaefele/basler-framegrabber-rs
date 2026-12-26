@@ -132,7 +132,7 @@ pub enum Error {
         count: usize,
     },
     /// Image numbers must rise from 1 after each start. A gap is no error, see
-    /// [`Frame::missing`](crate::Frame::missing).
+    /// [`Frame::missing_before`](crate::Frame::missing_before).
     Discontinuity {
         channel: u32,
         previous: u64,

@@ -73,12 +73,14 @@ pub struct Frame {
     /// Counts the images of this acquisition from 1, with 64 bits. Lost images count too.
     pub number: u64,
     /// Images between the previous delivered one and this one that were not delivered.
-    /// They were lost, or refused with an error such as [`Error::TransferSize`].
-    pub missing: u64,
+    /// They were lost because every buffer was occupied, or refused with an error such as
+    /// [`Error::TransferSize`].
+    pub missing_before: u64,
     /// Images that the driver had discarded since the start when this one was taken,
-    /// because every buffer was occupied. It covers all losses before this image, and can
-    /// include later ones, which show as `missing` only at the image after them.
-    pub lost: u64,
+    /// because every buffer was occupied. Do not add these up. The count includes all
+    /// losses before this image, and can include later ones, which are part of
+    /// `missing_before` only at the image after them.
+    pub lost_since_start: u64,
     /// When the transfer ended, in ticks of [`Board::frequency`], with 64 bits.
     pub ticks: u64,
     /// The transferred length, which is always that of a whole image.
@@ -121,7 +123,7 @@ pub struct Image<'a> {
     /// The vendor's number of the buffer.
     index: i64,
     pixels: NonNull<u8>,
-    format: PixelFormat,
+    layout: Layout,
     frame: Frame,
 }
 
@@ -142,7 +144,16 @@ impl Image<'_> {
     }
 
     pub fn format(&self) -> PixelFormat {
-        self.format
+        self.layout.format
+    }
+
+    /// Pixels per row. Rows follow each other without padding.
+    pub fn width(&self) -> u32 {
+        self.layout.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.layout.height
     }
 
     /// The bytes as the board wrote them. Pixels above 8 bits are little-endian 16-bit
@@ -164,7 +175,7 @@ impl Image<'_> {
                 actual: out.len(),
             });
         }
-        unpack(self.raw(), out, self.format);
+        unpack(self.raw(), out, self.layout.format);
         Ok(())
     }
 
@@ -204,7 +215,9 @@ impl fmt::Debug for Image<'_> {
         f.debug_struct("Image")
             .field("channel", &self.channel())
             .field("frame", &self.frame)
-            .field("format", &self.format)
+            .field("width", &self.layout.width)
+            .field("height", &self.layout.height)
+            .field("format", &self.layout.format)
             .finish_non_exhaustive()
     }
 }
@@ -547,8 +560,11 @@ impl Board {
     /// Images discarded since the start because every buffer was occupied. The vendor
     /// does not document the width of the driver's counter.
     ///
-    /// Each [`Frame`] carries this count as well. Call this after the last image to find
-    /// losses that no later image shows.
+    /// Each [`Frame`] carries this count as well. Read it again after the last image and
+    /// compare it with the sum of [`Frame::missing_before`]. The rest are images that were
+    /// lost after the last one, or that have no number: if the driver falls behind with its
+    /// interrupts, it counts an image as lost without counting it in the number of the next
+    /// one. The numbers of two channels then no longer belong to the same pulses.
     pub fn lost(&self, channel: u32) -> Result<u64> {
         self.running_status(channel, Status::Lost)
     }
@@ -652,7 +668,7 @@ impl Board {
                     channel,
                     index,
                     pixels,
-                    format: stream.layout.format,
+                    layout: stream.layout,
                     frame,
                 }))
             }
@@ -709,8 +725,8 @@ impl Board {
             .map_err(|fault| fault.on(dma))?;
         let frame = Frame {
             number,
-            missing: number - stream.last - 1,
-            lost,
+            missing_before: number - stream.last - 1,
+            lost_since_start: lost,
             ticks,
             bytes: stream.layout.bytes,
         };
@@ -808,8 +824,8 @@ mod tests {
                 image.frame(),
                 Frame {
                     number: round,
-                    missing: 0,
-                    lost: 0,
+                    missing_before: 0,
+                    lost_since_start: 0,
                     ticks: 1000 * round,
                     bytes: 8
                 }
@@ -877,6 +893,7 @@ mod tests {
         sim.deliver(1, &packed);
         let image = image(&board, 1);
         assert_eq!(image.format(), PixelFormat::Mono12);
+        assert_eq!((image.width(), image.height()), (4, 2));
         assert_eq!(image.raw(), packed);
         let mut out = [0; 16];
         image.copy_to(&mut out).unwrap();
@@ -1672,11 +1689,11 @@ mod tests {
         let frame = |channel| {
             let Frame {
                 number,
-                missing,
-                lost,
+                missing_before,
+                lost_since_start,
                 ..
             } = image(&board, channel).frame();
-            (number, missing, lost)
+            (number, missing_before, lost_since_start)
         };
         for _ in 0..BUFFERS + 2 {
             sim.deliver(1, &IMAGE);
@@ -1751,7 +1768,7 @@ mod tests {
             sim.deliver(1, &IMAGE);
             assert_eq!(board.try_image(1).map(drop), Err(expected));
             // The next image tells that one is missing.
-            assert_eq!(image(&board, 1).frame().missing, 1);
+            assert_eq!(image(&board, 1).frame().missing_before, 1);
             for _ in 0..BUFFERS {
                 sim.deliver(1, &IMAGE);
             }

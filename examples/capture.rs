@@ -255,7 +255,7 @@ impl<'a> Rig<'a> {
             waiting += processor_time() - processor;
             for image in &group {
                 let frame = image.frame();
-                if (frame.number, frame.missing, frame.lost) != (number, 0, 0) {
+                if (frame.number, frame.missing_before, frame.lost_since_start) != (number, 0, 0) {
                     return Err(format!("expected image {number} without a loss: {image:?}").into());
                 }
             }
@@ -295,7 +295,8 @@ impl<'a> Rig<'a> {
             // The generator may send more pulses before it stops.
             let rest = self.drain(channel)?;
             self.account(channel)?;
-            if self.board.lost(channel)? != 0 || rest.iter().any(|frame| frame.missing != 0) {
+            if self.board.lost(channel)? != 0 || rest.iter().any(|frame| frame.missing_before != 0)
+            {
                 return Err(format!("DMA {channel}: lost images without an overflow").into());
             }
             println!(
@@ -342,11 +343,11 @@ impl<'a> Rig<'a> {
         self.drain(stalled)?;
         self.drain(healthy)?;
         println!("DMA {stalled}: next image {frame:?}");
-        if frame.missing == 0 || frame.missing != frame.lost {
+        if frame.missing_before == 0 || frame.missing_before != frame.lost_since_start {
             return Err("the gap does not match the count of lost images".into());
         }
         let lost = [self.board.lost(healthy)?, self.board.lost(stalled)?];
-        if lost != [0, frame.lost] {
+        if lost != [0, frame.lost_since_start] {
             return Err(format!("unexpected losses {lost:?}").into());
         }
         self.account(healthy)?;
