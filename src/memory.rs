@@ -1,6 +1,6 @@
 //! DMA memory that cannot be separated from the layout of the images it was allocated for.
 
-use crate::driver::{Buffers, Call, Driver, Grabber};
+use crate::driver::{AllocationPermit, Buffers, Call, Driver, Grabber};
 use crate::parameter::PixelFormat;
 
 /// The images that a ring of buffers takes.
@@ -50,8 +50,13 @@ pub struct Memory {
 }
 
 impl Memory {
-    pub fn allocate(driver: &dyn Driver, grabber: &Grabber, layout: Layout) -> Call<Self> {
-        let buffers = driver.allocate_buffers(grabber, layout.total, layout.count)?;
+    pub fn allocate(
+        permit: AllocationPermit,
+        driver: &dyn Driver,
+        grabber: &Grabber,
+        layout: Layout,
+    ) -> Call<Self> {
+        let buffers = driver.allocate_buffers(permit, grabber, layout.total, layout.count)?;
         Ok(Self { buffers, layout })
     }
 

@@ -10,6 +10,7 @@ impl Board {
         let channel = self.channel(channel)?;
         let dma = channel.camera.dma;
         let mut control = lock(&channel.control);
+        let permit = self.driver.ownership().permit()?;
         if channel.counted_event.load(Ordering::Relaxed) != 0 {
             return Ok(());
         }
@@ -22,16 +23,21 @@ impl Board {
         }
         self.driver.events().reset(event);
         self.driver
-            .register_event(self.grabber(), event)
+            .register_event(permit, self.grabber(), event)
             .map_err(|fault| fault.on(dma))?;
         control.registered_event = event;
-        if let Err(fault) = self.driver.enable_event(self.grabber(), event) {
+        let enabled = self.driver.ownership().permit().and_then(|permit| {
+            self.driver
+                .enable_event(permit, self.grabber(), event)
+                .map_err(|fault| fault.on(dma))
+        });
+        if let Err(error) = enabled {
             let removed = self.driver.remove_event(self.grabber(), event);
             if removed.is_ok() {
                 control.registered_event = 0;
             }
             let failures = removed.err().map(|fault| fault.on(dma));
-            return Err(fault.on(dma).with_failures(failures.into_iter().collect()));
+            return Err(error.with_failures(failures.into_iter().collect()));
         }
         channel.counted_event.store(event, Ordering::Release);
         Ok(())

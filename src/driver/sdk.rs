@@ -445,7 +445,7 @@ impl Driver for Sdk {
         camera_call(Operation::DisconnectCamera, code)
     }
 
-    fn start_camera(&self, camera: &CameraHandle) -> Call<()> {
+    fn start_camera(&self, _: Permit, camera: &CameraHandle) -> Call<()> {
         // SAFETY: The handle is live. 1 also starts the camera itself.
         let code = unsafe { sdk::Sgc_startAcquisition(camera.raw(), 1) };
         camera_call(Operation::StartCamera, code)
@@ -732,7 +732,13 @@ impl Driver for Sdk {
         Ok(seconds)
     }
 
-    fn allocate_buffers(&self, grabber: &Grabber, bytes: usize, count: u32) -> Call<Buffers> {
+    fn allocate_buffers(
+        &self,
+        _: AllocationPermit,
+        grabber: &Grabber,
+        bytes: usize,
+        count: u32,
+    ) -> Call<Buffers> {
         // SAFETY: The handle is live.
         let buffers = unsafe { sdk::Fg_AllocMemEx(grabber.raw(), bytes, count.into()) };
         NonNull::new(buffers.cast())
@@ -740,13 +746,13 @@ impl Driver for Sdk {
             .ok_or_else(|| last_grabber_fault(Operation::AllocateBuffers, grabber.raw()))
     }
 
-    unsafe fn free_buffers(&self, grabber: &Grabber, buffers: &Buffers) -> Call<()> {
+    unsafe fn free_buffers(&self, _: Permit, grabber: &Grabber, buffers: &Buffers) -> Call<()> {
         // SAFETY: The caller no longer reads the buffers.
         let code = unsafe { sdk::Fg_FreeMemEx(grabber.raw(), buffers.raw()) };
         grabber_call(Operation::FreeBuffers, code)
     }
 
-    fn start_dma(&self, grabber: &Grabber, channel: u32, buffers: &Buffers) -> Call<()> {
+    fn start_dma(&self, _: Permit, grabber: &Grabber, channel: u32, buffers: &Buffers) -> Call<()> {
         // SAFETY: The handles are live, and the board frees the buffers only after a stop.
         let code = unsafe {
             sdk::Fg_AcquireEx(
@@ -874,7 +880,7 @@ impl Driver for Sdk {
         unsafe { sdk::Fg_getEventMask(grabber.raw(), name.as_ptr()) }
     }
 
-    fn register_event(&self, grabber: &Grabber, mask: u64) -> Call<()> {
+    fn register_event(&self, _: Permit, grabber: &Grabber, mask: u64) -> Call<()> {
         // SAFETY: The handle is live. The callback ignores its arguments except the mask.
         let code = unsafe {
             sdk::Fg_registerEventCallback(
@@ -897,7 +903,7 @@ impl Driver for Sdk {
         grabber_call(Operation::RemoveEvent, code)
     }
 
-    fn enable_event(&self, grabber: &Grabber, mask: u64) -> Call<()> {
+    fn enable_event(&self, _: Permit, grabber: &Grabber, mask: u64) -> Call<()> {
         // SAFETY: The handle is live.
         let code = unsafe { sdk::Fg_activateEvents(grabber.raw(), mask, 1) };
         grabber_call(Operation::EnableEvent, code)

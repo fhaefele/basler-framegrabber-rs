@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::num::NonZero;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 const GRABBER: usize = 1;
@@ -99,6 +100,22 @@ pub struct State {
     next_ring: usize,
     registered: u64,
     enabled: u64,
+    /// Calls that wait for the end of a [`Hold`].
+    held: Vec<(Operation, Sender<()>, Receiver<()>)>,
+}
+
+/// Keeps the next call of one operation from doing anything until this is dropped.
+pub struct Hold {
+    reached: Receiver<()>,
+    _resume: Sender<()>,
+}
+
+impl Hold {
+    /// Waits until the call has begun.
+    pub fn reached(&self) {
+        let limit = Duration::from_secs(10);
+        self.reached.recv_timeout(limit).expect("no such call");
+    }
 }
 
 struct Ring {
@@ -240,6 +257,7 @@ impl Simulated {
                 next_ring: FIRST_RING,
                 registered: 0,
                 enabled: 0,
+                held: vec![],
             }),
         };
         simulated.power_on();
@@ -311,6 +329,29 @@ impl Simulated {
     /// Ends all failures.
     pub fn heal(&self) {
         self.state().faults.clear();
+    }
+
+    pub fn hold(&self, operation: Operation) -> Hold {
+        let (begin, reached) = channel();
+        let (resume, end) = channel();
+        self.state().held.push((operation, begin, end));
+        Hold {
+            reached,
+            _resume: resume,
+        }
+    }
+
+    /// Where a call can be held.
+    fn pause(&self, operation: Operation) {
+        let mut state = self.state();
+        let position = state.held.iter().position(|held| held.0 == operation);
+        let held = position.map(|position| state.held.remove(position));
+        drop(state);
+        if let Some((_, begin, end)) = held {
+            let _ = begin.send(());
+            // Ends with an error when the other side is dropped.
+            let _ = end.recv();
+        }
     }
 
     /// The calls since the last time, without those that only read.
@@ -677,8 +718,9 @@ impl Driver for Simulated {
         state.cameras[position].connected = false;
         Ok(())
     }
-    fn start_camera(&self, camera: &CameraHandle) -> Call<()> {
+    fn start_camera(&self, _: Permit, camera: &CameraHandle) -> Call<()> {
         let operation = Operation::StartCamera;
+        self.pause(operation);
         let (mut state, position) = self.camera_call(operation, camera, "")?;
         let channel = Some(state.cameras[position].channel);
         let listening = state.rings.values().any(|ring| ring.channel == channel);
@@ -687,6 +729,7 @@ impl Driver for Simulated {
         Ok(())
     }
     fn stop_camera(&self, camera: &CameraHandle) -> Call<()> {
+        self.pause(Operation::StopCamera);
         let mut state = self.state();
         state.camera_stops += 1;
         let delay = state.camera_stop_delay;
@@ -769,6 +812,7 @@ impl Driver for Simulated {
             .unwrap_or(0))
     }
     fn set_word(&self, _: &Grabber, channel: u32, parameter: Applet, value: u32) -> Call<()> {
+        self.pause(Operation::WriteParameter);
         let detail = format!("{parameter:?} {}", self.state().meaning(value));
         self.grabber_call(Operation::WriteParameter, channel, detail)?
             .words
@@ -819,8 +863,15 @@ impl Driver for Simulated {
         Ok(state.timeout(channel))
     }
 
-    fn allocate_buffers(&self, _: &Grabber, bytes: usize, count: u32) -> Call<Buffers> {
+    fn allocate_buffers(
+        &self,
+        _: AllocationPermit,
+        _: &Grabber,
+        bytes: usize,
+        count: u32,
+    ) -> Call<Buffers> {
         let operation = Operation::AllocateBuffers;
+        self.pause(operation);
         let mut state = self.grabber_call(operation, None, "")?;
         let image = || Image {
             pixels: vec![0; bytes / count as usize].into(),
@@ -844,8 +895,9 @@ impl Driver for Simulated {
         state.rings.insert(id, ring);
         Ok(Buffers::new(address(id)))
     }
-    unsafe fn free_buffers(&self, _: &Grabber, buffers: &Buffers) -> Call<()> {
+    unsafe fn free_buffers(&self, _: Permit, _: &Grabber, buffers: &Buffers) -> Call<()> {
         let operation = Operation::FreeBuffers;
+        self.pause(operation);
         let mut state = self.grabber_call(operation, None, "")?;
         let ring = state.rings.remove(&buffers.0.addr().get());
         let Some(ring) = ring else {
@@ -868,7 +920,8 @@ impl Driver for Simulated {
         state.require(!readable, operation, "an image is in use");
         Ok(())
     }
-    fn start_dma(&self, _: &Grabber, channel: u32, buffers: &Buffers) -> Call<()> {
+    fn start_dma(&self, _: Permit, _: &Grabber, channel: u32, buffers: &Buffers) -> Call<()> {
+        self.pause(Operation::StartDma);
         let timeout = self.state().timeout(channel);
         // Not a violation for the end of the test: this could hang a real machine.
         assert_eq!(timeout, NO_TIMEOUT, "channel {channel} can time out");
@@ -994,7 +1047,7 @@ impl Driver for Simulated {
             _ => 0,
         }
     }
-    fn register_event(&self, _: &Grabber, mask: u64) -> Call<()> {
+    fn register_event(&self, _: Permit, _: &Grabber, mask: u64) -> Call<()> {
         self.grabber_call(Operation::RegisterEvent, None, "")?
             .registered |= mask;
         Ok(())
@@ -1004,7 +1057,7 @@ impl Driver for Simulated {
             .registered &= !mask;
         Ok(())
     }
-    fn enable_event(&self, _: &Grabber, mask: u64) -> Call<()> {
+    fn enable_event(&self, _: Permit, _: &Grabber, mask: u64) -> Call<()> {
         self.grabber_call(Operation::EnableEvent, None, "")?.enabled |= mask;
         Ok(())
     }
@@ -1031,11 +1084,17 @@ pub fn summary(steps: &[Step]) -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn permit(sim: &Simulated) -> Permit<'_> {
+        sim.ownership.permit().unwrap()
+    }
+
     #[test]
     fn only_running_dma_can_be_stopped() {
         let sim = Simulated::new(vec![]);
         let grabber = sim.open_grabber().unwrap();
-        let buffers = sim.allocate_buffers(&grabber, 8, 2).unwrap();
+        let buffers = sim
+            .allocate_buffers(AllocationPermit(()), &grabber, 8, 2)
+            .unwrap();
         let not_active = Err(fault(
             Operation::StopDma,
             Library::Fglib5,
@@ -1043,7 +1102,7 @@ mod tests {
         ));
         assert_eq!(sim.stop_dma(&grabber, 1, &buffers), not_active);
         sim.disable_timeout(&grabber, 1).unwrap();
-        sim.start_dma(&grabber, 1, &buffers).unwrap();
+        sim.start_dma(permit(&sim), &grabber, 1, &buffers).unwrap();
         assert_eq!(sim.stop_dma(&grabber, 1, &buffers), Ok(()));
         assert_eq!(sim.stop_dma(&grabber, 1, &buffers), not_active);
     }
@@ -1065,11 +1124,13 @@ mod tests {
             (late, true, &[sends]),
             (None, true, &[sends]),
         ] {
-            let buffers = sim.allocate_buffers(&grabber, 8, 2).unwrap();
+            let buffers = sim
+                .allocate_buffers(AllocationPermit(()), &grabber, 8, 2)
+                .unwrap();
             // Starting again while DMA is still stopping is allowed.
             for _ in 0..2 {
-                sim.start_dma(&grabber, 1, &buffers).unwrap();
-                sim.start_camera(&camera).unwrap();
+                sim.start_dma(permit(&sim), &grabber, 1, &buffers).unwrap();
+                sim.start_camera(permit(&sim), &camera).unwrap();
                 sim.stop_dma(&grabber, 1, &buffers).unwrap();
             }
             if camera_stops == early {
@@ -1082,7 +1143,7 @@ mod tests {
                 sim.stop_camera(&camera).unwrap();
             }
             // SAFETY: The simulated handles point to nothing.
-            unsafe { sim.free_buffers(&grabber, &buffers) }.unwrap();
+            unsafe { sim.free_buffers(permit(&sim), &grabber, &buffers) }.unwrap();
             assert_eq!(std::mem::take(&mut sim.state().violations), violations);
         }
     }
@@ -1092,19 +1153,23 @@ mod tests {
     fn a_start_with_a_timeout_that_can_expire_fails_the_test() {
         let sim = Simulated::new(vec![]);
         let grabber = sim.open_grabber().unwrap();
-        let buffers = sim.allocate_buffers(&grabber, 8, 2).unwrap();
+        let buffers = sim
+            .allocate_buffers(AllocationPermit(()), &grabber, 8, 2)
+            .unwrap();
         // Each channel has its own.
         sim.disable_timeout(&grabber, 0).unwrap();
-        let _ = sim.start_dma(&grabber, 1, &buffers);
+        let _ = sim.start_dma(permit(&sim), &grabber, 1, &buffers);
     }
 
     #[test]
     fn dma_cannot_be_stopped_through_another_channel() {
         let sim = Simulated::new(vec![]);
         let grabber = sim.open_grabber().unwrap();
-        let buffers = sim.allocate_buffers(&grabber, 8, 2).unwrap();
+        let buffers = sim
+            .allocate_buffers(AllocationPermit(()), &grabber, 8, 2)
+            .unwrap();
         sim.disable_timeout(&grabber, 1).unwrap();
-        sim.start_dma(&grabber, 1, &buffers).unwrap();
+        sim.start_dma(permit(&sim), &grabber, 1, &buffers).unwrap();
         assert!(sim.stop_dma(&grabber, 0, &buffers).is_err());
         assert_eq!(
             sim.state().violations,
@@ -1118,8 +1183,9 @@ mod tests {
         let sim = Simulated::new(vec![]);
         let grabber = sim.open_grabber().unwrap();
         let _control = sim.open_camera_control(&grabber).unwrap();
-        sim.allocate_buffers(&grabber, 8, 2).unwrap();
-        sim.register_event(&grabber, 1).unwrap();
+        sim.allocate_buffers(AllocationPermit(()), &grabber, 8, 2)
+            .unwrap();
+        sim.register_event(permit(&sim), &grabber, 1).unwrap();
         // SAFETY: The simulated handles point to nothing.
         unsafe { sim.free_grabber(grabber) }.unwrap();
         assert_eq!(

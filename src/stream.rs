@@ -53,7 +53,7 @@ impl Stream {
             start,
             borrowed: 0,
             unreported: vec![],
-            dma: Dma::MayRun { started: false },
+            dma: Dma::Stopped(Instant::now()),
         }
     }
 
@@ -296,27 +296,33 @@ impl Board {
         if !reused {
             // SAFETY: No image is held, because a stop is refused until all are back.
             unsafe { self.free_buffers(channel, &control, &mut stream) }?;
+            // The old buffers are still in the stream if another channel has made the board
+            // unusable meanwhile, and there is no permit then.
         }
-        // Another channel may have made the board unusable meanwhile. The old buffers are
-        // kept then, and nothing may start.
-        self.driver.ownership().usable()?;
-        let memory = match stream.take().filter(|_| reused) {
+        let ownership = self.driver.ownership();
+        let memory = match stream.take_if(|_| reused) {
             Some(old) => old.memory,
-            None => Memory::allocate(&*self.driver, self.grabber(), layout)
-                .map_err(|fault| fault.on(dma))?,
+            None => {
+                let permit = ownership.allocation_permit()?;
+                Memory::allocate(permit, &*self.driver, self.grabber(), layout)
+                    .map_err(|fault| fault.on(dma))?
+            }
         };
         control.starts += 1;
-        // What may run is noted before each call, because it may run after a failed one.
         let stream = stream.insert(Stream::new(memory, control.starts));
         // The grabber must listen before the camera sends, or it may start in the
         // middle of an image.
+        let permit = ownership.permit()?;
+        // What may run is noted before each call, because it may run after a failed one.
+        stream.dma = Dma::MayRun { started: false };
         self.driver
-            .start_dma(self.grabber(), dma, stream.memory.buffers())
+            .start_dma(permit, self.grabber(), dma, stream.memory.buffers())
             .map_err(|fault| fault.on(dma))?;
         stream.dma = Dma::MayRun { started: true };
+        let permit = ownership.permit()?;
         control.camera = Sending::Possible;
         self.driver
-            .start_camera(&channel.handle)
+            .start_camera(permit, &channel.handle)
             .map_err(|fault| fault.on(dma))?;
         stream.phase = Phase::Delivering;
         Ok(())
@@ -427,7 +433,10 @@ impl Board {
     ///
     /// If DMA does not stop, the driver may still write into the buffers. The error then
     /// contains [`Error::BoardUnusable`], no buffer of the board is freed any more, and
-    /// only the end of the process gives the board back.
+    /// only the end of the process gives the board back. When this error is returned, no
+    /// other channel starts or frees anything any more: this call first waits until no other
+    /// thread is in the middle of that, which can be a camera that takes long to start. It
+    /// does not wait for an allocation.
     pub fn stop(&self, channel: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let mut control = lock(&channel.control);
@@ -441,6 +450,11 @@ impl Board {
             }
         }
         let mut failures = self.stop_channel(channel, &mut control);
+        let stopped = !self.may_acquire(channel);
+        drop(control);
+        if !stopped {
+            self.driver.ownership().wait_for_permits();
+        }
         failures.extend(self.driver.ownership().usable().err());
         Error::from_failures(failures)
     }
@@ -498,16 +512,16 @@ impl Board {
         };
         std::thread::sleep(SETTLING_TIME.saturating_sub(ended.elapsed()));
         // After the pause, in which another channel can fail to stop.
-        if self.driver.ownership().usable().is_err() {
+        let Ok(permit) = self.driver.ownership().permit() else {
             return Ok(());
-        }
+        };
         // SAFETY: The caller states that nothing reads an image. Nothing writes to one
         // either: the driver has accepted the stop of DMA, and the camera has confirmed
         // that it sends nothing. That the board has finished by now is an assumption, see
         // `SETTLING_TIME`. The handle is dropped after success.
         unsafe {
             self.driver
-                .free_buffers(self.grabber(), stream.memory.buffers())
+                .free_buffers(permit, self.grabber(), stream.memory.buffers())
         }
         .map_err(|fault| fault.on(channel.camera.dma))?;
         *slot = None;
@@ -1592,44 +1606,125 @@ mod tests {
         sim.assert_released();
     }
 
-    #[test]
-    fn a_start_keeps_the_old_buffers_if_another_channel_makes_the_board_unusable() {
-        let unusable = Error::BoardUnusable {
+    /// The error after DMA of channel 0 did not stop.
+    fn unusable() -> Error {
+        Error::BoardUnusable {
             cause: Box::new(Error::Driver {
                 channel: Some(0),
                 fault: fault(Operation::StopDma, Library::Fglib5, -2042),
             }),
-        };
-        // The other stop must fail between two moments of the start, so the test tries
-        // again if a busy computer made it too late.
-        let tried = (0..50).any(|_| {
-            let (sim, board) = running_board();
-            board.start(0, BUFFERS).unwrap();
-            sim.fail(Operation::StopCamera, 1, -1015);
-            board.stop(1).unwrap_err();
-            sim.heal();
-            sim.fail(Operation::StopDma, 0, -2042);
-            sim.take_steps();
-            let begin = Instant::now();
-            let (started, failed) = std::thread::scope(|scope| {
-                let start = scope.spawn(|| board.start(1, BUFFERS + 2));
-                // The last one before the pause. The camera stops during the start.
-                sim.await_steps(Operation::WriteParameter, 6);
-                board.stop(0).unwrap_err();
-                let failed = Instant::now();
-                (start.join().unwrap(), failed)
-            });
-            if failed - begin >= Duration::from_millis(100) {
-                return false;
+        }
+    }
+
+    /// Channel 0 runs and cannot stop. Channel 1 has other buffers than its next start needs.
+    fn board_that_cannot_stop() -> (Arc<Simulated>, Board) {
+        let (sim, board) = running_board();
+        board.stop(1).unwrap();
+        board.start(0, BUFFERS).unwrap();
+        sim.fail(Operation::StopDma, 0, -2042);
+        (sim, board)
+    }
+
+    /// None of this may wait for a call that another thread makes.
+    fn make_safe(board: &Board) {
+        for channel in [0, 1] {
+            board
+                .write(channel, TRIGGER_STATE, TriggerState::SyncStop)
+                .unwrap();
+            board.counter(channel, Counter::PulsesOut).unwrap();
+        }
+        board.write(0, FRONT_OUTPUT_0, FrontOutput::Ground).unwrap();
+    }
+
+    #[test]
+    fn a_start_ends_before_the_next_step_if_another_channel_fails_to_stop() {
+        for (held, last) in [
+            (Operation::StopCamera, None),
+            (Operation::AllocateBuffers, Some("allocate DMA buffers")),
+        ] {
+            let (sim, board) = board_that_cannot_stop();
+            if held == Operation::StopCamera {
+                // The start has to stop the camera first.
+                lock(&board.channel(1).unwrap().control).camera = Sending::Possible;
             }
-            assert_eq!(started, Err(unusable.clone()));
+            std::thread::scope(|scope| {
+                let hold = sim.hold(held);
+                let start = scope.spawn(|| board.start(1, BUFFERS + 1));
+                hold.reached();
+                make_safe(&board);
+                // Does not wait for the slow call.
+                board.stop(0).unwrap_err();
+                sim.take_steps();
+                drop(hold);
+                assert_eq!(start.join().unwrap(), Err(unusable()));
+            });
+            assert_eq!(memory_steps(&sim), Vec::from_iter(last));
             assert_eq!(sim.allocated(), 2);
-            assert_eq!(memory_steps(&sim), Vec::<String>::new());
             board.close().unwrap_err();
-            assert_eq!(sim.allocated(), 2);
-            true
-        });
-        assert!(tried, "the computer is too busy");
+            assert_eq!(sim.allocated(), 2, "nothing is freed any more");
+        }
+    }
+
+    #[test]
+    fn a_failed_stop_returns_when_nothing_starts_or_is_freed_any_more() {
+        for (held, started) in [
+            (Operation::FreeBuffers, Err(unusable())),
+            (Operation::StartDma, Err(unusable())),
+            // Nothing is left to refuse. The start came before the failed stop.
+            (Operation::StartCamera, Ok(())),
+        ] {
+            let (sim, board) = board_that_cannot_stop();
+            std::thread::scope(|scope| {
+                let hold = sim.hold(held);
+                let start = scope.spawn(|| board.start(1, BUFFERS + 1));
+                hold.reached();
+                let stop = scope.spawn(|| board.stop(0));
+                let limit = late();
+                while board.driver.ownership().usable().is_ok() {
+                    assert!(Instant::now() < limit, "the stop did not fail");
+                    std::thread::yield_now();
+                }
+                make_safe(&board);
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(!stop.is_finished(), "{held} can still happen");
+                drop(hold);
+                stop.join().unwrap().unwrap_err();
+                sim.take_steps();
+                assert_eq!(start.join().unwrap(), started);
+                assert_eq!(sim.take_steps(), [], "{held}");
+            });
+            board.close().unwrap_err();
+        }
+    }
+
+    #[test]
+    fn a_failed_stop_returns_when_no_signal_starts_any_more() {
+        let trigger = |board: &Board| {
+            board
+                .write(1, TRIGGER_STATE, TriggerState::Active)
+                .map(drop)
+        };
+        let output = |board: &Board| {
+            board
+                .write(1, FRONT_OUTPUT_1, FrontOutput::FrontInput1)
+                .map(drop)
+        };
+        for begin in [trigger, output] {
+            let (sim, board) = board_that_cannot_stop();
+            std::thread::scope(|scope| {
+                let hold = sim.hold(Operation::WriteParameter);
+                let written = scope.spawn(|| begin(&board));
+                hold.reached();
+                let stop = scope.spawn(|| board.stop(0));
+                sim.await_steps(Operation::StopDma, 2);
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(!stop.is_finished(), "a signal can still start");
+                drop(hold);
+                stop.join().unwrap().unwrap_err();
+                written.join().unwrap().unwrap();
+                assert_eq!(begin(&board), Err(unusable()));
+            });
+        }
     }
 
     #[test]
@@ -1719,6 +1814,7 @@ mod tests {
             board.write(0, GAIN, 1.).map(drop),
             board.start(0, BUFFERS),
             board.start(1, BUFFERS),
+            board.enable_missed_events(0),
         ] {
             assert_eq!(refused, Err(unusable.clone()));
         }
