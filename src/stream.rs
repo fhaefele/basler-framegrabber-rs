@@ -1510,12 +1510,14 @@ mod tests {
 
     #[test]
     fn a_restart_with_another_layout_frees_the_old_buffers_after_a_pause() {
-        let changes: [(PixelFormat, u32); 2] = [
-            (PixelFormat::Mono12, BUFFERS),
-            (PixelFormat::Mono8, BUFFERS + 1),
-        ];
-        for (format, buffers) in changes {
-            let (sim, board) = running_board();
+        for (before, format, buffers) in [
+            (3, PixelFormat::Mono12, 3),
+            (3, PixelFormat::Mono8, 4),
+            // As many bytes in total.
+            (4, PixelFormat::Mono12, 2),
+        ] {
+            let (sim, board) = board();
+            board.start(1, before).unwrap();
             board.stop(1).unwrap();
             let stopped = Instant::now();
             board.write(1, PIXEL_FORMAT, format).unwrap();
