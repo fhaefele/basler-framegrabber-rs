@@ -92,7 +92,7 @@ pub struct Frame {
     /// The same for all channels that were started without a pulse in between. A start after
     /// a pulse gives a larger one. So the images of two channels can belong to the same pulse
     /// only if both `session` and `number` are equal. If only one of the channels was
-    /// restarted, the sessions differ until both are started again.
+    /// restarted after a pulse, the sessions differ until both are started again.
     ///
     /// Pulses are assumed to have come if any generator of the board was started, or if an
     /// image of the latest session was taken from any channel.
