@@ -90,6 +90,9 @@ impl Board {
     /// While a channel acquires, only its trigger state and the front outputs can be
     /// written.
     ///
+    /// After [`Error::BoardUnusable`] the generators can still be stopped and the outputs set
+    /// to ground. Every other write is refused.
+    ///
     /// The value is converted first, so the conversion may use the board.
     pub fn write<T: Setting>(
         &self,
@@ -103,6 +106,9 @@ impl Board {
             let ground = Symbol::FrontOutput(FrontOutput::Ground);
             let grounds = value.encode(&*self.driver) == Raw::Word(self.driver.code(ground));
             let mut not_grounded = lock(&self.not_grounded);
+            if !grounds {
+                self.driver.ownership().usable()?;
+            }
             not_grounded[output] = true;
             let applied = self.store(place, parameter, value)?;
             not_grounded[output] = !grounds;

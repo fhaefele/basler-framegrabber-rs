@@ -720,10 +720,10 @@ mod tests {
     use crate::driver::Driver;
     use crate::driver::simulated::{Metadata, Simulated, camera, fault, summary};
     use crate::parameter::{
-        FRONT_OUTPUT_0, FrontOutput, Generator, HEIGHT, LINK_TRIGGER_SOURCE, LinkTriggerSource,
-        PIXEL_FORMAT, Raw, TRIGGER_STATE,
+        FRONT_INPUTS, FRONT_OUTPUT_0, FRONT_OUTPUT_1, FrontOutput, GAIN, Generator, HEIGHT,
+        LINK_TRIGGER_SOURCE, LinkTriggerSource, PIXEL_FORMAT, Raw, TRIGGER_STATE,
     };
-    use crate::{Library, Operation};
+    use crate::{Counter, Library, Operation};
     use std::sync::Arc;
 
     const BUFFERS: u32 = 3;
@@ -1394,6 +1394,53 @@ mod tests {
         let reopened = Board::open_with(sim.clone(), None, &[]);
         assert_eq!(reopened.err().map(Error::from), Some(unusable));
         assert_eq!(sim.take_steps(), []);
+    }
+
+    #[test]
+    fn an_unusable_board_can_only_be_made_safe() {
+        let (sim, board) = running_board();
+        board.write(1, TRIGGER_STATE, TriggerState::Active).unwrap();
+        let output = FrontOutput::Generator(Generator::B);
+        board.write(1, FRONT_OUTPUT_0, output).unwrap();
+        sim.fail(Operation::StopDma, 1, -2042);
+        board.stop(1).unwrap_err();
+        let unusable = Error::BoardUnusable {
+            cause: Box::new(on_channel(Operation::StopDma, Library::Fglib5, -2042)),
+        };
+        sim.take_steps();
+        let active = TriggerState::Active;
+        for refused in [
+            board.write(1, FRONT_OUTPUT_1, output).map(drop),
+            board
+                .write(1, FRONT_OUTPUT_1, FrontOutput::FrontInput1)
+                .map(drop),
+            board.write(1, TRIGGER_STATE, active).map(drop),
+            board.write(0, TRIGGER_STATE, active).map(drop),
+            // Even of a channel that is stopped.
+            board.write(0, GAIN, 1.).map(drop),
+            board.start(0, BUFFERS),
+            board.start(1, BUFFERS),
+        ] {
+            assert_eq!(refused, Err(unusable.clone()));
+        }
+        assert_eq!(sim.take_steps(), [], "nothing reached the board");
+
+        let ground = FrontOutput::Ground;
+        assert_eq!(board.write(1, FRONT_OUTPUT_0, ground), Ok(ground));
+        let stop = TriggerState::SyncStop;
+        assert_eq!(board.write(1, TRIGGER_STATE, stop), Ok(stop));
+        assert_eq!(
+            board.read(1, FRONT_OUTPUT_0),
+            Ok(Reading::Known(FrontOutput::Ground))
+        );
+        assert_eq!(board.read(1, TRIGGER_STATE), Ok(Reading::Known(stop)));
+        assert_eq!(board.read(1, GAIN), Ok(0.));
+        assert_eq!(board.read(1, FRONT_INPUTS), Ok(0));
+        board.counter(1, Counter::PulsesOut).unwrap();
+        // Nothing is left to undo but DMA.
+        sim.take_steps();
+        board.close().unwrap_err();
+        assert_eq!(summary(&sim.take_steps()), ["stop DMA 1"]);
     }
 
     #[test]

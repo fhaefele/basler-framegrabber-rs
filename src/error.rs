@@ -17,8 +17,9 @@ pub enum Error {
     /// This process opened the board before. Each process can do so only once, because a
     /// second opening crashed inside the vendor's library. Start a new process.
     BoardClosed,
-    /// After `cause` the board cannot be used until this process ends. Buffers stay
-    /// allocated and the board stays open if images could still be written.
+    /// After `cause` the board cannot be used until this process ends. Generators can still
+    /// be stopped, front outputs set to ground, and settings and counters read. Buffers
+    /// stay allocated and the board stays open if images could still be written.
     BoardUnusable {
         cause: Box<Error>,
     },

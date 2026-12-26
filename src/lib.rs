@@ -22,8 +22,10 @@
 //!
 //! - A process can open the board once. A second opening crashed inside the vendor's
 //!   library, so [`Board::open`] refuses it. Every recovery needs a new process.
-//! - If DMA cannot be stopped, its buffers and the board stay allocated and every further
-//!   use is refused with [`Error::BoardUnusable`]. End the process then.
+//! - If DMA cannot be stopped, its buffers and the board stay allocated until the process
+//!   ends, so end it then. Until that, only what makes the outputs safe is possible:
+//!   stopping generators, setting the front outputs to ground, and readings. All else is
+//!   refused with [`Error::BoardUnusable`].
 //! - If the last process that has the device `/dev/menable0` open dies during a transfer,
 //!   driver 5.6.0 frees the image memory before it stops the transfer, so the board can
 //!   write into memory that belongs to something else. This was found by reading the
