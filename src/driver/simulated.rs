@@ -783,6 +783,7 @@ impl Driver for Simulated {
     }
 
     fn integer(&self, camera: &CameraHandle, name: &str) -> Call<i64> {
+        self.pause(Operation::ReadParameter);
         number(self.feature(camera, name)?, |raw| match raw {
             Raw::Int(v) => Some(*v),
             _ => None,

@@ -262,6 +262,7 @@ mod tests {
     use crate::parameter::Raw;
     use crate::{Library, Operation};
     use std::sync::Arc;
+    use std::time::Duration;
 
     /// Two counters and what must not be taken for one.
     const DESCRIPTION: &str = r#"<?xml version="1.0"?><RegisterDescription ModelName="x">
@@ -461,6 +462,28 @@ mod tests {
         assert!(matches!(cut, Err(Error::UnexpectedValue { .. })), "{cut:?}");
         sim.state().xml = DESCRIPTION.into();
         assert_eq!(board.link_errors(1).unwrap().counts().len(), 2);
+    }
+
+    #[test]
+    fn a_second_reading_waits_for_the_first() {
+        let (sim, board) = board();
+        std::thread::scope(|scope| {
+            // Between the selection of a counter and its value.
+            let hold = sim.hold(Operation::ReadParameter);
+            let first = scope.spawn(|| board.link_errors(1).unwrap());
+            hold.reached();
+            let second = scope.spawn(|| board.link_errors(1).unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!second.is_finished(), "it can select another counter");
+            drop(hold);
+            for reading in [first, second] {
+                assert_eq!(
+                    values(&reading.join().unwrap()),
+                    [("First", Some(5)), ("Second", Some(20_000))]
+                );
+            }
+        });
+        assert_eq!(selected(&sim), Raw::Text("First".into()));
     }
 
     #[test]
