@@ -48,7 +48,7 @@ mod generate {
                 "|Fg_getParameterEx|Fg_getParameterPropertyEx|Fg_getParameterWithType",
                 "|Fg_getSWVersion|Fg_getSerialNumber|Fg_getStatusEx",
                 "|Fg_getSystemInformation|Fg_registerEventCallback|Fg_setParameterWithType",
-                "|Fg_setStatusEx|Fg_stopAcquireEx|Sgc_connectCamera",
+                "|Fg_setStatusEx|Fg_stopAcquireEx|Sgc_clearStringCache|Sgc_connectCamera",
                 "|Sgc_disconnectCamera|Sgc_freeBoard|Sgc_getBooleanValue",
                 "|Sgc_getCameraByIndex|Sgc_getCameraCount|Sgc_getCameraPropertyWithType",
                 "|Sgc_getEnumerationValueAsString|Sgc_getErrorDescription|Sgc_getFloatValue",

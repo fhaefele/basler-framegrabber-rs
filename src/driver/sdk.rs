@@ -557,8 +557,13 @@ impl Driver for Sdk {
         // SAFETY: The text belongs to the camera's cache and is copied before the next
         // call for this camera, because the board uses each camera from one thread at a
         // time.
-        unsafe { copy(value) }
-            .ok_or_else(|| unusable(Operation::ReadParameter, Library::SisoGenicam, "no text"))
+        let text = unsafe { copy(value) };
+        // Every request adds a text to this cache, so it would grow for as long as the
+        // process runs.
+        // SAFETY: The handle is live, and the only text in use was copied.
+        let code = unsafe { sdk::Sgc_clearStringCache(camera.raw()) };
+        camera_call(Operation::ReadParameter, code)?;
+        text.ok_or_else(|| unusable(Operation::ReadParameter, Library::SisoGenicam, "no text"))
     }
 
     fn set_enumeration(&self, camera: &CameraHandle, name: &str, value: &str) -> Call<()> {
