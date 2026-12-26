@@ -66,7 +66,8 @@ macro_rules! handles {
         // - The registers of the front outputs change only under `front_outputs`.
         // - DMA and the state of its ring are used only under the channel's `stream` lock.
         // - The memory of a taken image is only read, by any thread. The driver writes to
-        //   it only after it was returned, and it is freed only when no image is held.
+        //   it only after it was returned, and `Board` neither starts DMA again nor frees
+        //   it while an image is held.
         // - Applet registers, counters and the clock are read without a lock. A read
         //   controls nothing, and returns the value from before or after a write that
         //   happens at the same time.
@@ -261,10 +262,12 @@ pub trait Driver: Send + Sync {
 
     fn allocate_buffers(&self, grabber: &Grabber, bytes: usize, count: u32) -> Call<Buffers>;
     /// # Safety
-    /// After success the buffers may not be used again, and nothing may still read an
-    /// image in them.
+    /// After success the buffers may not be used again. Nothing may still read an image in
+    /// them, and the board must have ended its transfer. The driver does not check that.
     unsafe fn free_buffers(&self, grabber: &Grabber, buffers: &Buffers) -> Call<()>;
-    /// Starts endless acquisition. A buffer stays untouched until it is returned.
+    /// Starts endless acquisition. A buffer stays untouched until it is returned. If DMA
+    /// is still stopping on this channel, the driver finishes that first, so the buffers
+    /// of the last acquisition can be used again.
     fn start_dma(&self, grabber: &Grabber, channel: u32, buffers: &Buffers) -> Call<()>;
     fn stop_dma(&self, grabber: &Grabber, channel: u32, buffers: &Buffers) -> Call<()>;
     fn status(

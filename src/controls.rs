@@ -73,7 +73,7 @@ impl Board {
             return self.store(channel, parameter, value);
         }
         let mut control = lock(&channel.control);
-        if !parameter.spec.live && lock(&channel.stream).is_some() {
+        if !parameter.spec.live && self.may_acquire(channel) {
             return Err(Error::Acquiring {
                 channel: channel.camera.dma,
             });

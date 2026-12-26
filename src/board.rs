@@ -211,9 +211,12 @@ impl Board {
     /// Stops triggers and acquisition, sets outputs that were used to ground and gives
     /// the board back. All steps are tried, and the error names each that failed.
     ///
-    /// If DMA did not stop or buffers could not be freed, now or in an earlier
-    /// [`Board::stop`], the board stays open with all its memory, because the driver may
-    /// still write into it. End the process then.
+    /// If DMA did not stop, a camera did not confirm its stop or buffers could not be freed,
+    /// the board stays open with this memory, because it may still write to it. End the
+    /// process then.
+    ///
+    /// Buffers are freed at the earliest 100 ms after their channel was stopped, so this
+    /// call can take that long.
     ///
     /// The vendor library leaves threads running in the process.
     pub fn close(mut self) -> Result<()> {
@@ -254,10 +257,14 @@ impl Board {
             }
         }
         for channel in &self.channels {
+            failures.extend(self.stop_channel(channel, &mut lock(&channel.control)));
+            failures.extend(self.disable_missed_events(channel));
+        }
+        for channel in &self.channels {
+            let (control, mut stream) = (lock(&channel.control), lock(&channel.stream));
             // SAFETY: Images borrow the board, which is borrowed exclusively here. A count
             // of held images can only come from forgotten ones, which nothing reads.
-            failures.extend(unsafe { self.stop_channel(channel, &mut lock(&channel.control)) });
-            failures.extend(self.disable_missed_events(channel));
+            failures.extend(unsafe { self.free_buffers(channel, &control, &mut stream) }.err());
         }
         self.add_unusable(&mut failures);
         let allocated = |channel: &Channel| lock(&channel.stream).is_some();
@@ -275,8 +282,8 @@ impl Board {
             unsafe { self.driver.free_camera_control(control) };
         }
         if let Some(grabber) = self.grabber.take() {
-            // SAFETY: Camera control and all channels are gone, DMA has stopped and all
-            // buffers are free.
+            // SAFETY: Camera control and all channels are gone, and all buffers are free,
+            // so no DMA is left.
             let freed = unsafe { self.driver.free_grabber(grabber) };
             failures.extend(freed.err().map(Error::from));
         }
@@ -696,14 +703,14 @@ mod tests {
                 "write a parameter 1: FrontOutput1 FrontOutput(Ground)",
                 "stop the camera 1",
                 "stop DMA 1",
-                "free DMA buffers",
                 "disable an event",
                 "remove an event",
                 "stop the camera 0",
                 "stop DMA 0",
-                "free DMA buffers",
                 "disable an event",
                 "remove an event",
+                "free DMA buffers",
+                "free DMA buffers",
                 "disconnect the camera 1",
                 "disconnect the camera 0",
                 "free the grabber",

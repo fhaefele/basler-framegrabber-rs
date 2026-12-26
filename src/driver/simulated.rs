@@ -75,6 +75,8 @@ pub struct State {
     pub xml: Vec<u8>,
     /// How long a camera takes to stop.
     pub camera_stop_delay: Duration,
+    /// How long the board may write after DMA was told to stop.
+    pub dma_stop_delay: Duration,
     /// Values that a device keeps whatever is written, by channel and parameter.
     pub stuck: HashMap<(u32, String), Raw>,
     pub events_exist: bool,
@@ -97,7 +99,10 @@ pub struct State {
 }
 
 struct Ring {
+    /// Where DMA runs.
     channel: Option<u32>,
+    /// Where DMA ran last, and since when it is stopping.
+    stopped: Option<(u32, Instant)>,
     images: Vec<Image>,
     /// Positions in `images` that wait to be taken, oldest first.
     waiting: VecDeque<usize>,
@@ -217,6 +222,7 @@ impl Simulated {
                 events_exist: true,
                 read_delay: Duration::ZERO,
                 camera_stop_delay: Duration::ZERO,
+                dma_stop_delay: Duration::from_millis(100),
                 symbols: vec![],
                 faults: vec![],
                 steps: vec![],
@@ -341,7 +347,7 @@ impl Simulated {
         let mut state = self.state();
         let mut rings = state.rings.values_mut();
         let ring = rings.find(|ring| ring.channel == Some(channel));
-        ring.expect("DMA runs on this channel").channel = None;
+        ring.expect("DMA runs on this channel").stop();
     }
 
     /// The number of rings that were not freed.
@@ -493,6 +499,15 @@ impl Simulated {
                 Err(fault(operation, Library::Fglib5, -2060))
             }
         }
+    }
+}
+
+impl Ring {
+    /// Returns the channel that DMA ran on.
+    fn stop(&mut self) -> Option<u32> {
+        let channel = self.channel.take()?;
+        self.stopped = Some((channel, Instant::now()));
+        Some(channel)
     }
 }
 
@@ -806,6 +821,7 @@ impl Driver for Simulated {
         };
         let ring = Ring {
             channel: None,
+            stopped: None,
             images: (0..count).map(|_| image()).collect(),
             waiting: VecDeque::new(),
             delivered: 0,
@@ -826,6 +842,13 @@ impl Driver for Simulated {
             return Ok(());
         };
         state.require(ring.channel.is_none(), operation, "DMA is running");
+        if let Some((channel, since)) = ring.stopped {
+            let ended = since.elapsed() >= state.dma_stop_delay;
+            state.require(ended, operation, "DMA is still stopping");
+            let mut cameras = state.cameras.iter();
+            let sends = cameras.any(|camera| camera.channel == channel && camera.acquiring);
+            state.require(!sends, operation, "the camera may still send");
+        }
         let readable = ring.images.iter().any(|image| image.readable);
         state.require(!readable, operation, "an image is in use");
         Ok(())
@@ -834,10 +857,23 @@ impl Driver for Simulated {
         let timeout = self.state().timeout(channel);
         // Not a violation for the end of the test: this could hang a real machine.
         assert_eq!(timeout, NO_TIMEOUT, "channel {channel} can time out");
-        self.ring_call(Operation::StartDma, Some(channel), buffers, "", |ring| {
+        let operation = Operation::StartDma;
+        let readable = self.ring_call(operation, Some(channel), buffers, "", |ring| {
+            // As the driver does: every buffer is empty again, and all counts restart.
             ring.channel = Some(channel);
-            Ok(())
-        })
+            ring.stopped = None;
+            ring.waiting.clear();
+            (ring.delivered, ring.lost, ring.spare_next) = (0, 0, false);
+            let mut readable = false;
+            for image in &mut ring.images {
+                image.taken = false;
+                readable |= image.readable;
+            }
+            Ok(readable)
+        })?;
+        self.state()
+            .require(!readable, operation, "an image is in use");
+        Ok(())
     }
     fn stop_dma(&self, _: &Grabber, channel: u32, buffers: &Buffers) -> Call<()> {
         let operation = Operation::StopDma;
@@ -845,8 +881,8 @@ impl Driver for Simulated {
             match ring.channel {
                 None => return Err(fault(operation, Library::Fglib5, TRANSFER_NOT_ACTIVE)),
                 Some(running) if running != channel => return Ok(true),
-                Some(_) => ring.channel = None,
-            }
+                Some(_) => ring.stop(),
+            };
             Ok(false)
         })?;
         if foreign {
@@ -995,6 +1031,42 @@ mod tests {
         sim.start_dma(&grabber, 1, &buffers).unwrap();
         assert_eq!(sim.stop_dma(&grabber, 1, &buffers), Ok(()));
         assert_eq!(sim.stop_dma(&grabber, 1, &buffers), not_active);
+    }
+
+    #[test]
+    fn buffers_may_be_freed_only_when_nothing_can_write_to_them() {
+        let sim = Simulated::new(vec![camera("cam-x", 1, 0)]);
+        let grabber = sim.open_grabber().unwrap();
+        let control = sim.open_camera_control(&grabber).unwrap();
+        let camera = sim.camera(&control, 0).unwrap();
+        let delay = sim.state().dma_stop_delay;
+        sim.disable_timeout(&grabber, 1).unwrap();
+        for (camera_stops, waits, violations) in [
+            (true, true, &[][..]),
+            (true, false, &["free DMA buffers: DMA is still stopping"]),
+            (
+                false,
+                true,
+                &["free DMA buffers: the camera may still send"],
+            ),
+        ] {
+            let buffers = sim.allocate_buffers(&grabber, 8, 2).unwrap();
+            // Starting again while DMA is still stopping is allowed.
+            for _ in 0..2 {
+                sim.start_dma(&grabber, 1, &buffers).unwrap();
+                sim.start_camera(&camera).unwrap();
+                sim.stop_dma(&grabber, 1, &buffers).unwrap();
+            }
+            if camera_stops {
+                sim.stop_camera(&camera).unwrap();
+            }
+            if waits {
+                std::thread::sleep(delay);
+            }
+            // SAFETY: The simulated handles point to nothing.
+            unsafe { sim.free_buffers(&grabber, &buffers) }.unwrap();
+            assert_eq!(std::mem::take(&mut sim.state().violations), violations);
+        }
     }
 
     #[test]
