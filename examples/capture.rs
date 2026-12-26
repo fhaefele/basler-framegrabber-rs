@@ -567,7 +567,8 @@ impl<'a> Rig<'a> {
     }
 
     /// Starts the first channel and sends at least this many pulses. Returns the time of the
-    /// start and the [diagonals](Pixels::diagonals) of all images, one for each pulse.
+    /// start and the [diagonals](Pixels::diagonals) of all images, one for each pulse. A lost
+    /// image is an error, because nothing else shows it if it is the last one.
     fn start_and_look(&self, buffers: u32, pulses: u64) -> Outcome<(Instant, Vec<Vec<u16>>)> {
         let [first, _] = self.channels;
         let before = Readings::of(self, first)?;
@@ -592,7 +593,10 @@ impl<'a> Rig<'a> {
             );
             image.release()?;
         }
-        self.compare(first, &before, images.len() as u64)?;
+        let line = self.compare(first, &before, images.len() as u64)?;
+        if self.board.lost(first)? != 0 {
+            return Err(format!("the images are not all there: {line}").into());
+        }
         Ok((started, images))
     }
 

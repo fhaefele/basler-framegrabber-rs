@@ -165,6 +165,18 @@ fn an_old_image_after_a_restart_is_noticed() {
 }
 
 #[test]
+fn a_restart_test_with_a_lost_image_is_refused() {
+    // 10 buffers. The last start gives the image to compare with, and loses two at its end.
+    let pulses = vec![5, 5, 5, 5, 12];
+    let error = with_cameras(Wrong::Nothing, pulses, |rig| rig.restart_at_once(1));
+    let error = error.unwrap_err().to_string();
+    assert!(
+        error.contains("10 images and 2 lost for 12 pulses"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_gradient_that_moves_otherwise_after_a_restart_is_noticed() {
     // The first two starts measure how far it moves.
     let error = with_cameras(Wrong::Faster, vec![], |rig| rig.restart_at_once(2));
