@@ -308,6 +308,9 @@ fn identify_cameras(
         let handle = driver.camera(control, index)?;
         // First, because it tells in later errors which camera failed.
         let dma = driver.camera_index(&handle, CameraIndex::Channel)?;
+        if dma >= CHANNELS {
+            return Err(Error::AmbiguousCameras);
+        }
         let text = |text| {
             let text = driver.camera_text(&handle, text);
             text.map_err(|fault| fault.on(dma))
@@ -323,8 +326,7 @@ fn identify_cameras(
         let conflict = cameras.iter().any(|(other, _)| {
             other.serial == camera.serial || other.dma == camera.dma || other.port == camera.port
         });
-        if conflict || camera.serial.is_empty() || camera.dma >= CHANNELS || camera.port >= CHANNELS
-        {
+        if conflict || camera.serial.is_empty() || camera.port >= CHANNELS {
             return Err(Error::AmbiguousCameras);
         }
         cameras.push((camera, handle));
@@ -544,6 +546,14 @@ mod tests {
                 sim.assert_released();
             }
         }
+    }
+
+    #[test]
+    fn an_impossible_channel_is_not_named_by_a_later_error() {
+        let sim = Simulated::new(vec![camera("cam-x", 4, 0)]);
+        sim.fail_parameter(Operation::IdentifyCamera, 4, "Serial", -77);
+        assert_eq!(open_error(&sim, &[]), Error::AmbiguousCameras);
+        sim.assert_released();
     }
 
     #[test]
