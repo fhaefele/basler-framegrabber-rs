@@ -72,7 +72,7 @@
 //!
 //! # Examples
 //!
-//! Both need the board to themselves. `inspect` prints settings, their ranges and all
+//! All need the board to themselves. `inspect` prints settings, their ranges and all
 //! counters. It writes no setting itself, but opening the board stops the generators,
 //! resets the applet and sets both front outputs to ground.
 //!
@@ -80,13 +80,20 @@
 //! cargo run --features sdk --example inspect
 //! ```
 //!
-//! `capture` tests waiting, borrowing, an overflow and stopping with two cameras and the
-//! internal generator. It sets both front outputs to ground, and the cameras to the size,
-//! format, exposure time in microseconds and rate in hertz from its arguments. The last
-//! argument is the number of images.
+//! `capture` tests waiting, borrowing, an overflow, stopping and starting again with two
+//! cameras and the internal generator. It sets the cameras to the size, format, exposure time
+//! in microseconds and rate in hertz from its arguments. The last argument is the number of
+//! images.
 //!
 //! ```sh
-//! cargo run --features sdk --example capture -- SERIAL_1 SERIAL_2 2448 2048 Mono8 4000 60 600
+//! cargo run --release --features sdk --example capture -- SERIAL_1 SERIAL_2 2448 2048 Mono8 4000 60 600
+//! ```
+//!
+//! `patterns` compares the pixels of the cameras' test patterns in all formats. With `fixed`
+//! it checks their values, with `moving` that an image stays unchanged while it is held.
+//!
+//! ```sh
+//! cargo run --release --features sdk --example patterns -- SERIAL_1 SERIAL_2 2448 2048 fixed
 //! ```
 
 mod board;

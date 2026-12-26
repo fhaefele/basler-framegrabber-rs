@@ -1,0 +1,119 @@
+//! What both hardware tests need: two cameras that listen to the generator of the first one.
+use basler_framegrabber::parameter::*;
+use basler_framegrabber::{Board, Image, Wait};
+use std::time::{Duration, Instant};
+
+pub type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
+
+pub const BUFFERS: u32 = 10;
+
+pub struct Setup {
+    pub serials: [String; 2],
+    pub width: i64,
+    pub height: i64,
+    pub format: PixelFormat,
+    /// Microseconds.
+    pub exposure: f64,
+    /// Hertz.
+    pub rate: f64,
+}
+
+/// Opens the board, runs the test and closes the board, also if the test failed.
+pub fn test_board(serials: &[String; 2], test: impl FnOnce(&Board) -> Outcome<()>) -> Outcome<()> {
+    if serials[0] == serials[1] {
+        return Err("pass two different serial numbers".into());
+    }
+    let board = Board::open(None, serials)?;
+    let result = test(&board);
+    // Stops the generator, DMA and the cameras and sets the outputs to ground.
+    let closed = board.close();
+    if let Err(error) = &closed {
+        eprintln!("close: {error}");
+    }
+    result?;
+    closed?;
+    println!("PASSED");
+    Ok(())
+}
+
+pub struct Pair<'a> {
+    pub board: &'a Board,
+    pub channels: [u32; 2],
+    /// Longest time until the next image while the generator runs.
+    patience: Duration,
+    /// Longest time until the last image after the generator was stopped.
+    quiet: Duration,
+}
+
+impl<'a> Pair<'a> {
+    /// Applies all settings and starts nothing.
+    pub fn new(board: &'a Board, setup: &Setup) -> Outcome<Self> {
+        let mut channels = [0; 2];
+        for (channel, serial) in channels.iter_mut().zip(&setup.serials) {
+            let camera = board.cameras().find(|camera| &camera.serial == serial);
+            *channel = camera.ok_or("a camera is gone")?.dma;
+        }
+        for channel in channels {
+            board.write(channel, TRIGGER_STATE, TriggerState::SyncStop)?;
+        }
+        for channel in channels {
+            configure(board, channel, channels[0], setup)?;
+        }
+        Ok(Self {
+            board,
+            channels,
+            // After an overflow the first images are lost as well.
+            patience: Duration::from_secs(1) + Duration::from_secs_f64(4. / setup.rate),
+            quiet: Duration::from_millis(100) + Duration::from_secs_f64(setup.exposure / 1e6),
+        })
+    }
+
+    pub fn generator(&self, state: TriggerState) -> Outcome<()> {
+        self.board.write(self.channels[0], TRIGGER_STATE, state)?;
+        Ok(())
+    }
+
+    /// The next image, which must come.
+    pub fn next(&self, channel: u32) -> Outcome<Image<'a>> {
+        let deadline = Instant::now() + self.patience;
+        match self.board.wait_image(channel, deadline)? {
+            Wait::Image(image) => Ok(image),
+            other => Err(format!("DMA {channel}: no image but {other:?}").into()),
+        }
+    }
+
+    /// The next image, or `None` if no more come after the generator was stopped.
+    pub fn rest(&self, channel: u32) -> Outcome<Option<Image<'a>>> {
+        let deadline = Instant::now() + self.quiet;
+        match self.board.wait_image(channel, deadline)? {
+            Wait::Image(image) => Ok(Some(image)),
+            Wait::TimedOut => Ok(None),
+            Wait::Stopped => Err(format!("DMA {channel} stopped").into()),
+        }
+    }
+}
+
+fn configure(board: &Board, channel: u32, generator: u32, setup: &Setup) -> Outcome<()> {
+    // The offsets limit the size.
+    board.write(channel, OFFSET_X, 0)?;
+    board.write(channel, OFFSET_Y, 0)?;
+    board.write(channel, WIDTH, setup.width)?;
+    board.write(channel, HEIGHT, setup.height)?;
+    board.write(channel, PIXEL_FORMAT, setup.format)?;
+    board.write(channel, EXPOSURE_TIME, setup.exposure)?;
+    board.write(channel, TEST_PATTERN, "Off")?;
+    board.write(channel, TRIGGER_SELECTOR, "FrameStart")?;
+    board.write(channel, TRIGGER_SOURCE, "CxpTrigger0")?;
+    board.write(channel, TRIGGER_MODE, "On")?;
+
+    let generator = Generator::of_channel(generator).ok_or("no generator")?;
+    let source = LinkTriggerSource(generator);
+    board.write(channel, AREA_TRIGGER_MODE, AreaTriggerMode::Generator)?;
+    board.write(channel, TRIGGER_OUTPUT_FREQUENCY, setup.rate)?;
+    board.write(channel, PULSE_GENERATOR_WIDTH, 4.)?;
+    board.write(channel, LINK_TRIGGER_SOURCE, source)?;
+    let counted = StatisticsSource::PulseGenerator0;
+    board.write(channel, TRIGGER_OUT_STATISTICS_SOURCE, counted)?;
+    board.enable_missed_events(channel)?;
+    Ok(())
+}

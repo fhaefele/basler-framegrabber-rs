@@ -1,33 +1,29 @@
-//! Tests waiting, borrowing, an overflow and stopping with two cameras and the internal
-//! generator, and ends with an error if one image is not accounted for.
+//! Tests waiting, borrowing, an overflow, stopping and starting again with two cameras and
+//! the internal generator, and ends with an error if one image is not accounted for.
 //!
 //! Arguments: `SERIAL_1 SERIAL_2 WIDTH HEIGHT FORMAT EXPOSURE_US RATE_HZ IMAGES`
 //!
 //! All settings come from the arguments and stay in effect afterwards, but nothing is
-//! saved in the cameras. Both front outputs are set to ground first.
+//! saved in the cameras. Opening the board sets both front outputs to ground.
 //!
 //! The program can be killed at any time if another process keeps the device open, see
 //! the documentation of the crate. The generator then runs until the board is opened
 //! again, with both outputs at ground.
+mod shared;
+
 use basler_framegrabber::parameter::*;
 use basler_framegrabber::{Board, Count, Counter, Error, Frame, Image, Wait};
+use shared::{BUFFERS, Outcome, Pair, Setup, test_board};
 use std::cell::Cell;
+use std::ops::Deref;
 use std::thread::{ScopedJoinHandle, scope, sleep};
 use std::time::{Duration, Instant};
 
-type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
-
 const USAGE: &str =
     "arguments: SERIAL_1 SERIAL_2 WIDTH HEIGHT Mono8|Mono10|Mono12 EXPOSURE_US RATE_HZ IMAGES";
-const BUFFERS: u32 = 10;
 
 struct Settings {
-    serials: [String; 2],
-    width: i64,
-    height: i64,
-    format: PixelFormat,
-    exposure: f64,
-    rate: f64,
+    setup: Setup,
     images: u64,
 }
 
@@ -41,82 +37,48 @@ impl Settings {
         };
         let formats = [PixelFormat::Mono8, PixelFormat::Mono10, PixelFormat::Mono12];
         let format = formats.into_iter().find(|known| known.name() == format);
-        let settings = Self {
+        let setup = Setup {
             serials: [first, second],
             width: width.parse()?,
             height: height.parse()?,
             format: format.ok_or(USAGE)?,
             exposure: exposure.parse()?,
             rate: rate.parse()?,
-            images: images.parse()?,
         };
+        let images = images.parse()?;
         // The counter of pulses has 16 bits, and the other steps need some of them.
-        if settings.serials[0] == settings.serials[1] || !(1..=60_000).contains(&settings.images) {
-            return Err("pass two different serial numbers and 1 to 60000 images".into());
+        if !(1..=60_000).contains(&images) {
+            return Err("pass 1 to 60000 images".into());
         }
-        let ranges =
-            (1.0..=1e6).contains(&settings.exposure) && (1.0..=1e4).contains(&settings.rate);
-        if !ranges {
+        if !(1.0..=1e6).contains(&setup.exposure) || !(1.0..=1e4).contains(&setup.rate) {
             return Err("pass an exposure of 1 to 1000000 µs and a rate of 1 to 10000 Hz".into());
         }
-        Ok(settings)
+        Ok(Self { setup, images })
     }
 }
 
-/// Both cameras listen to the generator of the first one.
 struct Rig<'a> {
-    board: &'a Board,
-    channels: [u32; 2],
+    pair: Pair<'a>,
     /// Images taken since the start.
     taken: [Cell<u64>; 2],
     /// Pulses before the first image.
     baseline: u32,
-    /// Longest time until the next image while the generator runs.
-    patience: Duration,
-    /// Longest time until the last image after the generator was stopped.
-    quiet: Duration,
 }
 
 fn main() -> Outcome<()> {
     let settings = Settings::from_arguments()?;
-    let board = Board::open(None, &settings.serials)?;
-    let result = run(&board, &settings);
-    // Stops the generator, DMA and the cameras and sets the outputs to ground.
-    let closed = board.close();
-    if let Err(error) = &closed {
-        eprintln!("close: {error}");
-    }
-    result?;
-    closed?;
-    println!("PASSED");
-    Ok(())
+    test_board(&settings.setup.serials, |board| run(board, &settings))
 }
 
 fn run(board: &Board, settings: &Settings) -> Outcome<()> {
-    let mut channels = [0; 2];
-    for (channel, serial) in channels.iter_mut().zip(&settings.serials) {
-        let camera = board.cameras().find(|camera| &camera.serial == serial);
-        *channel = camera.ok_or("a camera is gone")?.dma;
-    }
-    for output in [FRONT_OUTPUT_0, FRONT_OUTPUT_1] {
-        board.write(channels[0], output, FrontOutput::Ground)?;
-    }
-    for channel in channels {
-        board.write(channel, TRIGGER_STATE, TriggerState::SyncStop)?;
-    }
-    for channel in channels {
-        configure(board, channel, channels[0], settings)?;
-        board.start(channel, BUFFERS)?;
-    }
     let mut rig = Rig {
-        board,
-        channels,
+        pair: Pair::new(board, &settings.setup)?,
         taken: Default::default(),
         baseline: 0,
-        // After an overflow the first images are lost as well.
-        patience: Duration::from_secs(1) + Duration::from_secs_f64(4. / settings.rate),
-        quiet: Duration::from_millis(100) + Duration::from_secs_f64(settings.exposure / 1e6),
     };
+    for channel in rig.pair.channels {
+        board.start(channel, BUFFERS)?;
+    }
     rig.baseline = rig.counted_pulses()?;
 
     rig.wait_without_images()?;
@@ -126,28 +88,12 @@ fn run(board: &Board, settings: &Settings) -> Outcome<()> {
     rig.restart()
 }
 
-fn configure(board: &Board, channel: u32, generator: u32, settings: &Settings) -> Outcome<()> {
-    // The offsets limit the size.
-    board.write(channel, OFFSET_X, 0)?;
-    board.write(channel, OFFSET_Y, 0)?;
-    board.write(channel, WIDTH, settings.width)?;
-    board.write(channel, HEIGHT, settings.height)?;
-    board.write(channel, PIXEL_FORMAT, settings.format)?;
-    board.write(channel, EXPOSURE_TIME, settings.exposure)?;
-    board.write(channel, TRIGGER_SELECTOR, "FrameStart")?;
-    board.write(channel, TRIGGER_SOURCE, "CxpTrigger0")?;
-    board.write(channel, TRIGGER_MODE, "On")?;
+impl<'a> Deref for Rig<'a> {
+    type Target = Pair<'a>;
 
-    let generator = Generator::of_channel(generator).ok_or("no generator")?;
-    let source = LinkTriggerSource(generator);
-    board.write(channel, AREA_TRIGGER_MODE, AreaTriggerMode::Generator)?;
-    board.write(channel, TRIGGER_OUTPUT_FREQUENCY, settings.rate)?;
-    board.write(channel, PULSE_GENERATOR_WIDTH, 4.)?;
-    board.write(channel, LINK_TRIGGER_SOURCE, source)?;
-    let counted = StatisticsSource::PulseGenerator0;
-    board.write(channel, TRIGGER_OUT_STATISTICS_SOURCE, counted)?;
-    board.enable_missed_events(channel)?;
-    Ok(())
+    fn deref(&self) -> &Pair<'a> {
+        &self.pair
+    }
 }
 
 impl<'a> Rig<'a> {
@@ -162,11 +108,6 @@ impl<'a> Rig<'a> {
     fn pulses(&self) -> Outcome<u64> {
         let pulses = self.counted_pulses()?.wrapping_sub(self.baseline) & 0xffff;
         Ok(pulses.into())
-    }
-
-    fn generator(&self, state: TriggerState) -> Outcome<()> {
-        self.board.write(self.channels[0], TRIGGER_STATE, state)?;
-        Ok(())
     }
 
     fn taken(&self, channel: u32) -> &Cell<u64> {
@@ -191,33 +132,20 @@ impl<'a> Rig<'a> {
 
     /// The next image, which must come.
     fn next(&self, channel: u32) -> Outcome<Image<'a>> {
-        let deadline = Instant::now() + self.patience;
-        match self.board.wait_image(channel, deadline)? {
-            Wait::Image(image) => {
-                self.count(channel);
-                Ok(image)
-            }
-            other => Err(format!("DMA {channel}: no image but {other:?}").into()),
-        }
+        let image = self.pair.next(channel)?;
+        self.count(channel);
+        Ok(image)
     }
 
     /// Takes all images that are left after the generator was stopped.
     fn drain(&self, channel: u32) -> Outcome<Vec<Frame>> {
         let mut frames = vec![];
-        loop {
-            match self
-                .board
-                .wait_image(channel, Instant::now() + self.quiet)?
-            {
-                Wait::Image(image) => {
-                    self.count(channel);
-                    frames.push(image.frame());
-                    image.release()?;
-                }
-                Wait::TimedOut => return Ok(frames),
-                Wait::Stopped => return Err(format!("DMA {channel} stopped").into()),
-            }
+        while let Some(image) = self.rest(channel)? {
+            self.count(channel);
+            frames.push(image.frame());
+            image.release()?;
         }
+        Ok(frames)
     }
 
     fn wait_without_images(&self) -> Outcome<()> {
@@ -236,6 +164,7 @@ impl<'a> Rig<'a> {
     fn capture(&self, images: u64) -> Outcome<()> {
         let mut pixels = [vec![], vec![]];
         let mut delays = [vec![], vec![]];
+        let mut copies = [vec![], vec![]];
         let mut frequency = [1.; 2];
         for (frequency, channel) in frequency.iter_mut().zip(self.channels) {
             *frequency = self.board.frequency(channel)? as f64;
@@ -259,15 +188,22 @@ impl<'a> Rig<'a> {
                     return Err(format!("expected image {number} without a loss: {image:?}").into());
                 }
             }
-            scope(|scope| {
-                let mut copies = vec![];
+            let copied = scope(|scope| {
+                let mut running = vec![];
                 for (image, pixels) in group.iter().zip(&mut pixels) {
                     pixels.resize(image.frame().bytes, 0);
-                    copies.push(scope.spawn(|| image.copy_to(pixels)));
+                    running.push(scope.spawn(|| {
+                        let begin = Instant::now();
+                        image.copy_to(pixels).map(|()| begin.elapsed())
+                    }));
                 }
                 let join = |copy: ScopedJoinHandle<_>| copy.join().expect("a copy does not panic");
-                copies.into_iter().try_for_each(join)
+                let copied: Result<Vec<Duration>, Error> = running.into_iter().map(join).collect();
+                copied
             })?;
+            for (copies, took) in copies.iter_mut().zip(copied) {
+                copies.push(took);
+            }
             for image in group {
                 image.release()?;
             }
@@ -277,19 +213,8 @@ impl<'a> Rig<'a> {
             "captured {images} images of each camera, processor time for waiting {waiting:?} in {:?}",
             begin.elapsed()
         );
-        for (channel, delays) in self.channels.into_iter().zip(&mut delays) {
-            // The two clocks have an unknown distance.
-            delays.sort_by(f64::total_cmp);
-            let after_fastest = |part: f64| {
-                let position = (delays.len() - 1) as f64 * part;
-                (delays[position as usize] - delays[0]) * 1e3
-            };
-            println!(
-                "DMA {channel}: received later than the fastest image: median {:.3} ms, 99% {:.3} ms, longest {:.3} ms",
-                after_fastest(0.5),
-                after_fastest(0.99),
-                after_fastest(1.)
-            );
+        for (index, channel) in self.channels.into_iter().enumerate() {
+            report_delays(channel, &delays[index], &copies[index]);
         }
         for channel in self.channels {
             // The generator may send more pulses before it stops.
@@ -413,20 +338,73 @@ impl<'a> Rig<'a> {
         Ok(stopped)
     }
 
-    /// Leaves the first channel running, so that closing has to stop it.
+    /// Starts the first channel again right after a stop, with the same buffers and then
+    /// with more of them. Each time the ring must have all of them. Leaves the channel
+    /// running, so that closing has to stop it.
     fn restart(&self) -> Outcome<()> {
         let [first, _] = self.channels;
-        self.board.start(first, BUFFERS)?;
-        self.generator(TriggerState::Active)?;
-        for number in 1..=5 {
-            let image = self.next(first)?;
-            if image.frame().number != number {
-                return Err(format!("expected image {number} after a restart: {image:?}").into());
+        for (buffers, kind) in [
+            (BUFFERS, "the same buffers"),
+            (BUFFERS, "the same buffers"),
+            (BUFFERS + 2, "other buffers"),
+        ] {
+            // Does nothing the first time.
+            self.board.stop(first)?;
+            let begin = Instant::now();
+            self.board.start(first, buffers)?;
+            println!("DMA {first}: start with {kind} took {:?}", begin.elapsed());
+
+            let before = self.pulses()?;
+            let limit = Instant::now() + Duration::from_secs(10);
+            self.generator(TriggerState::Active)?;
+            while self.pulses()? - before < u64::from(buffers) + 3 {
+                if Instant::now() > limit {
+                    return Err("the generator does not run".into());
+                }
+                sleep(Duration::from_millis(1));
+            }
+            self.generator(TriggerState::SyncStop)?;
+            let numbers: Vec<_> = self
+                .drain(first)?
+                .iter()
+                .map(|frame| frame.number)
+                .collect();
+            let (lost, pulses) = (self.board.lost(first)?, self.pulses()? - before);
+            println!("DMA {first}: {pulses} pulses, images {numbers:?}, lost {lost}");
+            let complete = numbers.iter().copied().eq(1..=buffers.into());
+            if !complete || u64::from(buffers) + lost != pulses {
+                return Err(format!("expected the images 1 to {buffers} and the rest lost").into());
             }
         }
-        println!("DMA {first}: numbers start again after a restart");
         Ok(())
     }
+}
+
+/// `delays` are the times in seconds from the end of the transfer until the image was
+/// received, with an unknown constant because of two clocks. `copies` are the times that
+/// copying took.
+fn report_delays(channel: u32, delays: &[f64], copies: &[Duration]) {
+    let mut sorted = delays.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let after_fastest = |delay: f64| (delay - sorted[0]) * 1e3;
+    let part = |part: f64| after_fastest(sorted[((sorted.len() - 1) as f64 * part) as usize]);
+    println!(
+        "DMA {channel}: received later than the fastest image: median {:.3} ms, 99% {:.3} ms, longest {:.3} ms",
+        part(0.5),
+        part(0.99),
+        part(1.)
+    );
+    let Some(slowest) = (0..delays.len()).max_by(|a, b| delays[*a].total_cmp(&delays[*b])) else {
+        return;
+    };
+    // An image is also received late if the copy before it took long.
+    let before = slowest.checked_sub(1).map(|before| copies[before]);
+    println!(
+        "DMA {channel}: slowest image {}, its copy took {:?}, the copy before {before:?}, longest copy {:?}",
+        slowest + 1,
+        copies[slowest],
+        copies.iter().max()
+    );
 }
 
 /// Of this thread, from the scheduler of Linux.
