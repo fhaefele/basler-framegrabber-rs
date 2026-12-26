@@ -146,6 +146,10 @@ fn parameter_id(parameter: Applet) -> i32 {
             Counter::FramesLost => sdk::FG_CXP_CAMERA_FRAME_LOST_COUNT,
             Counter::FramesCorrupt => sdk::FG_CXP_CAMERA_FRAME_CORRUPT_COUNT,
             Counter::TriggerAcksMissing => sdk::FG_CXP_TRIGGER_ACK_MISSING_COUNT,
+            Counter::TriggersSkipped => sdk::FG_CXP_OVERTRIGGER_REQUEST_PULSECOUNT,
+            Counter::ErrorsCorrected => sdk::FG_CXP_ERROR_CORRECTED,
+            Counter::ErrorsUncorrected => sdk::FG_CXP_ERROR_UNCORRECTED,
+            Counter::CrcErrors => sdk::FG_SYSTEMMONITOR_RX_PACKET_CRC_ERROR_COUNT,
         },
     };
     id as i32

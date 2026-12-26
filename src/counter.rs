@@ -14,7 +14,13 @@ use std::fmt;
 /// | `PulsesOut`, `PulsesIn` | 16 | none | channel |
 /// | `PacketBufferOverflows` | 12 | none | channel |
 /// | `FramesLost`, `FramesCorrupt` | 24 | bit 24 | channel |
-/// | `TriggerAcksMissing` | 12 | bit 12 | CoaXPress connector |
+/// | `TriggerAcksMissing`, `TriggersSkipped` | 12 | bit 12 | CoaXPress connector |
+/// | `ErrorsCorrected`, `ErrorsUncorrected` | 12 | bit 12 | CoaXPress connector |
+/// | `CrcErrors` | 13 | none | CoaXPress connector |
+///
+/// For a connector, the reading is that of the camera's master link. The last three
+/// concern packets that the board receives. Damage to a packet on its way to the camera,
+/// such as a trigger, does not show in them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Counter {
@@ -40,6 +46,15 @@ pub enum Counter {
     /// the acknowledgement was lost, the image should come all the same. To tell the two
     /// apart, compare the number of images with `PulsesOut`.
     TriggerAcksMissing,
+    /// Triggers that the board did not send, because it was still sending the packet of the
+    /// one before.
+    TriggersSkipped,
+    /// Errors in the header or trailer of received packets that the board corrected.
+    ErrorsCorrected,
+    /// Errors in the header or trailer of received packets that it could not correct.
+    ErrorsUncorrected,
+    /// Received packets of any kind whose checksum was wrong.
+    CrcErrors,
 }
 
 /// The documented size of a [`Counter`].
@@ -58,13 +73,17 @@ pub enum Count {
 }
 
 impl Counter {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 10] = [
         Self::PulsesOut,
         Self::PulsesIn,
         Self::PacketBufferOverflows,
         Self::FramesLost,
         Self::FramesCorrupt,
         Self::TriggerAcksMissing,
+        Self::TriggersSkipped,
+        Self::ErrorsCorrected,
+        Self::ErrorsUncorrected,
+        Self::CrcErrors,
     ];
 
     /// The vendor's name for this counter.
@@ -76,6 +95,26 @@ impl Counter {
             Self::FramesLost => "CxpCameraFrameLostCount",
             Self::FramesCorrupt => "CxpCameraFrameCorruptCount",
             Self::TriggerAcksMissing => "CxpTriggerAckMissingCount",
+            Self::TriggersSkipped => "CxpOvertriggerRequestPulseCount",
+            Self::ErrorsCorrected => "CxpErrorCorrected",
+            Self::ErrorsUncorrected => "CxpErrorUncorrected",
+            Self::CrcErrors => "SystemmonitorRxPacketCrcErrorCount",
+        }
+    }
+
+    /// The applet has one entry per connector, whichever channel the camera uses.
+    pub(crate) const fn is_per_connector(self) -> bool {
+        match self {
+            Self::PulsesOut
+            | Self::PulsesIn
+            | Self::PacketBufferOverflows
+            | Self::FramesLost
+            | Self::FramesCorrupt => false,
+            Self::TriggerAcksMissing
+            | Self::TriggersSkipped
+            | Self::ErrorsCorrected
+            | Self::ErrorsUncorrected
+            | Self::CrcErrors => true,
         }
     }
 
@@ -84,7 +123,11 @@ impl Counter {
             Self::PulsesOut | Self::PulsesIn => (16, false),
             Self::PacketBufferOverflows => (12, false),
             Self::FramesLost | Self::FramesCorrupt => (24, true),
-            Self::TriggerAcksMissing => (12, true),
+            Self::TriggerAcksMissing
+            | Self::TriggersSkipped
+            | Self::ErrorsCorrected
+            | Self::ErrorsUncorrected => (12, true),
+            Self::CrcErrors => (13, false),
         };
         CounterWidth {
             bits,
@@ -133,6 +176,11 @@ mod tests {
             (Counter::FramesCorrupt, 0x200_0000, None),
             (Counter::TriggerAcksMissing, 0x1fff, Some(Count::Overflowed)),
             (Counter::TriggerAcksMissing, 0x2000, None),
+            (Counter::TriggersSkipped, 0x1000, Some(Count::Overflowed)),
+            (Counter::ErrorsCorrected, 0xfff, Some(Count::Valid(0xfff))),
+            (Counter::ErrorsUncorrected, 0x1001, Some(Count::Overflowed)),
+            (Counter::CrcErrors, 0x1fff, Some(Count::Valid(0x1fff))),
+            (Counter::CrcErrors, 0x2000, None),
         ] {
             assert_eq!(counter.decode(register), expected, "{counter} {register}");
         }

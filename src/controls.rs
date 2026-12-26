@@ -198,15 +198,12 @@ impl Board {
     pub fn counter(&self, channel: u32, counter: Counter) -> Result<Count> {
         let channel = self.channel(channel)?;
         let parameter = Applet::Counter(counter);
-        let register = match counter {
-            // One entry per connector, whichever channel the camera uses.
-            Counter::TriggerAcksMissing => {
-                self.driver
-                    .field_entry(self.grabber(), parameter, channel.camera.port)
-            }
-            _ => self
-                .driver
-                .word(self.grabber(), channel.camera.dma, parameter),
+        let register = if counter.is_per_connector() {
+            self.driver
+                .field_entry(self.grabber(), parameter, channel.camera.port)
+        } else {
+            self.driver
+                .word(self.grabber(), channel.camera.dma, parameter)
         }
         .map_err(|fault| Error::Unreadable {
             channel: channel.camera.dma,
@@ -1066,17 +1063,27 @@ mod tests {
     }
 
     #[test]
-    fn missing_acknowledgements_are_counted_per_connector() {
+    fn counters_of_a_link_are_read_at_the_connector() {
         let (sim, board) = board();
         let acks = Applet::Counter(Counter::TriggerAcksMissing);
-        let lost = Applet::Counter(Counter::FramesLost);
-        sim.state().fields.extend([((acks, 2), 5), ((acks, 3), 11)]);
-        sim.state().words.extend([((2, lost), 6), ((3, lost), 12)]);
-        assert_eq!(
-            board.counter(2, Counter::TriggerAcksMissing),
-            Ok(Count::Valid(11))
-        );
-        assert_eq!(board.counter(2, Counter::FramesLost), Ok(Count::Valid(6)));
+        // The camera on channel 2 is at connector 3.
+        for counter in Counter::ALL {
+            let register = Applet::Counter(counter);
+            let mut state = sim.state();
+            state
+                .fields
+                .extend([((register, 2), 5), ((register, 3), 11)]);
+            state
+                .words
+                .extend([((2, register), 6), ((3, register), 12)]);
+        }
+        let at = |count| {
+            let counters = Counter::ALL.into_iter();
+            let read = |counter: &Counter| board.counter(2, *counter) == Ok(Count::Valid(count));
+            counters.filter(read).collect::<Vec<_>>()
+        };
+        assert_eq!(at(11), Counter::ALL[5..]);
+        assert_eq!(at(6), Counter::ALL[..5]);
         sim.state().fields.insert((acks, 3), 0x1002);
         assert_eq!(
             board.counter(2, Counter::TriggerAcksMissing),
