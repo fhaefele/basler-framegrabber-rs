@@ -373,6 +373,8 @@ fn a_restart_test_with_a_lost_image_is_refused() {
         error.contains("10 images and 2 lost for 12 pulses"),
         "{error}"
     );
+    // The counter began anew before this interval, but not in it.
+    assert!(error.contains("missing acknowledgements 0"), "{error}");
 }
 
 #[test]
