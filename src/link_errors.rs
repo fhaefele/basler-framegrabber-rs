@@ -171,15 +171,17 @@ impl Board {
     /// selected in the camera first, so this sends several commands over the link that also
     /// carries the triggers, and it is not known whether that can disturb triggers or images.
     ///
-    /// So this call is refused with [`Error::TriggersRunning`] unless the generators of all four
-    /// channels of the board are stopped with
-    /// [`SyncStop`](crate::parameter::TriggerState::SyncStop), whether this camera listens to
-    /// them or not. After [`AsyncStop`](crate::parameter::TriggerState::AsyncStop) it is refused
-    /// too. The board is asked for this, so it does not matter how a generator was started.
+    /// So no pulse may be sent, and none can be started, while the camera is asked. First the
+    /// states of the generators of all four channels are read from the board, one after
+    /// another, whether this camera listens to them or not. It does not matter how one was
+    /// started. If one is not in [`SyncStop`](crate::parameter::TriggerState::SyncStop), this call is
+    /// refused with [`Error::TriggersRunning`], also after
+    /// [`AsyncStop`](crate::parameter::TriggerState::AsyncStop).
     ///
-    /// Until the call ends, this library starts no generator, on any thread, see
-    /// [`Error::TriggersKeptStopped`]. A call sends about 12 commands to the camera. The
-    /// generators of channels with a camera can still be stopped meanwhile.
+    /// From the moment a generator was found in `SyncStop` until the call ends, this library
+    /// does not set it to `Active`, on any thread, see [`Error::TriggersKeptStopped`]. If its
+    /// channel has a camera, it can still be set to `AsyncStop`, which sends nothing. A call
+    /// sends about 12 commands to the camera.
     ///
     /// Two things are not noticed. After a stop with `SyncStop` pending pulses may still be
     /// sent, and the last image arrives later than its pulse. Wait for that image before this

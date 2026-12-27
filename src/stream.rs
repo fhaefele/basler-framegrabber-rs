@@ -378,8 +378,9 @@ impl Board {
         self.keep_stopped(Refused::Start, dma, [dma].into_iter().chain(feeding))
     }
 
-    /// Checks that these generators are stopped, and lets none start until the result is
-    /// dropped. They can still be stopped meanwhile. `refused` is what needs it, on `channel`.
+    /// Checks one after another that these generators are stopped. From its check on, none can
+    /// start until the result is dropped. They can still be stopped meanwhile. `refused` is what
+    /// needs it, on `channel`.
     pub(crate) fn keep_stopped(
         &self,
         refused: Refused,
