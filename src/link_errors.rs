@@ -291,6 +291,10 @@ fn counter_names(description: &[u8]) -> std::result::Result<Vec<String>, String>
         }
         names.push(name.into());
     }
+    // Then the name of the selector is damaged.
+    if names.is_empty() && text.contains(VALUE.name()) {
+        return Err(format!("it has {} but no counters", VALUE.name()));
+    }
     Ok(names)
 }
 
@@ -518,6 +522,43 @@ mod tests {
         assert!(matches!(cut, Err(Error::UnexpectedValue { .. })), "{cut:?}");
         sim.state().xml = DESCRIPTION.into();
         assert_eq!(board.link_errors(1).unwrap().counts().len(), 2);
+    }
+
+    #[test]
+    fn a_damaged_name_does_not_look_like_a_camera_without_counters() {
+        let (sim, board) = board();
+        // The value of the counters is still described.
+        let value = r#"<Integer Name="CxpErrorCounterValue"/></RegisterDescription>"#;
+        let whole = DESCRIPTION.replace("</RegisterDescription>", value);
+        sim.state().xml = whole.replace("CounterSelector", "CounterSelectos").into();
+        let damaged = board.link_errors(1);
+        assert!(
+            matches!(damaged, Err(Error::UnexpectedValue { .. })),
+            "{damaged:?}"
+        );
+        sim.state().xml = whole.into();
+        assert_eq!(board.link_errors(1).unwrap().counts().len(), 2);
+    }
+
+    #[test]
+    fn another_document_or_one_with_too_many_nodes_is_refused() {
+        let other = DESCRIPTION.replace("RegisterDescription", "Other");
+        assert!(counter_names(other.as_bytes()).is_err());
+        let with_nodes = |count| {
+            let nodes = "<a/>".repeat(count);
+            DESCRIPTION.replace(
+                "</RegisterDescription>",
+                &format!("{nodes}</RegisterDescription>"),
+            )
+        };
+        let limit = MAX_NODES as usize;
+        assert_eq!(
+            counter_names(with_nodes(limit / 2).as_bytes())
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(counter_names(with_nodes(limit).as_bytes()).is_err());
     }
 
     #[test]
