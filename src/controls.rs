@@ -974,17 +974,46 @@ mod tests {
         // Leaves time for the other thread between a write and its readback.
         sim.state().read_delay = Duration::from_micros(300);
         let start = Barrier::new(2);
-        std::thread::scope(|scope| {
-            for (channel, output) in [(2, FrontOutput::FrontInput1), (0, FrontOutput::Ground)] {
-                let (board, start) = (&board, &start);
-                scope.spawn(move || {
-                    start.wait();
-                    for _ in 0..20 {
-                        assert_eq!(board.write(channel, FRONT_OUTPUT_1, output), Ok(output));
-                    }
+        for register in [FRONT_OUTPUT_0, FRONT_OUTPUT_1] {
+            std::thread::scope(|scope| {
+                for (channel, output) in [(2, FrontOutput::FrontInput1), (0, FrontOutput::Ground)] {
+                    let (board, start) = (&board, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        for _ in 0..20 {
+                            assert_eq!(board.write(channel, register, output), Ok(output));
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn grounding_either_front_output_does_not_wait_for_the_other() {
+        let ground = FrontOutput::Ground;
+        for (slow, other) in [
+            (FRONT_OUTPUT_0, FRONT_OUTPUT_1),
+            (FRONT_OUTPUT_1, FRONT_OUTPUT_0),
+        ] {
+            for held in [Operation::WriteParameter, Operation::ReadParameter] {
+                let (sim, board) = board();
+                let board = Arc::new(board);
+                for output in [slow, other] {
+                    board.write(2, output, FrontOutput::FrontInput1).unwrap();
+                }
+                std::thread::scope(|scope| {
+                    let hold = sim.hold(held);
+                    let first = scope.spawn(|| board.write(2, slow, ground));
+                    hold.reached();
+                    let second =
+                        without_waiting(&board, move |board| board.write(2, other, ground));
+                    assert_eq!(second, Ok(ground));
+                    drop(hold);
+                    assert_eq!(first.join().unwrap(), Ok(ground));
                 });
             }
-        });
+        }
     }
 
     #[test]
