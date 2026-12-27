@@ -118,6 +118,7 @@ fn run(board: &Board, settings: &Settings) -> Outcome<()> {
     let rig = Rig::start(board, &settings.setup)?;
     rig.wait_without_images()?;
     rig.capture(settings.images)?;
+    rig.refused_link_errors()?;
     rig.overflow()?;
     rig.stop_while_waiting()?;
     let restarted = rig.restart_under_load();
@@ -277,9 +278,37 @@ impl<'a> Rig<'a> {
         Ok(())
     }
 
-    /// What the cameras counted themselves. Only while no pulses are sent.
+    /// What the cameras counted themselves. Refused while pulses are sent.
     fn link_errors(&self) -> [Result<LinkErrors, Error>; 2] {
         self.channels.map(|channel| self.board.link_errors(channel))
+    }
+
+    /// The library must not ask a camera for these counts while pulses are sent, not even the
+    /// second one, which listens to the generator of the first.
+    pub fn refused_link_errors(&self) -> Outcome<()> {
+        self.send_pulses(1)?;
+        let results = self.link_errors();
+        self.end_pulses()?;
+        let generator = self.channels[0];
+        let mut refusals = vec![];
+        for (channel, result) in self.channels.into_iter().zip(results) {
+            let error = match result {
+                Err(error) if error == Error::TriggersRunning { channel, generator } => error,
+                other => {
+                    return Err(format!(
+                        "DMA {channel}: reading link errors between pulses must be refused: {other:?}"
+                    )
+                    .into());
+                }
+            };
+            refusals.push(error.to_string());
+            self.drain(channel)?;
+        }
+        println!(
+            "link errors are not read between pulses: {}",
+            refusals.join("; ")
+        );
+        Ok(())
     }
 
     /// Holds one image of each camera at a time and copies both at once.

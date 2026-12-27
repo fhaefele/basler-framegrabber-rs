@@ -295,6 +295,22 @@ fn every_failed_reading_of_link_errors_is_reported() {
 }
 
 #[test]
+fn reading_link_errors_between_pulses_is_refused() {
+    // This also checks that no counter was selected between them.
+    with_cameras(Wrong::Nothing, vec![], |rig| {
+        rig.capture(5)?;
+        rig.refused_link_errors()?;
+        for channel in [0, 1] {
+            // All images were taken, and the counters can be read again.
+            rig.since_start(channel)?;
+            rig.board.link_errors(channel)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn a_generator_that_does_not_stop_hides_no_failed_reading() {
     let error = with_cameras(Wrong::StaysOn, vec![1], |rig| rig.capture(2));
     let error = error.unwrap_err().to_string();
