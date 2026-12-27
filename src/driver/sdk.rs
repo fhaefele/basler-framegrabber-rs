@@ -251,6 +251,7 @@ impl Driver for Sdk {
             Symbol::AreaTriggerMode(AreaTriggerMode::Generator) => sdk::ATM_GENERATOR,
             Symbol::AreaTriggerMode(AreaTriggerMode::External) => sdk::ATM_EXTERNAL,
             Symbol::LinkTriggerSource(LinkTriggerSource(generator)) => generator_code(generator),
+            Symbol::OwnGenerator => sdk::PULSEGEN0,
             Symbol::LinkTrigger1Source(LinkTrigger1Source::Ground) => sdk::GND,
             Symbol::LinkTrigger1Source(LinkTrigger1Source::FallingEdge(generator)) => {
                 match generator {

@@ -196,7 +196,9 @@ pub const PULSE_GENERATOR_WIDTH: Parameter<f64> = Parameter::new(
     AppletFloat(Applet::PulseGeneratorWidth),
 )
 .within(PULSE_WIDTH_STEP / 2. + 1e-6);
-/// The signal sent to the camera as CoaXPress trigger 0.
+/// The signal sent to the camera as CoaXPress trigger 0. After [`Board::open`](crate::Board::open)
+/// it is the generator of the camera's own channel. The board has a code of its own for this
+/// default, so it is read as [`Reading::Unlisted`] with the value 0.
 pub const LINK_TRIGGER_SOURCE: Parameter<LinkTriggerSource> = Parameter::new(
     "CxpLinkTrigger0Source",
     AppletWord(Applet::LinkTriggerSource),

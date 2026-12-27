@@ -612,8 +612,10 @@ impl State {
 
     /// The value for a symbol, as the applet stores it.
     pub fn code(&mut self, symbol: Symbol) -> u32 {
-        if let Symbol::Flag(flag) = symbol {
-            return flag.into();
+        match symbol {
+            Symbol::Flag(flag) => return flag.into(),
+            Symbol::OwnGenerator => return 0,
+            _ => {}
         }
         let position = self.symbols.iter().position(|known| *known == symbol);
         let position = position.unwrap_or_else(|| {

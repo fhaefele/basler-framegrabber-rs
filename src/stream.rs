@@ -270,9 +270,8 @@ impl Board {
     /// During the call this library does not start them. After an error call [`Board::stop`],
     /// which undoes a partial start.
     ///
-    /// The start is refused if the second source is a value that this crate does not name. The
-    /// board's default for the first one is such a value, so there it is allowed, and nothing
-    /// is checked for it.
+    /// The start is refused if one of the two sources is a value that this crate does not name.
+    /// The board's default for the first one is allowed. It is the channel's own generator.
     pub fn start(&self, channel: u32, buffers: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let dma = channel.camera.dma;
@@ -357,19 +356,23 @@ impl Board {
     /// none start until the result is dropped. They can still be stopped meanwhile.
     fn keep_triggers_stopped(&self, channel: &Channel) -> Result<StoppedGenerators<'_>> {
         let dma = channel.camera.dma;
-        let source = self.load(channel, parameter::LINK_TRIGGER_SOURCE)?;
-        let start = source.known().map(|source| source.0);
+        // An unknown source could be a generator that runs.
+        let unknown = |parameter, value| Error::UnexpectedValue {
+            channel: dma,
+            parameter,
+            value,
+        };
+        let own = Value::Int(self.driver.code(Symbol::OwnGenerator).into());
+        let parameter = parameter::LINK_TRIGGER_SOURCE;
+        let start = match self.load(channel, parameter)? {
+            Reading::Known(source) => Some(source.0),
+            Reading::Unlisted(value) if value == own => None,
+            Reading::Unlisted(value) => return Err(unknown(parameter.name(), value)),
+        };
         let parameter = parameter::LINK_TRIGGER_1_SOURCE;
         let end = match self.load(channel, parameter)? {
             Reading::Known(source) => source.generator(),
-            // It could be a generator that runs. Opening the board set another value.
-            Reading::Unlisted(value) => {
-                return Err(Error::UnexpectedValue {
-                    channel: dma,
-                    parameter: parameter.name(),
-                    value,
-                });
-            }
+            Reading::Unlisted(value) => return Err(unknown(parameter.name(), value)),
         };
         let feeding = [start, end].into_iter().flatten();
         let stopped = self
@@ -1482,22 +1485,52 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_source_of_the_second_packet_is_refused_before_a_start() {
+    fn a_channel_starts_with_the_default_source_unless_its_own_generator_runs() {
+        let channels = [0, 1, 2, 3];
+        let cameras = channels.map(|channel| camera(&format!("cam-{channel}"), channel, channel));
+        let sim = Simulated::new(cameras.into());
+        let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+        for channel in channels {
+            let source = board.read(channel, LINK_TRIGGER_SOURCE);
+            assert_eq!(source, Ok(Reading::Unlisted(Value::Int(0))));
+            board
+                .write(channel, TRIGGER_STATE, TriggerState::Active)
+                .unwrap();
+            let generator = channel;
+            let running = Err(Error::TriggersRunning { channel, generator });
+            assert_eq!(board.start(channel, BUFFERS), running);
+            board
+                .write(channel, TRIGGER_STATE, TriggerState::SyncStop)
+                .unwrap();
+            board.start(channel, BUFFERS).unwrap();
+        }
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn an_unknown_source_of_a_packet_is_refused_before_a_start() {
         let (sim, board) = board();
-        // The end of a pulse could come from a generator that runs.
+        // It could be a generator that runs.
         board.write(1, TRIGGER_STATE, TriggerState::Active).unwrap();
-        let left_behind = (0, "LinkTrigger1Source".to_owned());
-        sim.state().stuck.insert(left_behind, Raw::Word(54));
-        sim.take_steps();
-        assert_eq!(
-            board.start(0, BUFFERS),
-            Err(Error::UnexpectedValue {
-                channel: 0,
-                parameter: "CxpLinkTrigger1Source",
-                value: Value::Int(54),
-            })
-        );
-        assert_eq!(sim.take_steps(), []);
+        for (register, parameter) in [
+            ("LinkTriggerSource", "CxpLinkTrigger0Source"),
+            ("LinkTrigger1Source", "CxpLinkTrigger1Source"),
+        ] {
+            let left_behind = (0, register.to_owned());
+            sim.state().stuck.insert(left_behind.clone(), Raw::Word(55));
+            sim.take_steps();
+            assert_eq!(
+                board.start(0, BUFFERS),
+                Err(Error::UnexpectedValue {
+                    channel: 0,
+                    parameter,
+                    value: Value::Int(55),
+                })
+            );
+            assert_eq!(sim.take_steps(), []);
+            sim.state().stuck.remove(&left_behind);
+        }
     }
 
     #[test]

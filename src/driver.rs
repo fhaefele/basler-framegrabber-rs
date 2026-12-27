@@ -131,6 +131,9 @@ pub enum Symbol {
     TriggerState(TriggerState),
     AreaTriggerMode(AreaTriggerMode),
     LinkTriggerSource(LinkTriggerSource),
+    /// The default of the link trigger source: the rising edge of the generator that belongs
+    /// to the same channel, whichever that is.
+    OwnGenerator,
     LinkTrigger1Source(LinkTrigger1Source),
     StatisticsSource(StatisticsSource),
     OverflowEvents(OverflowEvents),
