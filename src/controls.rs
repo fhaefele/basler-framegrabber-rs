@@ -111,15 +111,15 @@ impl Board {
             let value = value.into();
             let ground = Symbol::FrontOutput(FrontOutput::Ground);
             let grounds = value.encode(&*self.driver) == Raw::Word(self.driver.code(ground));
-            let mut not_grounded = lock(&self.not_grounded);
-            // Until this write is over, a failed stop on another channel does not return.
+            let mut not_grounded = lock(&self.not_grounded[output]);
+            // A failed stop on another channel waits for a write that can raise an output.
             let _permit = match grounds {
                 true => None,
                 false => Some(self.driver.ownership().permit()?),
             };
-            not_grounded[output] = true;
+            *not_grounded = true;
             let applied = self.store(place, parameter, value)?;
-            not_grounded[output] = !grounds;
+            *not_grounded = !grounds;
             return Ok(applied);
         }
         let channel = self.channel(channel)?;
@@ -293,10 +293,10 @@ impl Board {
     /// Writes ground to every front output that may be at another level, and reads it
     /// back.
     pub(crate) fn ground_outputs(&self) -> Vec<Error> {
-        let mut not_grounded = lock(&self.not_grounded);
         let outputs = [parameter::FRONT_OUTPUT_0, parameter::FRONT_OUTPUT_1];
         let mut failures = vec![];
-        for (not_grounded, output) in not_grounded.iter_mut().zip(outputs) {
+        for (state, output) in self.not_grounded.iter().zip(outputs) {
+            let mut not_grounded = lock(state);
             if *not_grounded {
                 match self.store(Place::BOARD, output, FrontOutput::Ground) {
                     Ok(_) => *not_grounded = false,
@@ -974,17 +974,46 @@ mod tests {
         // Leaves time for the other thread between a write and its readback.
         sim.state().read_delay = Duration::from_micros(300);
         let start = Barrier::new(2);
-        std::thread::scope(|scope| {
-            for (channel, output) in [(2, FrontOutput::FrontInput1), (0, FrontOutput::Ground)] {
-                let (board, start) = (&board, &start);
-                scope.spawn(move || {
-                    start.wait();
-                    for _ in 0..20 {
-                        assert_eq!(board.write(channel, FRONT_OUTPUT_1, output), Ok(output));
-                    }
+        for register in [FRONT_OUTPUT_0, FRONT_OUTPUT_1] {
+            std::thread::scope(|scope| {
+                for (channel, output) in [(2, FrontOutput::FrontInput1), (0, FrontOutput::Ground)] {
+                    let (board, start) = (&board, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        for _ in 0..20 {
+                            assert_eq!(board.write(channel, register, output), Ok(output));
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn grounding_either_front_output_does_not_wait_for_the_other() {
+        let ground = FrontOutput::Ground;
+        for (slow, other) in [
+            (FRONT_OUTPUT_0, FRONT_OUTPUT_1),
+            (FRONT_OUTPUT_1, FRONT_OUTPUT_0),
+        ] {
+            for held in [Operation::WriteParameter, Operation::ReadParameter] {
+                let (sim, board) = board();
+                let board = Arc::new(board);
+                for output in [slow, other] {
+                    board.write(2, output, FrontOutput::FrontInput1).unwrap();
+                }
+                std::thread::scope(|scope| {
+                    let hold = sim.hold(held);
+                    let first = scope.spawn(|| board.write(2, slow, ground));
+                    hold.reached();
+                    let second =
+                        without_waiting(&board, move |board| board.write(2, other, ground));
+                    assert_eq!(second, Ok(ground));
+                    drop(hold);
+                    assert_eq!(first.join().unwrap(), Ok(ground));
                 });
             }
-        });
+        }
     }
 
     #[test]

@@ -70,7 +70,8 @@ macro_rules! handles {
         //   that DMA does not use.
         // - The text cache of a camera, whose pointers the next call may invalidate, is
         //   used and copied under the same lock.
-        // - The registers of the front outputs change only under `not_grounded`.
+        // - Each front output is a separate applet feature. Its register changes only
+        //   under its own lock in `not_grounded`, whichever channel is used.
         // - DMA and the state of its ring are used only under the channel's `stream` lock.
         // - The memory of a taken image is only read, by any thread. The driver writes to
         //   it only after it was returned, and `Board` neither starts DMA again nor frees

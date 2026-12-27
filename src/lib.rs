@@ -14,9 +14,10 @@
 //! those that were refused with an error.
 //!
 //! Except for [`Board::close`], all methods take `&self`, so threads can share a board.
-//! Camera settings and writes wait for each other per channel, and writes to a front
-//! output only for each other. Applet readings such as counters and front inputs never
-//! wait, and waiting for an image blocks no other call.
+//! Camera settings and writes wait for each other per channel. Writes to the same front
+//! output wait for each other across all channels. The two outputs have separate locks.
+//! Applet readings such as counters and front inputs never wait, and waiting for an image
+//! blocks no other call.
 //!
 //! # Processes
 //!

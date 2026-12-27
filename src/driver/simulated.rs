@@ -850,6 +850,9 @@ impl Driver for Simulated {
     }
 
     fn word(&self, _: &Grabber, channel: u32, parameter: Applet) -> Call<u32> {
+        if matches!(parameter, Applet::FrontOutput0 | Applet::FrontOutput1) {
+            self.pause(Operation::ReadParameter);
+        }
         let delay = self.state().read_delay;
         std::thread::sleep(delay);
         let name = format!("{parameter:?}");
