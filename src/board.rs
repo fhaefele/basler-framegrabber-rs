@@ -131,10 +131,10 @@ pub struct Board {
     touched: bool,
     /// The release was tried, whether it succeeded or not.
     released: bool,
-    /// Whether front output 0 and 1 may be at another level than ground. The board has one
-    /// register for each, which every channel reaches, so this lock is held while one is
-    /// written and read back. It is never held together with a lock of a channel.
-    pub(crate) not_grounded: Mutex<[bool; 2]>,
+    /// Whether each front output may be at another level than ground. All channels reach
+    /// the same two registers. Hold only the lock of the register being written through
+    /// readback, so the other output can still be grounded if a call stalls.
+    pub(crate) not_grounded: [Mutex<bool>; 2],
     /// By DMA channel, because a camera can listen to the generator of any channel. The
     /// trigger state of a channel is written, and read to see whether it runs, only under its
     /// lock. It can be taken while the locks of a channel are held, and no camera is called
@@ -195,7 +195,7 @@ impl Board {
             channels: vec![],
             touched: false,
             released: false,
-            not_grounded: Mutex::default(),
+            not_grounded: [const { Mutex::new(true) }; 2],
             generators: Default::default(),
             session: Mutex::default(),
             serial: String::new(),
@@ -206,10 +206,12 @@ impl Board {
             Ok(()) => Ok(board),
             Err(cause) => {
                 let error = cause.with_failures(board.release());
-                let outputs = match *lock(&board.not_grounded) {
-                    _ if !board.touched => OutputState::Untouched,
-                    [false, false] => OutputState::Grounded,
-                    _ => OutputState::Unknown,
+                let outputs = if !board.touched {
+                    OutputState::Untouched
+                } else if board.not_grounded.iter().any(|output| *lock(output)) {
+                    OutputState::Unknown
+                } else {
+                    OutputState::Grounded
                 };
                 Err(OpenFailure { error, outputs })
             }
@@ -254,7 +256,6 @@ impl Board {
         }
 
         self.touched = true;
-        *lock(&self.not_grounded) = [true; 2];
         self.grabber = Some(driver.open_grabber()?);
         // First, because both outputs now follow a generator. The release tries again what
         // fails here, and reports it.
