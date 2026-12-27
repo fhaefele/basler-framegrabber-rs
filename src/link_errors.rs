@@ -428,6 +428,14 @@ mod tests {
                 let steps = sim.take_all_steps();
                 let read = |step: &crate::driver::simulated::Step| step.detail == VALUE.name();
                 assert!(!steps.iter().any(read), "{steps:?}");
+                // The one that was held, and the old selection.
+                let write = |step: &&crate::driver::simulated::Step| {
+                    step.operation == Operation::WriteParameter
+                };
+                let writes = steps.iter().filter(write).map(|step| &*step.detail);
+                let expected = [COUNTERS[position], COUNTERS[0]]
+                    .map(|name| format!("{} {:?}", SELECTOR.name(), Raw::Text(name.into())));
+                assert_eq!(writes.collect::<Vec<_>>(), expected);
                 match (restored, &error) {
                     (true, Error::BoardUnusable { .. }) => {
                         assert_eq!(selected(&sim), Raw::Text(COUNTERS[0].into()));
