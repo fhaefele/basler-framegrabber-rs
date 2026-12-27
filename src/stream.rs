@@ -84,6 +84,20 @@ const SETTLING_TIME: Duration = Duration::from_millis(100);
 /// processor core and cannot tell a stop from its time limit.
 const POLL_INTERVAL: Duration = Duration::from_micros(250);
 
+/// The size in pixels and the pixel format of images from one camera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageLayout {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+}
+
+impl fmt::Display for ImageLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} x {} {}", self.width, self.height, self.format)
+    }
+}
+
 /// What the driver says about one delivered image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -262,7 +276,9 @@ impl Drop for StoppedGenerators<'_> {
 }
 
 impl Board {
-    /// Starts endless acquisition into `buffers` images of DMA memory.
+    /// Starts endless acquisition into `buffers` images of DMA memory. The camera's current
+    /// settings determine the image layout. Use [`Board::start_checked`] if the memory budget
+    /// or interpretation of the pixels depends on a particular layout.
     ///
     /// Triggers must be stopped, on this channel and on those whose generators the camera
     /// listens to: the one of [`LINK_TRIGGER_SOURCE`](parameter::LINK_TRIGGER_SOURCE) and, if it
@@ -273,6 +289,24 @@ impl Board {
     /// The start is refused if one of the two sources is a value that this crate does not name.
     /// The board's default for the first one is allowed. It is the channel's own generator.
     pub fn start(&self, channel: u32, buffers: u32) -> Result<()> {
+        self.start_acquisition(channel, buffers, None)
+    }
+
+    /// Like [`Board::start`], but requires the camera to report `expected` at this start.
+    ///
+    /// The check and the start hold the same channel lock. A different valid layout gives
+    /// [`Error::LayoutMismatch`] before the board configures, allocates or reuses DMA buffers,
+    /// even if the image has the expected byte length. Call [`Board::stop`] after any error.
+    pub fn start_checked(&self, channel: u32, buffers: u32, expected: ImageLayout) -> Result<()> {
+        self.start_acquisition(channel, buffers, Some(expected))
+    }
+
+    fn start_acquisition(
+        &self,
+        channel: u32,
+        buffers: u32,
+        expected: Option<ImageLayout>,
+    ) -> Result<()> {
         let channel = self.channel(channel)?;
         let dma = channel.camera.dma;
         let mut control = lock(&channel.control);
@@ -302,6 +336,20 @@ impl Board {
             height,
             buffers,
         })?;
+        let actual = ImageLayout {
+            width: layout.width,
+            height: layout.height,
+            format: layout.format,
+        };
+        if let Some(expected) = expected
+            && actual != expected
+        {
+            return Err(Error::LayoutMismatch {
+                channel: dma,
+                expected,
+                actual,
+            });
+        }
         self.configure_buffers(channel, &layout)?;
         self.disable_timeout(channel)?;
 
@@ -1571,6 +1619,82 @@ mod tests {
             })
         );
         assert_eq!(sim.take_steps(), []);
+    }
+
+    #[test]
+    fn a_checked_start_refuses_a_changed_image_size_before_configuring_dma() {
+        let (sim, board) = board();
+        let expected = ImageLayout {
+            width: 4,
+            height: 2,
+            format: PixelFormat::Mono8,
+        };
+        // Even a broken check must never allocate the large ring in this test.
+        sim.fail(Operation::AllocateBuffers, None, -1);
+        for (width, height) in [(8, 2), (4, 3), (16_384, 8_192)] {
+            sim.state().stuck.extend([
+                ((1, "Width".into()), Raw::Int(width.into())),
+                ((1, "Height".into()), Raw::Int(height.into())),
+            ]);
+            sim.take_steps();
+            assert_eq!(
+                board.start_checked(1, 8, expected),
+                Err(Error::LayoutMismatch {
+                    channel: 1,
+                    expected,
+                    actual: ImageLayout {
+                        width,
+                        height,
+                        ..expected
+                    },
+                })
+            );
+            assert_eq!(sim.take_steps(), []);
+            board.stop(1).unwrap();
+        }
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn a_checked_start_refuses_a_new_format_that_fits_the_same_buffers() {
+        let (sim, board) = board();
+        let expected = ImageLayout {
+            width: 4,
+            height: 2,
+            format: PixelFormat::Mono10,
+        };
+        board.write(1, PIXEL_FORMAT, expected.format).unwrap();
+        board.start_checked(1, BUFFERS, expected).unwrap();
+        board.stop(1).unwrap();
+
+        // Both formats occupy two bytes per pixel.
+        let key = (1, "PixelFormat".into());
+        sim.state()
+            .stuck
+            .insert(key.clone(), Raw::Text("Mono12".into()));
+        sim.take_steps();
+        assert_eq!(
+            board.start_checked(1, BUFFERS, expected),
+            Err(Error::LayoutMismatch {
+                channel: 1,
+                expected,
+                actual: ImageLayout {
+                    format: PixelFormat::Mono12,
+                    ..expected
+                },
+            })
+        );
+        assert_eq!(sim.take_steps(), []);
+        board.stop(1).unwrap();
+
+        sim.state().stuck.remove(&key);
+        board.start_checked(1, BUFFERS, expected).unwrap();
+        assert_eq!(memory_steps(&sim), ["start DMA 1"]);
+        sim.deliver(1, &[1; 16]);
+        assert_eq!(image(&board, 1).format(), expected.format);
+        board.close().unwrap();
+        sim.assert_released();
     }
 
     #[test]

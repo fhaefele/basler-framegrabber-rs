@@ -1,3 +1,4 @@
+use crate::ImageLayout;
 use crate::parameter::Tolerance;
 use std::fmt;
 
@@ -126,6 +127,12 @@ pub enum Error {
         width: i64,
         height: i64,
         buffers: u32,
+    },
+    /// The camera reported a different image layout at [start](crate::Board::start_checked).
+    LayoutMismatch {
+        channel: u32,
+        expected: ImageLayout,
+        actual: ImageLayout,
     },
     /// The destination does not have the size of one image.
     DestinationSize {
@@ -525,6 +532,14 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "DMA channel {channel}: cannot use {buffers} buffers of {width} x {height} pixels"
+            ),
+            Self::LayoutMismatch {
+                channel,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "DMA channel {channel}: expected {expected} at start, camera reports {actual}"
             ),
             Self::DestinationSize {
                 channel,
