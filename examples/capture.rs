@@ -77,12 +77,17 @@ pub struct Rig<'a> {
     taken: [Cell<u64>; 2],
     /// Of each channel, before the first image.
     start: [Readings; 2],
+    /// Of each channel.
+    latest: [Cell<Readings>; 2],
 }
 
 /// Counts at one moment. Only their differences mean something.
+#[derive(Clone, Copy)]
 struct Readings {
     pulses: u32,
     missing_acks: Count,
+    /// How often `missing_acks` was seen to fall until then, because it began anew.
+    falls: u32,
     missed_events: u64,
 }
 
@@ -91,6 +96,7 @@ impl Readings {
         Ok(Self {
             pulses: counted_pulses(pair)?,
             missing_acks: pair.board.counter(channel, Counter::TriggerAcksMissing)?,
+            falls: 0,
             missed_events: pair.board.missed_events(channel)?,
         })
     }
@@ -136,8 +142,10 @@ impl<'a> Rig<'a> {
             board.start(channel, pair.buffers)?;
         }
         let [first, second] = pair.channels;
+        let start = [Readings::of(&pair, first)?, Readings::of(&pair, second)?];
         Ok(Self {
-            start: [Readings::of(&pair, first)?, Readings::of(&pair, second)?],
+            start,
+            latest: start.map(Cell::new),
             pair,
             taken: Default::default(),
         })
@@ -174,12 +182,13 @@ impl<'a> Rig<'a> {
 
     /// Every pulse since the start must have given an image, or a lost one.
     fn account(&self, channel: u32) -> Outcome<()> {
-        let images = self.taken(channel).get();
-        println!(
-            "{}",
-            self.compare(channel, &self.start[self.index(channel)], images)?
-        );
+        println!("{}", self.since_start(channel)?);
         Ok(())
+    }
+
+    pub fn since_start(&self, channel: u32) -> Outcome<String> {
+        let start = &self.start[self.index(channel)];
+        self.compare(channel, start, self.taken(channel).get())
     }
 
     /// The same since another moment. `images` is the number of those taken since then.
@@ -196,19 +205,33 @@ impl<'a> Rig<'a> {
         Ok(line)
     }
 
+    fn readings(&self, channel: u32) -> Outcome<Readings> {
+        let latest = &self.latest[self.index(channel)];
+        let before = latest.get();
+        let mut now = Readings::of(self, channel)?;
+        let fell = match (before.missing_acks, now.missing_acks) {
+            (Count::Valid(before), Count::Valid(now)) => now < before,
+            (Count::Overflowed, Count::Valid(_)) => true,
+            _ => false,
+        };
+        now.falls = before.falls + u32::from(fell);
+        latest.set(now);
+        Ok(now)
+    }
+
     /// What else was counted, for the reader of an error. A missed event is a pulse that the
     /// camera did not answer, so without one the image was probably lost later. After a
     /// restart it can also stem from a pulse that came while the channel was stopped.
     /// Missing acknowledgements prove nothing, because the image can come all the same.
     /// Only the channel that sends the pulses has meaningful events.
     fn hints(&self, channel: u32, since: &Readings) -> Outcome<String> {
-        let now = Readings::of(self, channel)?;
+        let now = self.readings(channel)?;
         let acks = match (since.missing_acks, now.missing_acks) {
-            (Count::Valid(before), Count::Valid(now)) => now.checked_sub(before),
-            _ => None,
+            (Count::Valid(before), Count::Valid(after)) if since.falls == now.falls => {
+                (after - before).to_string()
+            }
+            _ => "unknown".into(),
         };
-        // A counter that fell began anew.
-        let acks = acks.map_or("unknown".into(), |acks| acks.to_string());
         let events = if channel == self.channels[0] {
             (now.missed_events - since.missed_events).to_string()
         } else {
@@ -611,7 +634,7 @@ impl<'a> Rig<'a> {
     /// image is an error, because nothing else shows it if it is the last one.
     fn start_and_look(&self, buffers: u32, pulses: u64) -> Outcome<(Instant, Vec<Vec<u16>>)> {
         let [first, _] = self.channels;
-        let before = Readings::of(self, first)?;
+        let before = self.readings(first)?;
         self.board.start(first, buffers)?;
         let started = Instant::now();
         if self.pulses_since(before.pulses)? != 0 {
@@ -659,7 +682,7 @@ impl<'a> Rig<'a> {
                 begin.elapsed()
             );
 
-            let before = Readings::of(self, first)?;
+            let before = self.readings(first)?;
             self.send_pulses(u64::from(buffers) + 3)?;
             self.end_pulses()?;
             let numbers: Vec<_> = self

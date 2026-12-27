@@ -5,7 +5,7 @@ use crate::board::Board;
 use crate::driver::Applet;
 use crate::driver::simulated::{Metadata, Simulated, camera};
 use crate::error::Error;
-use crate::parameter::{PixelFormat, Raw};
+use crate::parameter::{PixelFormat, Raw, TriggerState};
 use crate::{Counter, Operation};
 use std::time::Duration;
 
@@ -77,7 +77,7 @@ fn with_cameras(
         cameras[1].features.remove(counter);
     }
     let sim = Simulated::new(cameras);
-    // This counter begins anew during the first pulses.
+    // This counter begins anew before the first pulses, and later has its old value again.
     let missing_acks = (Applet::Counter(Counter::TriggerAcksMissing), 0);
     sim.state().fields.insert(missing_acks, 9);
     pulses.reverse();
@@ -85,7 +85,8 @@ fn with_cameras(
     // Of the first camera.
     let (mut position, mut late, mut ring, mut starts) = (0, 0, None, 0);
     sim.state().on_trigger = Some(Box::new(move |sim: &Simulated| {
-        sim.state().fields.insert(missing_acks, 1);
+        let missing = if sent == 0 { 1 } else { 9 };
+        sim.state().fields.insert(missing_acks, missing);
         if wrong == Wrong::StaysOn {
             sim.fail_parameter(Operation::WriteParameter, 1, "TriggerState", -2042);
         }
@@ -235,6 +236,21 @@ fn a_missing_image_is_reported_with_the_errors_of_the_links() {
     ] {
         assert!(error.contains(part), "{part}: {error}");
     }
+}
+
+#[test]
+fn a_counter_that_was_seen_to_fall_stays_unknown() {
+    let test = |rig: &Rig| {
+        let unknown = "missing acknowledgements unknown";
+        rig.capture(5)?;
+        assert!(rig.since_start(1)?.contains(unknown));
+        rig.generator(TriggerState::Active)?;
+        // Nobody has taken the images of these pulses.
+        let error = rig.since_start(1).unwrap_err().to_string();
+        assert!(error.contains(unknown), "{error}");
+        Ok(())
+    };
+    with_cameras(Wrong::Nothing, vec![], test).unwrap();
 }
 
 #[test]
