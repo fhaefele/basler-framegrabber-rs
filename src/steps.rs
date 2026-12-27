@@ -44,8 +44,9 @@ fn start_steps(before: Before, format: PixelFormat) -> Vec<(String, Vec<&'static
     let gray = if format == PixelFormat::Mono8 { "Gray8" } else { "Gray16" };
     let buffer_format = format!("write a parameter 1: BufferFormat BufferFormat({gray})");
     let link_format = format!("write a parameter 1: LinkFormat LinkFormat(LinkFormat({format:?}))");
-    let steps: [(bool, &str, &[&str]); 23] = [
+    let steps: [(bool, &str, &[&str]); 24] = [
         (true, "read a parameter 1: LinkTriggerSource", undo_camera),
+        (true, "read a parameter 1: LinkTrigger1Source", undo_camera),
         // Of its own channel and of the one that the camera listens to.
         (true, "read a parameter 1: TriggerState", undo_camera),
         (true, "read a parameter 0: TriggerState", undo_camera),

@@ -126,6 +126,7 @@ fn parameter_id(parameter: Applet) -> i32 {
         Applet::TriggerOutputFrequency => sdk::FG_TRIGGER_FRAMESPERSECOND,
         Applet::PulseGeneratorWidth => sdk::FG_TRIGGER_PULSEFORMGEN0_WIDTH,
         Applet::LinkTriggerSource => sdk::FG_TRIGGERCAMERA_SOURCE_CXP0,
+        Applet::LinkTrigger1Source => sdk::FG_TRIGGERCAMERA_SOURCE_CXP1,
         Applet::StatisticsSource => sdk::FG_TRIGGEROUT_STATS_SOURCE,
         Applet::OverflowEvents => sdk::FG_OVERFLOW_EVENT_SELECT,
         Applet::FrontOutput0 => sdk::FG_TRIGGEROUT_SELECT_FRONT_GPO_0,
@@ -145,6 +146,10 @@ fn parameter_id(parameter: Applet) -> i32 {
             Counter::FramesLost => sdk::FG_CXP_CAMERA_FRAME_LOST_COUNT,
             Counter::FramesCorrupt => sdk::FG_CXP_CAMERA_FRAME_CORRUPT_COUNT,
             Counter::TriggerAcksMissing => sdk::FG_CXP_TRIGGER_ACK_MISSING_COUNT,
+            Counter::TriggersSkipped => sdk::FG_CXP_OVERTRIGGER_REQUEST_PULSECOUNT,
+            Counter::ErrorsCorrected => sdk::FG_CXP_ERROR_CORRECTED,
+            Counter::ErrorsUncorrected => sdk::FG_CXP_ERROR_UNCORRECTED,
+            Counter::CrcErrors => sdk::FG_SYSTEMMONITOR_RX_PACKET_CRC_ERROR_COUNT,
         },
     };
     id as i32
@@ -246,6 +251,16 @@ impl Driver for Sdk {
             Symbol::AreaTriggerMode(AreaTriggerMode::Generator) => sdk::ATM_GENERATOR,
             Symbol::AreaTriggerMode(AreaTriggerMode::External) => sdk::ATM_EXTERNAL,
             Symbol::LinkTriggerSource(LinkTriggerSource(generator)) => generator_code(generator),
+            Symbol::OwnGenerator => sdk::PULSEGEN0,
+            Symbol::LinkTrigger1Source(LinkTrigger1Source::Ground) => sdk::GND,
+            Symbol::LinkTrigger1Source(LinkTrigger1Source::FallingEdge(generator)) => {
+                match generator {
+                    Generator::A => sdk::CAM_A_NOT_PULSEGEN0,
+                    Generator::B => sdk::CAM_B_NOT_PULSEGEN0,
+                    Generator::C => sdk::CAM_C_NOT_PULSEGEN0,
+                    Generator::D => sdk::CAM_D_NOT_PULSEGEN0,
+                }
+            }
             Symbol::StatisticsSource(StatisticsSource::PulseGenerator0) => sdk::PULSEGEN0,
             Symbol::OverflowEvents(OverflowEvents::IncompleteLost) => {
                 sdk::FG_OVERFLOW_EVENT_INCOMPLETE_LOST

@@ -2,7 +2,7 @@ use crate::driver::{
     self, BoardInfo, CameraControl, CameraHandle, CameraIndex, CameraText, Driver, Grabber,
 };
 use crate::error::{Error, OpenFailure, OutputState, Result};
-use crate::parameter::{self, TriggerState};
+use crate::parameter::{self, LINK_TRIGGER_1_SOURCE, LinkTrigger1Source, TriggerState};
 use crate::stream::Stream;
 use std::io::Write;
 use std::path::Path;
@@ -162,6 +162,9 @@ impl Board {
     /// measured either, and is probably high. [`OpenFailure::outputs`] tells what is known
     /// about the outputs after a failure.
     ///
+    /// Each camera gets no packet at the end of a pulse, see
+    /// [`LINK_TRIGGER_1_SOURCE`](crate::parameter::LINK_TRIGGER_1_SOURCE).
+    ///
     /// A process can open the board only once, also if opening fails, because a second
     /// opening crashed inside the vendor's library. To try again, start a new process.
     pub fn open(
@@ -280,6 +283,10 @@ impl Board {
                     stream: Mutex::default(),
                     counted_event: AtomicU64::new(0),
                 });
+                let channel = self.channels.last().expect("it was just added");
+                // Otherwise a camera on its own generator gets a second packet per pulse.
+                let source = LinkTrigger1Source::Ground;
+                self.store(channel, LINK_TRIGGER_1_SOURCE, source)?;
             }
         }
         Ok(())
@@ -504,7 +511,8 @@ mod tests {
     use crate::driver::simulated::{Simulated, SimulatedCamera, State, camera, fault, summary};
     use crate::driver::{Applet, Symbol};
     use crate::parameter::{
-        FRONT_INPUTS, FRONT_OUTPUT_1, FrontOutput, Raw, Reading, TRIGGER_STATE,
+        FRONT_INPUTS, FRONT_OUTPUT_1, FrontOutput, LINK_TRIGGER_1_SOURCE, LinkTrigger1Source, Raw,
+        Reading, TRIGGER_STATE,
     };
     use crate::{Fault, Library, Operation, Value};
 
@@ -772,6 +780,38 @@ mod tests {
         let state = sim.state();
         let outputs = [Applet::FrontOutput0, Applet::FrontOutput1];
         outputs.map(|output| state.words[&(0, output)]) == [ground; 2]
+    }
+
+    #[test]
+    fn no_camera_gets_a_packet_at_the_end_of_a_pulse() {
+        let sim = Simulated::new(pair());
+        let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+        let cameras: Vec<_> = board.cameras().map(|camera| camera.dma).collect();
+        assert_eq!(cameras.len(), 2);
+        for dma in cameras {
+            let ground = Ok(Reading::Known(LinkTrigger1Source::Ground));
+            assert_eq!(board.read(dma, LINK_TRIGGER_1_SOURCE), ground);
+        }
+        board.close().unwrap();
+        sim.assert_released();
+
+        // A camera that may still get both packets is not used.
+        let sim = Simulated::new(pair());
+        let stuck = (1, "LinkTrigger1Source".to_owned());
+        sim.state().stuck.insert(stuck, Raw::Word(6));
+        let error = open_error(&sim, &[]);
+        assert!(
+            matches!(
+                error,
+                Error::Readback {
+                    channel: 1,
+                    parameter: "CxpLinkTrigger1Source",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        sim.assert_released();
     }
 
     #[test]

@@ -147,11 +147,14 @@ fn configure(board: &Board, channel: u32, generator: u32, setup: &Setup) -> Outc
     board.write(channel, WIDTH, setup.width)?;
     board.write(channel, HEIGHT, setup.height)?;
     board.write(channel, PIXEL_FORMAT, setup.format)?;
-    board.write(channel, EXPOSURE_TIME, setup.exposure)?;
     board.write(channel, TEST_PATTERN, "Off")?;
     board.write(channel, TRIGGER_SELECTOR, "FrameStart")?;
     board.write(channel, TRIGGER_SOURCE, "CxpTrigger0")?;
     board.write(channel, TRIGGER_MODE, "On")?;
+    // In other modes the exposure can end with the pulse, whose end is not sent. The vendor
+    // asks for the trigger mode first.
+    board.write(channel, EXPOSURE_MODE, "Timed")?;
+    board.write(channel, EXPOSURE_TIME, setup.exposure)?;
 
     let generator = Generator::of_channel(generator).ok_or("no generator")?;
     let source = LinkTriggerSource(generator);

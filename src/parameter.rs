@@ -146,6 +146,12 @@ pub const RESULTING_ACQUISITION_FRAME_RATE: Parameter<f64, ReadOnly> =
 pub const RESULTING_TRANSFER_FRAME_RATE: Parameter<f64, ReadOnly> =
     Parameter::new("BslResultingTransferFrameRate", CameraFloat);
 
+/// The speed and the number of the links in use, in the camera's own words, such as
+/// `CXP12_X1`. The vendor's pylon reference lists the names under
+/// `CxpLinkConfigurationStatusEnum`. A link slower than expected limits the frame rate.
+pub const LINK_CONFIGURATION_STATUS: Parameter<String, ReadOnly> =
+    Parameter::new("CxpLinkConfigurationStatus", CameraEnumeration);
+
 /// Moves the offsets, so write it before them.
 pub const REVERSE_X: Parameter<bool> = Parameter::new("ReverseX", CameraBoolean);
 /// Moves the offsets, so write it before them.
@@ -158,9 +164,14 @@ pub const PIXEL_FORMAT: Parameter<PixelFormat> = Parameter::new("PixelFormat", C
 pub const TRIGGER_SELECTOR: Parameter<String> =
     Parameter::new("TriggerSelector", CameraEnumeration);
 pub const TRIGGER_MODE: Parameter<String> = Parameter::new("TriggerMode", CameraEnumeration);
+/// `CxpTrigger0` is the signal of [`LINK_TRIGGER_SOURCE`]. `CxpTrigger1` is that of
+/// [`LINK_TRIGGER_1_SOURCE`], which [`Board::open`](crate::Board::open) turns off. A camera that
+/// waits for it sends no image, and no error says why, until that setting is written.
 pub const TRIGGER_SOURCE: Parameter<String> = Parameter::new("TriggerSource", CameraEnumeration);
 pub const TRIGGER_ACTIVATION: Parameter<String> =
     Parameter::new("TriggerActivation", CameraEnumeration);
+/// With a mode in which the end of the pulse ends the exposure, the camera needs a packet that
+/// [`Board::open`](crate::Board::open) turns off. Write [`LINK_TRIGGER_1_SOURCE`] to get it.
 pub const EXPOSURE_MODE: Parameter<String> = Parameter::new("ExposureMode", CameraEnumeration);
 pub const EXPOSURE_AUTO: Parameter<String> = Parameter::new("ExposureAuto", CameraEnumeration);
 pub const GAIN_AUTO: Parameter<String> = Parameter::new("GainAuto", CameraEnumeration);
@@ -185,10 +196,28 @@ pub const PULSE_GENERATOR_WIDTH: Parameter<f64> = Parameter::new(
     AppletFloat(Applet::PulseGeneratorWidth),
 )
 .within(PULSE_WIDTH_STEP / 2. + 1e-6);
-/// The signal sent to the camera as CoaXPress trigger 0.
+/// The signal sent to the camera as CoaXPress trigger 0. After [`Board::open`](crate::Board::open)
+/// it is the generator of the camera's own channel. The board has a code of its own for this
+/// default, so it is read as [`Reading::Unlisted`] with the value 0.
 pub const LINK_TRIGGER_SOURCE: Parameter<LinkTriggerSource> = Parameter::new(
     "CxpLinkTrigger0Source",
     AppletWord(Applet::LinkTriggerSource),
+);
+/// The signal sent to the camera as CoaXPress trigger 1.
+///
+/// Trigger 0 marks the start of a pulse and trigger 1 its end, each with a packet of its
+/// own. By the vendor's manual a camera whose [`EXPOSURE_MODE`] is `Timed` needs only trigger
+/// 0, provided that its [`TRIGGER_SOURCE`] is `CxpTrigger0`. So
+/// [`Board::open`](crate::Board::open) sets this to [`LinkTrigger1Source::Ground`] for every
+/// camera. A camera whose exposure ends with the pulse needs the falling edge of the generator
+/// that sends trigger 0.
+///
+/// The vendor's default is the falling edge of the channel's own generator. A camera that
+/// listens to its own channel then gets two packets for each pulse, and one that listens to
+/// another channel only the first.
+pub const LINK_TRIGGER_1_SOURCE: Parameter<LinkTrigger1Source> = Parameter::new(
+    "CxpLinkTrigger1Source",
+    AppletWord(Applet::LinkTrigger1Source),
 );
 /// The signal counted by [`Counter::PulsesOut`](crate::Counter::PulsesOut).
 pub const TRIGGER_OUT_STATISTICS_SOURCE: Parameter<StatisticsSource> = Parameter::new(
@@ -236,6 +265,16 @@ pub(crate) mod buffer {
     pub const WIDTH: Parameter<u32> = Parameter::new("DmaWidth", AppletWord(Applet::BufferWidth));
     pub const HEIGHT: Parameter<u32> =
         Parameter::new("DmaHeight", AppletWord(Applet::BufferHeight));
+}
+
+/// The counters that a camera has for errors of the link. The selector tells which one the
+/// value belongs to.
+pub(crate) mod link_errors {
+    use super::*;
+    pub const SELECTOR: Parameter<String> =
+        Parameter::new("CxpErrorCounterSelector", CameraEnumeration);
+    pub const VALUE: Parameter<i64, ReadOnly> =
+        Parameter::new("CxpErrorCounterValue", CameraInteger);
 }
 
 /// A value as it crosses the SDK boundary.
@@ -620,6 +659,37 @@ symbolic!(LinkTriggerSource, Generator::ALL.map(Self));
 impl fmt::Display for LinkTriggerSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}RisingEdge", self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LinkTrigger1Source {
+    /// Sends nothing.
+    Ground,
+    /// The end of each pulse of a generator.
+    FallingEdge(Generator),
+}
+symbolic!(
+    LinkTrigger1Source,
+    [Self::Ground]
+        .into_iter()
+        .chain(Generator::ALL.map(Self::FallingEdge))
+);
+impl LinkTrigger1Source {
+    pub(crate) fn generator(self) -> Option<Generator> {
+        match self {
+            Self::Ground => None,
+            Self::FallingEdge(generator) => Some(generator),
+        }
+    }
+}
+impl fmt::Display for LinkTrigger1Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ground => f.write_str("GND"),
+            Self::FallingEdge(generator) => write!(f, "{generator}FallingEdge"),
+        }
     }
 }
 

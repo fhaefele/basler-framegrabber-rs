@@ -299,6 +299,7 @@ impl Simulated {
             let words = named.map(|(parameter, code)| ((channel, parameter), code));
             state.words.extend(words);
             state.words.insert((channel, Applet::LinkTriggerSource), 0);
+            state.words.insert((channel, Applet::LinkTrigger1Source), 6);
             state.reals.extend([
                 ((channel, Applet::TriggerOutputFrequency), 8.),
                 ((channel, Applet::PulseGeneratorWidth), 4.),
@@ -541,9 +542,16 @@ impl Simulated {
     fn feature(&self, camera: &CameraHandle, name: &str) -> Call<Raw> {
         let (state, position) = self.camera_call(Operation::ReadParameter, camera, name)?;
         let camera = &state.cameras[position];
-        let stuck = state.stuck.get(&(camera.channel, name.into()));
-        stuck
-            .or_else(|| camera.features.get(name))
+        let stuck = |name: &str| state.stuck.get(&(camera.channel, name.into()));
+        // This value depends on what is selected.
+        let selector = "CxpErrorCounterSelector";
+        let selected = stuck(selector).or_else(|| camera.features.get(selector));
+        let entry = match selected {
+            Some(Raw::Text(entry)) if name == "CxpErrorCounterValue" => format!("{name}[{entry}]"),
+            _ => name.into(),
+        };
+        stuck(name)
+            .or_else(|| camera.features.get(&entry))
             .cloned()
             .ok_or_else(|| camera_fault(Operation::ReadParameter, -1102))
     }
@@ -551,6 +559,14 @@ impl Simulated {
     fn set_feature(&self, camera: &CameraHandle, name: &str, value: Raw) -> Call<()> {
         let detail = format!("{name} {value:?}");
         let (mut state, position) = self.camera_call(Operation::WriteParameter, camera, detail)?;
+        // What the vendor's library answers to an unknown entry is not documented. This is its
+        // code for an exception of the GenICam layer.
+        if let ("CxpErrorCounterSelector", Raw::Text(entry)) = (name, &value)
+            && let counter = format!("CxpErrorCounterValue[{entry}]")
+            && !state.cameras[position].features.contains_key(&counter)
+        {
+            return Err(camera_fault(Operation::WriteParameter, -1999));
+        }
         match state.cameras[position].features.get_mut(name) {
             Some(feature) => {
                 *feature = value;
@@ -604,8 +620,10 @@ impl State {
 
     /// The value for a symbol, as the applet stores it.
     pub fn code(&mut self, symbol: Symbol) -> u32 {
-        if let Symbol::Flag(flag) = symbol {
-            return flag.into();
+        match symbol {
+            Symbol::Flag(flag) => return flag.into(),
+            Symbol::OwnGenerator => return 0,
+            _ => {}
         }
         let position = self.symbols.iter().position(|known| *known == symbol);
         let position = position.unwrap_or_else(|| {
@@ -775,6 +793,7 @@ impl Driver for Simulated {
     }
 
     fn integer(&self, camera: &CameraHandle, name: &str) -> Call<i64> {
+        self.pause(Operation::ReadParameter);
         number(self.feature(camera, name)?, |raw| match raw {
             Raw::Int(v) => Some(*v),
             _ => None,
@@ -812,12 +831,14 @@ impl Driver for Simulated {
         self.set_feature(camera, name, Raw::Bool(value))
     }
     fn enumeration(&self, camera: &CameraHandle, name: &str) -> Call<String> {
+        self.pause(Operation::ReadParameter);
         match self.feature(camera, name)? {
             Raw::Text(v) => Ok(v),
             _ => Err(camera_fault(Operation::ReadParameter, -1990)),
         }
     }
     fn set_enumeration(&self, camera: &CameraHandle, name: &str, value: &str) -> Call<()> {
+        self.pause(Operation::WriteParameter);
         self.set_feature(camera, name, Raw::Text(value.into()))
     }
     fn camera_xml(&self, camera: &CameraHandle, buffer: Option<&mut [u8]>) -> Call<usize> {

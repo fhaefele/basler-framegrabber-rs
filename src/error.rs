@@ -161,6 +161,13 @@ pub enum Error {
     MissedEventsUnavailable {
         channel: u32,
     },
+    /// The counter `name` of a camera could not be read, see
+    /// [`Board::link_errors`](crate::Board::link_errors).
+    LinkErrorCount {
+        channel: u32,
+        name: &'static str,
+        cause: Box<Error>,
+    },
     /// Stopping or releasing failed in these places. `cause` is the error that made
     /// the cleanup necessary, if there was one.
     Cleanup {
@@ -513,6 +520,14 @@ impl fmt::Display for Error {
             Self::MissedEventsUnavailable { channel } => write!(
                 f,
                 "DMA channel {channel}: events for missing camera responses are unavailable"
+            ),
+            Self::LinkErrorCount {
+                channel,
+                name,
+                cause,
+            } => write!(
+                f,
+                "DMA channel {channel}: link error counter {name}: {cause}"
             ),
             Self::Cleanup { cause, failures } => {
                 if let Some(cause) = cause {

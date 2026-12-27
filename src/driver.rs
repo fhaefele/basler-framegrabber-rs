@@ -13,8 +13,8 @@
 use crate::Counter;
 use crate::error::{Error, Fault};
 use crate::parameter::{
-    AreaTriggerMode, BitAlignment, BufferFormat, FrontOutput, LinkFormat, LinkTriggerSource,
-    OverflowEvents, StatisticsSource, TriggerState,
+    AreaTriggerMode, BitAlignment, BufferFormat, FrontOutput, LinkFormat, LinkTrigger1Source,
+    LinkTriggerSource, OverflowEvents, StatisticsSource, TriggerState,
 };
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -109,6 +109,7 @@ pub enum Applet {
     TriggerOutputFrequency,
     PulseGeneratorWidth,
     LinkTriggerSource,
+    LinkTrigger1Source,
     StatisticsSource,
     OverflowEvents,
     FrontOutput0,
@@ -130,6 +131,10 @@ pub enum Symbol {
     TriggerState(TriggerState),
     AreaTriggerMode(AreaTriggerMode),
     LinkTriggerSource(LinkTriggerSource),
+    /// The default of the link trigger source: the rising edge of the generator that belongs
+    /// to the same channel, whichever that is.
+    OwnGenerator,
+    LinkTrigger1Source(LinkTrigger1Source),
     StatisticsSource(StatisticsSource),
     OverflowEvents(OverflowEvents),
     FrontOutput(FrontOutput),

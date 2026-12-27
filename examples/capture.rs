@@ -15,13 +15,15 @@
 //! The program can be killed at any time if another process keeps the device open, see
 //! the documentation of the crate. The generator then runs until the board is opened
 //! again, with both outputs at ground.
+#[path = "shared/link_errors.rs"]
+pub mod link_errors;
 pub mod shared;
 
 use basler_framegrabber::parameter::*;
-use basler_framegrabber::{Board, Count, Counter, Error, Frame, Image, Wait};
+use basler_framegrabber::{Board, Count, Counter, Error, Frame, Image, LinkErrors, Wait};
+use link_errors::link_error_rise;
 use shared::{Outcome, Pair, Pixels, Setup, moving_pattern, test_board};
 use std::cell::Cell;
-use std::hint::black_box;
 use std::ops::Deref;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{Scope, scope, sleep};
@@ -75,12 +77,17 @@ pub struct Rig<'a> {
     taken: [Cell<u64>; 2],
     /// Of each channel, before the first image.
     start: [Readings; 2],
+    /// Of each channel.
+    latest: [Cell<Readings>; 2],
 }
 
 /// Counts at one moment. Only their differences mean something.
+#[derive(Clone, Copy)]
 struct Readings {
     pulses: u32,
     missing_acks: Count,
+    /// How often `missing_acks` was seen to fall until then, because it began anew.
+    falls: u32,
     missed_events: u64,
 }
 
@@ -89,6 +96,7 @@ impl Readings {
         Ok(Self {
             pulses: counted_pulses(pair)?,
             missing_acks: pair.board.counter(channel, Counter::TriggerAcksMissing)?,
+            falls: 0,
             missed_events: pair.board.missed_events(channel)?,
         })
     }
@@ -134,8 +142,10 @@ impl<'a> Rig<'a> {
             board.start(channel, pair.buffers)?;
         }
         let [first, second] = pair.channels;
+        let start = [Readings::of(&pair, first)?, Readings::of(&pair, second)?];
         Ok(Self {
-            start: [Readings::of(&pair, first)?, Readings::of(&pair, second)?],
+            start,
+            latest: start.map(Cell::new),
             pair,
             taken: Default::default(),
         })
@@ -172,12 +182,13 @@ impl<'a> Rig<'a> {
 
     /// Every pulse since the start must have given an image, or a lost one.
     fn account(&self, channel: u32) -> Outcome<()> {
-        let images = self.taken(channel).get();
-        println!(
-            "{}",
-            self.compare(channel, &self.start[self.index(channel)], images)?
-        );
+        println!("{}", self.since_start(channel)?);
         Ok(())
+    }
+
+    pub fn since_start(&self, channel: u32) -> Outcome<String> {
+        let start = &self.start[self.index(channel)];
+        self.compare(channel, start, self.taken(channel).get())
     }
 
     /// The same since another moment. `images` is the number of those taken since then.
@@ -194,15 +205,31 @@ impl<'a> Rig<'a> {
         Ok(line)
     }
 
+    fn readings(&self, channel: u32) -> Outcome<Readings> {
+        let latest = &self.latest[self.index(channel)];
+        let before = latest.get();
+        let mut now = Readings::of(self, channel)?;
+        let fell = match (before.missing_acks, now.missing_acks) {
+            (Count::Valid(before), Count::Valid(now)) => now < before,
+            (Count::Overflowed, Count::Valid(_)) => true,
+            _ => false,
+        };
+        now.falls = before.falls + u32::from(fell);
+        latest.set(now);
+        Ok(now)
+    }
+
     /// What else was counted, for the reader of an error. A missed event is a pulse that the
     /// camera did not answer, so without one the image was probably lost later. After a
     /// restart it can also stem from a pulse that came while the channel was stopped.
-    /// Missing acknowledgements prove nothing, because they also rise when no image is missing.
+    /// Missing acknowledgements prove nothing, because the image can come all the same.
     /// Only the channel that sends the pulses has meaningful events.
     fn hints(&self, channel: u32, since: &Readings) -> Outcome<String> {
-        let now = Readings::of(self, channel)?;
+        let now = self.readings(channel)?;
         let acks = match (since.missing_acks, now.missing_acks) {
-            (Count::Valid(before), Count::Valid(now)) => now.saturating_sub(before).to_string(),
+            (Count::Valid(before), Count::Valid(after)) if since.falls == now.falls => {
+                (after - before).to_string()
+            }
             _ => "unknown".into(),
         };
         let events = if channel == self.channels[0] {
@@ -250,6 +277,11 @@ impl<'a> Rig<'a> {
         Ok(())
     }
 
+    /// What the cameras counted themselves. Only while no pulses are sent.
+    fn link_errors(&self) -> [Result<LinkErrors, Error>; 2] {
+        self.channels.map(|channel| self.board.link_errors(channel))
+    }
+
     /// Holds one image of each camera at a time and copies both at once.
     pub fn capture(&self, images: u64) -> Outcome<()> {
         let [first, second] = self.channels;
@@ -258,10 +290,11 @@ impl<'a> Rig<'a> {
             Times::new(second, self.board.frequency(second)?),
         ];
         let mut steps = vec![];
+        let link_errors = self.link_errors();
         let begin = Instant::now();
         let mut waiting = Duration::ZERO;
         // The threads last for all images. They end when their `Copier` is dropped.
-        scope(|scope| -> Outcome<()> {
+        let captured = scope(|scope| -> Outcome<()> {
             let copiers = [Copier::start(scope), Copier::start(scope)];
             self.generator(TriggerState::Active)?;
             for number in 1..=images {
@@ -304,10 +337,31 @@ impl<'a> Rig<'a> {
                 }
             }
             Ok(())
-        })?;
+        });
         let elapsed = begin.elapsed();
-        self.end_pulses()?;
+        let ended = self.end_pulses();
+        // Not while the generator may still run.
+        let after = match ended.is_ok() {
+            true => self.link_errors().map(Some),
+            false => [None, None],
+        };
+        let link_errors: Vec<_> = self
+            .channels
+            .into_iter()
+            .zip(link_errors)
+            .zip(after)
+            .map(|((channel, before), after)| link_error_rise(channel, before, after))
+            .collect();
+        let failures = [captured.err(), ended.err()].into_iter().flatten();
+        let failures: Vec<_> = failures.map(|error| error.to_string()).collect();
+        if !failures.is_empty() {
+            // A bad link is a likely reason for a missing image.
+            return Err([failures, link_errors].concat().join(". ").into());
+        }
         println!("captured {images} images of each camera");
+        for line in link_errors {
+            println!("measurement: {line}");
+        }
         println!("measurement: processor time for waiting {waiting:?} in {elapsed:?}");
         for times in &times {
             times.report();
@@ -580,7 +634,7 @@ impl<'a> Rig<'a> {
     /// image is an error, because nothing else shows it if it is the last one.
     fn start_and_look(&self, buffers: u32, pulses: u64) -> Outcome<(Instant, Vec<Vec<u16>>)> {
         let [first, _] = self.channels;
-        let before = Readings::of(self, first)?;
+        let before = self.readings(first)?;
         self.board.start(first, buffers)?;
         let started = Instant::now();
         if self.pulses_since(before.pulses)? != 0 {
@@ -628,7 +682,7 @@ impl<'a> Rig<'a> {
                 begin.elapsed()
             );
 
-            let before = Readings::of(self, first)?;
+            let before = self.readings(first)?;
             self.send_pulses(u64::from(buffers) + 3)?;
             self.end_pulses()?;
             let numbers: Vec<_> = self
@@ -647,10 +701,17 @@ impl<'a> Rig<'a> {
     }
 }
 
+struct Copied<'a> {
+    image: Image<'a>,
+    took: Duration,
+    /// Whether the copy has the pixels of the image.
+    complete: bool,
+}
+
 /// A thread that copies images. Starting one for each image could delay the images after it.
 struct Copier<'a> {
     images: Sender<Image<'a>>,
-    copied: Receiver<Result<(Image<'a>, Duration), Error>>,
+    copied: Receiver<Result<Copied<'a>, Error>>,
 }
 
 impl<'a> Copier<'a> {
@@ -667,9 +728,17 @@ impl<'a> Copier<'a> {
                 let begin = Instant::now();
                 let result = image.copy_to(&mut pixels);
                 let took = begin.elapsed();
-                // Nothing reads the copy, but it must be made.
-                black_box(&pixels);
-                if sender.send(result.map(|()| (image, took))).is_err() {
+                let copied = result.map(|()| Copied {
+                    complete: outer_rows_match(
+                        image.format(),
+                        image.width() as usize,
+                        image.raw(),
+                        &pixels,
+                    ),
+                    image,
+                    took,
+                });
+                if sender.send(copied).is_err() {
                     break;
                 }
             }
@@ -682,9 +751,35 @@ impl<'a> Copier<'a> {
     }
 
     /// Waits for the copy of the image and returns it, with the time that copying took.
-    fn finish(&self) -> Result<(Image<'a>, Duration), Error> {
-        self.copied.recv().expect("the thread runs")
+    fn finish(&self) -> Outcome<(Image<'a>, Duration)> {
+        let copied = self.copied.recv().expect("the thread runs")?;
+        if !copied.complete {
+            return Err(format!("the copy has other pixels than {:?}", copied.image).into());
+        }
+        Ok((copied.image, copied.took))
     }
+}
+
+/// Whether the first and the last row of `copy` have the pixels that the board wrote as `raw`.
+/// Comparing all rows would take about as long as copying.
+pub fn outer_rows_match(format: PixelFormat, width: usize, raw: &[u8], copy: &[u8]) -> bool {
+    let row = width * format.bytes();
+    [0, raw.len() - row].into_iter().all(|start| {
+        let row = start..start + row;
+        same_pixels(format, &raw[row.clone()], &copy[row])
+    })
+}
+
+fn same_pixels(format: PixelFormat, raw: &[u8], copy: &[u8]) -> bool {
+    let bits = match format {
+        PixelFormat::Mono8 => return raw == copy,
+        PixelFormat::Mono10 => 10,
+        PixelFormat::Mono12 => 12,
+    };
+    let raw = raw.as_chunks::<2>().0.iter();
+    let copy = copy.as_chunks::<2>().0.iter();
+    raw.map(|word| u16::from_le_bytes(*word) >> (16 - bits))
+        .eq(copy.map(|pixel| u16::from_ne_bytes(*pixel)))
 }
 
 fn last(times: &[Duration]) -> String {

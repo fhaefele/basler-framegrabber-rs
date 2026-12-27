@@ -264,9 +264,14 @@ impl Drop for StoppedGenerators<'_> {
 impl Board {
     /// Starts endless acquisition into `buffers` images of DMA memory.
     ///
-    /// Triggers must be stopped, on this channel and on the one whose generator the
-    /// camera listens to. During the call this library does not start them. After an error
-    /// call [`Board::stop`], which undoes a partial start.
+    /// Triggers must be stopped, on this channel and on those whose generators the camera
+    /// listens to: the one of [`LINK_TRIGGER_SOURCE`](parameter::LINK_TRIGGER_SOURCE) and, if it
+    /// is not at ground, the one of [`LINK_TRIGGER_1_SOURCE`](parameter::LINK_TRIGGER_1_SOURCE).
+    /// During the call this library does not start them. After an error call [`Board::stop`],
+    /// which undoes a partial start.
+    ///
+    /// The start is refused if one of the two sources is a value that this crate does not name.
+    /// The board's default for the first one is allowed. It is the channel's own generator.
     pub fn start(&self, channel: u32, buffers: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let dma = channel.camera.dma;
@@ -347,12 +352,29 @@ impl Board {
         lock(&channel.stream).as_ref().is_some_and(Stream::may_run)
     }
 
-    /// Checks the channel's own generator and the one that its camera listens to, and lets
-    /// neither start until the result is dropped. They can still be stopped meanwhile.
+    /// Checks the channel's own generator and those that its camera listens to, and lets
+    /// none start until the result is dropped. They can still be stopped meanwhile.
     fn keep_triggers_stopped(&self, channel: &Channel) -> Result<StoppedGenerators<'_>> {
         let dma = channel.camera.dma;
-        let source = self.load(channel, parameter::LINK_TRIGGER_SOURCE)?;
-        let feeding = source.known().map(|source| source.0.channel());
+        // An unknown source could be a generator that runs.
+        let unknown = |parameter, value| Error::UnexpectedValue {
+            channel: dma,
+            parameter,
+            value,
+        };
+        let own = Value::Int(self.driver.code(Symbol::OwnGenerator).into());
+        let parameter = parameter::LINK_TRIGGER_SOURCE;
+        let start = match self.load(channel, parameter)? {
+            Reading::Known(source) => Some(source.0),
+            Reading::Unlisted(value) if value == own => None,
+            Reading::Unlisted(value) => return Err(unknown(parameter.name(), value)),
+        };
+        let parameter = parameter::LINK_TRIGGER_1_SOURCE;
+        let end = match self.load(channel, parameter)? {
+            Reading::Known(source) => source.generator(),
+            Reading::Unlisted(value) => return Err(unknown(parameter.name(), value)),
+        };
+        let feeding = [start, end].into_iter().flatten();
         let stopped = self
             .driver
             .code(Symbol::TriggerState(TriggerState::SyncStop));
@@ -360,7 +382,10 @@ impl Board {
             board: self,
             channels: vec![],
         };
-        for generator in [Some(dma), feeding].into_iter().flatten() {
+        for generator in [dma]
+            .into_iter()
+            .chain(feeding.map(|generator| generator.channel()))
+        {
             let mut locked = lock(self.generator(generator));
             let state = self
                 .driver
@@ -469,7 +494,14 @@ impl Board {
     ///
     /// All this goes for every later call as well, whichever channel it stops and whether that
     /// succeeds, because each returns [`Error::BoardUnusable`], unless images of its channel
-    /// are held. Then it returns [`Error::ImagesBorrowed`] at once.
+    /// are held. Then it returns [`Error::ImagesBorrowed`] without waiting for the other
+    /// channels.
+    ///
+    /// Every call of this function first waits until no other thread is in the middle of
+    /// starting or stopping the same channel, using its camera or writing one of its settings,
+    /// other than [`TRIGGER_STATE`](crate::parameter::TRIGGER_STATE), or in
+    /// [`Board::enable_missed_events`] for it. It does not wait for the end of
+    /// [`Board::wait_image`].
     pub fn stop(&self, channel: u32) -> Result<()> {
         let channel = self.channel(channel)?;
         let mut control = lock(&channel.control);
@@ -804,7 +836,8 @@ mod tests {
     use crate::driver::simulated::{Metadata, Simulated, camera, fault, summary};
     use crate::parameter::{
         FRONT_INPUTS, FRONT_OUTPUT_0, FRONT_OUTPUT_1, FrontOutput, GAIN, Generator, HEIGHT,
-        LINK_TRIGGER_SOURCE, LinkTriggerSource, PIXEL_FORMAT, Raw, TRIGGER_STATE,
+        LINK_TRIGGER_1_SOURCE, LINK_TRIGGER_SOURCE, LinkTrigger1Source, LinkTriggerSource,
+        PIXEL_FORMAT, Raw, TRIGGER_STATE,
     };
     use crate::{Counter, Library, Operation};
     use std::sync::Arc;
@@ -1443,7 +1476,61 @@ mod tests {
         board
             .write(1, LINK_TRIGGER_SOURCE, from(Generator::B))
             .unwrap();
+        let end = LinkTrigger1Source::FallingEdge(Generator::D);
+        board.write(1, LINK_TRIGGER_1_SOURCE, end).unwrap();
+        assert_eq!(board.start(1, BUFFERS), running(3));
+        let end = LinkTrigger1Source::Ground;
+        board.write(1, LINK_TRIGGER_1_SOURCE, end).unwrap();
         board.start(1, BUFFERS).unwrap();
+    }
+
+    #[test]
+    fn a_channel_starts_with_the_default_source_unless_its_own_generator_runs() {
+        let channels = [0, 1, 2, 3];
+        let cameras = channels.map(|channel| camera(&format!("cam-{channel}"), channel, channel));
+        let sim = Simulated::new(cameras.into());
+        let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+        for channel in channels {
+            let source = board.read(channel, LINK_TRIGGER_SOURCE);
+            assert_eq!(source, Ok(Reading::Unlisted(Value::Int(0))));
+            board
+                .write(channel, TRIGGER_STATE, TriggerState::Active)
+                .unwrap();
+            let generator = channel;
+            let running = Err(Error::TriggersRunning { channel, generator });
+            assert_eq!(board.start(channel, BUFFERS), running);
+            board
+                .write(channel, TRIGGER_STATE, TriggerState::SyncStop)
+                .unwrap();
+            board.start(channel, BUFFERS).unwrap();
+        }
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn an_unknown_source_of_a_packet_is_refused_before_a_start() {
+        let (sim, board) = board();
+        // It could be a generator that runs.
+        board.write(1, TRIGGER_STATE, TriggerState::Active).unwrap();
+        for (register, parameter) in [
+            ("LinkTriggerSource", "CxpLinkTrigger0Source"),
+            ("LinkTrigger1Source", "CxpLinkTrigger1Source"),
+        ] {
+            let left_behind = (0, register.to_owned());
+            sim.state().stuck.insert(left_behind.clone(), Raw::Word(55));
+            sim.take_steps();
+            assert_eq!(
+                board.start(0, BUFFERS),
+                Err(Error::UnexpectedValue {
+                    channel: 0,
+                    parameter,
+                    value: Value::Int(55),
+                })
+            );
+            assert_eq!(sim.take_steps(), []);
+            sim.state().stuck.remove(&left_behind);
+        }
     }
 
     #[test]

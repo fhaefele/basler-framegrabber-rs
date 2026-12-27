@@ -1,25 +1,29 @@
 //! Runs parts of the hardware tests against a simulated board, to see that they notice what
 //! they are for.
 
-use crate::Counter;
 use crate::board::Board;
 use crate::driver::Applet;
 use crate::driver::simulated::{Metadata, Simulated, camera};
-use crate::parameter::{PixelFormat, Raw};
+use crate::error::Error;
+use crate::parameter::{PixelFormat, Raw, TriggerState};
+use crate::{Counter, Operation};
 use std::time::Duration;
 
 #[allow(dead_code)]
 #[path = "../examples/capture.rs"]
 mod capture;
 
+use capture::link_errors::link_error_rise;
 use capture::shared::{Outcome, Setup};
-use capture::{Rig, Times, even_move, longest};
+use capture::{Rig, Times, even_move, longest, outer_rows_match};
 
 const WIDTH: usize = 64;
 const HEIGHT: usize = 4;
 const RATE: f64 = 100.;
 /// The simulated clock has 1e9 ticks per second.
 const TICKS_PER_PULSE: u64 = 10_000_000;
+
+const LINK_ERRORS: &str = "CxpErrorCounterValue[DuplicatedCharactersUncorrected]";
 
 /// What goes wrong at one moment.
 #[derive(Clone, Copy, PartialEq)]
@@ -32,6 +36,10 @@ enum Wrong {
     Late,
     /// From the third start on, the gradient moves twice as far with each image.
     Faster,
+    /// The second camera does not have one of the counters for errors of the link.
+    Counter,
+    /// The same, and the generator cannot be stopped.
+    StaysOn,
 }
 
 /// Runs a test with two cameras that send a moving gradient. Each start of the generator
@@ -52,20 +60,43 @@ fn with_cameras(
                 ("TriggerSelector", text()),
                 ("TriggerSource", text()),
                 ("TestPattern", text()),
+                ("ExposureMode", Raw::Text("TriggerWidth".into())),
+                (
+                    "CxpErrorCounterSelector",
+                    Raw::Text("ConnectionLockLoss".into()),
+                ),
+                ("CxpErrorCounterValue[ConnectionLockLoss]", Raw::Int(0)),
+                ("CxpErrorCounterValue[ControlPacketCrc]", Raw::Int(0)),
+                (LINK_ERRORS, Raw::Int(7)),
             ]
             .map(|(name, value)| (name.into(), value)),
         );
     }
+    if matches!(wrong, Wrong::Counter | Wrong::StaysOn) {
+        let counter = "CxpErrorCounterValue[ControlPacketCrc]";
+        cameras[1].features.remove(counter);
+    }
     let sim = Simulated::new(cameras);
+    // This counter begins anew before the first pulses, and later has its old value again.
+    let missing_acks = (Applet::Counter(Counter::TriggerAcksMissing), 0);
+    sim.state().fields.insert(missing_acks, 9);
     pulses.reverse();
     let mut sent = 0;
     // Of the first camera.
     let (mut position, mut late, mut ring, mut starts) = (0, 0, None, 0);
     sim.state().on_trigger = Some(Box::new(move |sim: &Simulated| {
+        let missing = if sent == 0 { 1 } else { 9 };
+        sim.state().fields.insert(missing_acks, missing);
+        if wrong == Wrong::StaysOn {
+            sim.fail_parameter(Operation::WriteParameter, 1, "TriggerState", -2042);
+        }
         for _ in 0..pulses.pop().unwrap_or(5) {
             sent += 1;
             let count = (1, Applet::Counter(Counter::PulsesOut));
             *sim.state().words.entry(count).or_default() += 1;
+            // Only the link of the first camera is bad.
+            let errors = (LINK_ERRORS.into(), Raw::Int(7 + i64::from(sent)));
+            sim.state().cameras[0].features.extend([errors]);
             if sim.ring(0).is_some() {
                 deliver(sim, 0, sent, sent);
             }
@@ -95,8 +126,17 @@ fn with_cameras(
         rate: RATE,
     };
     let result = Rig::start(&board, &setup).and_then(|rig| test(&rig));
+    sim.heal();
     board.close().unwrap();
     sim.assert_released();
+    let mut sending = false;
+    for step in sim.take_steps() {
+        if step.detail.starts_with("TriggerState ") {
+            sending = step.detail.contains("Active");
+        }
+        let selects = step.detail.starts_with("CxpErrorCounterSelector ");
+        assert!(!(sending && selects), "link errors read between pulses");
+    }
     result
 }
 
@@ -136,6 +176,36 @@ fn images_are_copied_and_accounted_for() {
         error.contains("DMA 1: 7 images and 0 lost for 8 pulses"),
         "{error}"
     );
+    assert!(
+        error.contains("missing acknowledgements unknown"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_copy_with_other_pixels_is_noticed() {
+    use PixelFormat::{Mono8, Mono10, Mono12};
+    let same = |format, raw: u16, copy: u16| {
+        // The second pixel is 0 in both.
+        let raw = [raw.to_le_bytes(), [0; 2]].concat();
+        let copy = [copy.to_ne_bytes(), [0; 2]].concat();
+        outer_rows_match(format, 2, &raw, &copy)
+    };
+    // Three rows of two pixels.
+    let image = [1, 2, 3, 4, 5, 6];
+    assert!(outer_rows_match(Mono8, 2, &image, &image));
+    for wrong in [0, 1, 4, 5] {
+        let mut copy = image;
+        copy[wrong] = 0;
+        assert!(!outer_rows_match(Mono8, 2, &image, &copy), "pixel {wrong}");
+    }
+    // The largest value but one of each format.
+    for (format, raw, copy) in [(Mono10, 0xff80, 0x3fe), (Mono12, 0xffe0, 0xffe)] {
+        assert!(same(format, raw, copy), "{format}");
+        for wrong in [0, copy + 1, raw] {
+            assert!(!same(format, raw, wrong), "{format} {wrong}");
+        }
+    }
 }
 
 #[test]
@@ -150,6 +220,89 @@ fn a_lost_image_is_reported_with_the_times_of_both_channels() {
         "DMA 1: taken later",
         "The last copy step took the receiving thread none",
         "The buffers last for 100.000 ms",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+}
+
+#[test]
+fn a_missing_image_is_reported_with_the_errors_of_the_links() {
+    let error = with_cameras(Wrong::Skips, vec![], |rig| rig.capture(5));
+    let error = error.unwrap_err().to_string();
+    for part in [
+        "DMA 1: no image but TimedOut",
+        "DMA 1: errors of the link that the camera counted meanwhile: ConnectionLockLoss 0, ControlPacketCrc 0, DuplicatedCharactersUncorrected 5",
+        "DMA 0: errors of the link that the camera counted meanwhile: ConnectionLockLoss 0, ControlPacketCrc 0, DuplicatedCharactersUncorrected 0",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+}
+
+#[test]
+fn a_counter_that_was_seen_to_fall_stays_unknown() {
+    let test = |rig: &Rig| {
+        let unknown = "missing acknowledgements unknown";
+        rig.capture(5)?;
+        assert!(rig.since_start(1)?.contains(unknown));
+        rig.generator(TriggerState::Active)?;
+        // Nobody has taken the images of these pulses.
+        let error = rig.since_start(1).unwrap_err().to_string();
+        assert!(error.contains(unknown), "{error}");
+        Ok(())
+    };
+    with_cameras(Wrong::Nothing, vec![], test).unwrap();
+}
+
+#[test]
+fn every_failed_reading_of_link_errors_is_reported() {
+    let failed = Error::NotAcquiring { channel: 1 };
+    let test = |rig: &Rig| {
+        let partly = || rig.board.link_errors(0);
+        let counter = partly()?.counts()[1].count.clone().unwrap_err();
+        let first = |error: &Error| format!("; first reading: {error}");
+        let second = |error: &Error| format!("; second reading: {error}");
+        for (before, after, expected) in [
+            (
+                partly(),
+                Some(partly()),
+                first(&counter) + &second(&counter),
+            ),
+            (
+                partly(),
+                Some(Err(failed.clone())),
+                first(&counter) + &second(&failed),
+            ),
+            (
+                Err(failed.clone()),
+                Some(partly()),
+                first(&failed) + &second(&counter),
+            ),
+            (
+                Err(counter.clone()),
+                Some(Err(failed.clone())),
+                first(&counter) + &second(&failed),
+            ),
+            (partly(), None, first(&counter)),
+            (Err(failed.clone()), None, first(&failed)),
+        ] {
+            let line = link_error_rise(0, before, after);
+            assert!(line.ends_with(&expected), "{line}");
+            assert!(line.contains("unknown"), "{line}");
+        }
+        Ok(())
+    };
+    with_cameras(Wrong::Counter, vec![], test).unwrap();
+}
+
+#[test]
+fn a_generator_that_does_not_stop_hides_no_failed_reading() {
+    let error = with_cameras(Wrong::StaysOn, vec![1], |rig| rig.capture(2));
+    let error = error.unwrap_err().to_string();
+    for part in [
+        "DMA 1: no image but TimedOut",
+        "TriggerState rejected SyncStop",
+        "DMA 0: errors of the link that the camera counted meanwhile: unknown, because they were not read again; first reading: ",
+        "ControlPacketCrc",
     ] {
         assert!(error.contains(part), "{part}: {error}");
     }
