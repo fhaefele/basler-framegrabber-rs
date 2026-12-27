@@ -288,24 +288,26 @@ impl<'a> Rig<'a> {
     pub fn refused_link_errors(&self) -> Outcome<()> {
         self.send_pulses(1)?;
         let results = self.link_errors();
-        self.end_pulses()?;
-        let mut refusals = vec![];
+        let ended = self.end_pulses();
+        let (mut refusals, mut failures) = (vec![], vec![]);
         for (channel, result) in self.channels.into_iter().zip(results) {
             let expected = Error::TriggersRunning {
                 refused: Refused::LinkErrors,
                 channel,
                 generator: self.channels[0],
             };
-            let error = match result {
-                Err(error) if error == expected => error,
-                other => {
-                    return Err(format!(
-                        "DMA {channel}: reading link errors between pulses must be refused: {other:?}"
-                    )
-                    .into());
-                }
-            };
-            refusals.push(error.to_string());
+            match result {
+                Err(error) if error == expected => refusals.push(error.to_string()),
+                other => failures.push(format!(
+                    "DMA {channel}: reading link errors between pulses must be refused: {other:?}"
+                )),
+            }
+        }
+        failures.extend(ended.err().map(|error| error.to_string()));
+        if !failures.is_empty() {
+            return Err(failures.join(". ").into());
+        }
+        for channel in self.channels {
             self.drain(channel)?;
         }
         println!(

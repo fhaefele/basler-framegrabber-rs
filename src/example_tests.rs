@@ -44,6 +44,8 @@ enum Wrong {
     RunsBefore(u32),
     /// The same, but from that pulse on.
     RunsAfter(u32),
+    /// The same, and the generator of the first camera cannot be stopped.
+    StuckAfter(u32),
 }
 
 /// Runs a test with two cameras that send a moving gradient. Each start of the generator
@@ -91,12 +93,14 @@ fn with_cameras(
     sim.state().on_trigger = Some(Box::new(move |sim: &Simulated| {
         let missing = if sent == 0 { 1 } else { 9 };
         sim.state().fields.insert(missing_acks, missing);
+        if matches!(wrong, Wrong::StaysOn | Wrong::StuckAfter(_)) {
+            sim.fail_parameter(Operation::WriteParameter, 1, "TriggerState", -2042);
+        }
         match wrong {
-            Wrong::StaysOn => {
-                sim.fail_parameter(Operation::WriteParameter, 1, "TriggerState", -2042);
-            }
             Wrong::RunsBefore(generator) => report(sim, generator, TriggerState::SyncStop),
-            Wrong::RunsAfter(generator) => report(sim, generator, TriggerState::Active),
+            Wrong::RunsAfter(generator) | Wrong::StuckAfter(generator) => {
+                report(sim, generator, TriggerState::Active);
+            }
             _ => {}
         }
         for _ in 0..pulses.pop().unwrap_or(5) {
@@ -333,11 +337,18 @@ fn reading_link_errors_between_pulses_is_refused() {
 
 #[test]
 fn only_the_refusal_because_of_the_running_generator_counts() {
-    // The second reading is refused because of another generator than the one that sends.
-    let test = |rig: &Rig| rig.refused_link_errors();
-    let error = with_cameras(Wrong::RunsAfter(0), vec![], test).unwrap_err();
-    let error = error.to_string();
-    assert!(error.contains("must be refused: Err("), "{error}");
+    // Both readings are refused because of another generator than the one that sends.
+    for (wrong, stuck) in [(Wrong::RunsAfter(0), false), (Wrong::StuckAfter(0), true)] {
+        let error = with_cameras(wrong, vec![], |rig| rig.refused_link_errors());
+        let error = error.unwrap_err().to_string();
+        for channel in [1, 0] {
+            let part =
+                format!("DMA {channel}: reading link errors between pulses must be refused: Err(");
+            assert!(error.contains(&part), "{part}: {error}");
+        }
+        let failed = error.contains("TriggerState rejected SyncStop");
+        assert_eq!(failed, stuck, "{error}");
+    }
 }
 
 #[test]
