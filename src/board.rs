@@ -47,8 +47,6 @@ pub(crate) struct Control {
     /// The event for missing camera responses while the driver may still have its
     /// callback, or 0. Tells what to remove, not whether counting works.
     pub registered_event: u64,
-    /// The counters of the camera for errors of the link, once its description was read.
-    pub link_error_names: Option<Vec<String>>,
 }
 
 /// Whether the camera of a channel sends images. Independent of DMA, because a camera that

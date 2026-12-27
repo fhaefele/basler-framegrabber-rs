@@ -559,6 +559,14 @@ impl Simulated {
     fn set_feature(&self, camera: &CameraHandle, name: &str, value: Raw) -> Call<()> {
         let detail = format!("{name} {value:?}");
         let (mut state, position) = self.camera_call(Operation::WriteParameter, camera, detail)?;
+        // What the vendor's library answers to an unknown entry is not documented. This is its
+        // code for an exception of the GenICam layer.
+        if let ("CxpErrorCounterSelector", Raw::Text(entry)) = (name, &value)
+            && let counter = format!("CxpErrorCounterValue[{entry}]")
+            && !state.cameras[position].features.contains_key(&counter)
+        {
+            return Err(camera_fault(Operation::WriteParameter, -1999));
+        }
         match state.cameras[position].features.get_mut(name) {
             Some(feature) => {
                 *feature = value;
@@ -829,6 +837,7 @@ impl Driver for Simulated {
         }
     }
     fn set_enumeration(&self, camera: &CameraHandle, name: &str, value: &str) -> Call<()> {
+        self.pause(Operation::WriteParameter);
         self.set_feature(camera, name, Raw::Text(value.into()))
     }
     fn camera_xml(&self, camera: &CameraHandle, buffer: Option<&mut [u8]>) -> Call<usize> {

@@ -266,13 +266,8 @@ impl Board {
     /// The feature description of the connected camera.
     pub fn camera_xml(&self, channel: u32) -> Result<Vec<u8>> {
         let channel = self.channel(channel)?;
-        let _serialized = lock(&channel.control);
-        self.description(channel)
-    }
-
-    /// Like [`Board::camera_xml`], without taking a lock.
-    pub(crate) fn description(&self, channel: &Channel) -> Result<Vec<u8>> {
         let dma = channel.camera.dma;
+        let _serialized = lock(&channel.control);
         let read = |buffer: Option<&mut [u8]>| {
             self.driver
                 .camera_xml(&channel.handle, buffer)

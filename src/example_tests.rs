@@ -22,6 +22,8 @@ const RATE: f64 = 100.;
 /// The simulated clock has 1e9 ticks per second.
 const TICKS_PER_PULSE: u64 = 10_000_000;
 
+const LINK_ERRORS: &str = "CxpErrorCounterValue[DuplicatedCharactersUncorrected]";
+
 /// What goes wrong at one moment.
 #[derive(Clone, Copy, PartialEq)]
 enum Wrong {
@@ -54,8 +56,13 @@ fn with_cameras(
                 ("TriggerSource", text()),
                 ("TestPattern", text()),
                 ("ExposureMode", Raw::Text("TriggerWidth".into())),
-                ("CxpErrorCounterSelector", text()),
-                ("CxpErrorCounterValue[Errors]", Raw::Int(7)),
+                (
+                    "CxpErrorCounterSelector",
+                    Raw::Text("ConnectionLockLoss".into()),
+                ),
+                ("CxpErrorCounterValue[ConnectionLockLoss]", Raw::Int(0)),
+                ("CxpErrorCounterValue[ControlPacketCrc]", Raw::Int(0)),
+                (LINK_ERRORS, Raw::Int(7)),
             ]
             .map(|(name, value)| (name.into(), value)),
         );
@@ -64,9 +71,6 @@ fn with_cameras(
     // This counter begins anew during the first pulses.
     let missing_acks = (Applet::Counter(Counter::TriggerAcksMissing), 0);
     sim.state().fields.insert(missing_acks, 9);
-    sim.state().xml = br#"<RegisterDescription><Enumeration Name="CxpErrorCounterSelector">
-<EnumEntry Name="Errors"/></Enumeration></RegisterDescription>"#
-        .into();
     pulses.reverse();
     let mut sent = 0;
     // Of the first camera.
@@ -78,10 +82,7 @@ fn with_cameras(
             let count = (1, Applet::Counter(Counter::PulsesOut));
             *sim.state().words.entry(count).or_default() += 1;
             // Only the link of the first camera is bad.
-            let errors = (
-                "CxpErrorCounterValue[Errors]".into(),
-                Raw::Int(7 + i64::from(sent)),
-            );
+            let errors = (LINK_ERRORS.into(), Raw::Int(7 + i64::from(sent)));
             sim.state().cameras[0].features.extend([errors]);
             if sim.ring(0).is_some() {
                 deliver(sim, 0, sent, sent);
@@ -216,8 +217,8 @@ fn a_missing_image_is_reported_with_the_errors_of_the_links() {
     let error = error.unwrap_err().to_string();
     for part in [
         "DMA 1: no image but TimedOut",
-        "DMA 1: errors of the link that the camera counted meanwhile: Errors 5",
-        "DMA 0: errors of the link that the camera counted meanwhile: Errors 0",
+        "DMA 1: errors of the link that the camera counted meanwhile: ConnectionLockLoss 0, ControlPacketCrc 0, DuplicatedCharactersUncorrected 5",
+        "DMA 0: errors of the link that the camera counted meanwhile: ConnectionLockLoss 0, ControlPacketCrc 0, DuplicatedCharactersUncorrected 0",
     ] {
         assert!(error.contains(part), "{part}: {error}");
     }
