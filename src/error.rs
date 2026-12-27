@@ -106,6 +106,7 @@ pub enum Error {
     /// generators its camera listens to, and for [`Board::link_errors`](crate::Board::link_errors)
     /// those of all channels. `generator` is the one that is not stopped.
     TriggersRunning {
+        refused: Refused,
         channel: u32,
         generator: u32,
     },
@@ -182,6 +183,25 @@ pub enum Error {
         cause: Option<Box<Error>>,
         failures: Vec<Error>,
     },
+}
+
+/// What needs stopped triggers, see [`Error::TriggersRunning`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Refused {
+    /// [`Board::start`](crate::Board::start)
+    Start,
+    /// [`Board::link_errors`](crate::Board::link_errors)
+    LinkErrors,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Start => "acquisition cannot start",
+            Self::LinkErrors => "link errors cannot be read",
+        })
+    }
 }
 
 /// Why [`Board::open`](crate::Board::open) failed, and what it did to the outputs.
@@ -481,13 +501,17 @@ impl fmt::Display for Error {
             Self::NotAcquiring { channel } => {
                 write!(f, "DMA channel {channel}: acquisition is stopped")
             }
-            Self::TriggersRunning { channel, generator } => write!(
+            Self::TriggersRunning {
+                refused,
+                channel,
+                generator,
+            } => write!(
                 f,
-                "DMA channel {channel}: stop the triggers of channel {generator} with SyncStop first"
+                "DMA channel {channel}: {refused}, stop the triggers of channel {generator} with SyncStop first"
             ),
             Self::TriggersKeptStopped { channel } => write!(
                 f,
-                "DMA channel {channel}: the triggers cannot run while acquisition starts or link errors are read"
+                "DMA channel {channel}: the triggers cannot run while acquisition starts or link errors are read, try again afterwards"
             ),
             Self::InvalidLayout {
                 channel,

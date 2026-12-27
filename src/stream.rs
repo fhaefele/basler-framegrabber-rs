@@ -1,6 +1,6 @@
 use crate::board::{Board, Channel, Control, Sending, lock};
 use crate::driver::{Applet, ImageField, NO_TIMEOUT, Status, Symbol, TRANSFER_NOT_ACTIVE};
-use crate::error::{Error, Result, Value};
+use crate::error::{Error, Refused, Result, Value};
 use crate::memory::{Layout, Memory};
 use crate::parameter::{
     self, BitAlignment, BufferFormat, LinkFormat, Parameter, PixelFormat, Reading, Setting,
@@ -375,13 +375,14 @@ impl Board {
         };
         let feeding = [start, end].into_iter().flatten();
         let feeding = feeding.map(|generator| generator.channel());
-        self.keep_stopped(dma, [dma].into_iter().chain(feeding))
+        self.keep_stopped(Refused::Start, dma, [dma].into_iter().chain(feeding))
     }
 
     /// Checks that these generators are stopped, and lets none start until the result is
-    /// dropped. They can still be stopped meanwhile. `channel` is the one that needs it.
+    /// dropped. They can still be stopped meanwhile. `refused` is what needs it, on `channel`.
     pub(crate) fn keep_stopped(
         &self,
+        refused: Refused,
         channel: u32,
         generators: impl IntoIterator<Item = u32>,
     ) -> Result<StoppedGenerators<'_>> {
@@ -403,7 +404,11 @@ impl Board {
                     fault,
                 })?;
             if state != stopped {
-                return Err(Error::TriggersRunning { channel, generator });
+                return Err(Error::TriggersRunning {
+                    refused,
+                    channel,
+                    generator,
+                });
             }
             locked.kept_stopped += 1;
             kept.channels.push(generator);
@@ -1370,6 +1375,7 @@ mod tests {
         assert_eq!(
             board.start(1, BUFFERS),
             Err(Error::TriggersRunning {
+                refused: Refused::Start,
                 channel: 1,
                 generator: 1,
             })
@@ -1465,11 +1471,16 @@ mod tests {
         board.write(0, TRIGGER_STATE, TriggerState::Active).unwrap();
         let running = |generator| {
             Err(Error::TriggersRunning {
+                refused: Refused::Start,
                 channel: 1,
                 generator,
             })
         };
         assert_eq!(board.start(1, BUFFERS), running(0));
+        assert_eq!(
+            running(0).unwrap_err().to_string(),
+            "DMA channel 1: acquisition cannot start, stop the triggers of channel 0 with SyncStop first"
+        );
         // Generator D belongs to a channel without a camera.
         board
             .write(1, LINK_TRIGGER_SOURCE, from(Generator::D))
@@ -1501,7 +1512,12 @@ mod tests {
                 .write(channel, TRIGGER_STATE, TriggerState::Active)
                 .unwrap();
             let generator = channel;
-            let running = Err(Error::TriggersRunning { channel, generator });
+            let refused = Refused::Start;
+            let running = Err(Error::TriggersRunning {
+                refused,
+                channel,
+                generator,
+            });
             assert_eq!(board.start(channel, BUFFERS), running);
             board
                 .write(channel, TRIGGER_STATE, TriggerState::SyncStop)

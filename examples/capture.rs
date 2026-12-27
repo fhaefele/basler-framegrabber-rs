@@ -20,7 +20,7 @@ pub mod link_errors;
 pub mod shared;
 
 use basler_framegrabber::parameter::*;
-use basler_framegrabber::{Board, Count, Counter, Error, Frame, Image, LinkErrors, Wait};
+use basler_framegrabber::{Board, Count, Counter, Error, Frame, Image, LinkErrors, Refused, Wait};
 use link_errors::link_error_rise;
 use shared::{Outcome, Pair, Pixels, Setup, moving_pattern, test_board};
 use std::cell::Cell;
@@ -289,11 +289,15 @@ impl<'a> Rig<'a> {
         self.send_pulses(1)?;
         let results = self.link_errors();
         self.end_pulses()?;
-        let generator = self.channels[0];
         let mut refusals = vec![];
         for (channel, result) in self.channels.into_iter().zip(results) {
+            let expected = Error::TriggersRunning {
+                refused: Refused::LinkErrors,
+                channel,
+                generator: self.channels[0],
+            };
             let error = match result {
-                Err(error) if error == Error::TriggersRunning { channel, generator } => error,
+                Err(error) if error == expected => error,
                 other => {
                     return Err(format!(
                         "DMA {channel}: reading link errors between pulses must be refused: {other:?}"

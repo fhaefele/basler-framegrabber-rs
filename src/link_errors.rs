@@ -1,5 +1,5 @@
 use crate::board::{Board, CHANNELS, Channel, lock};
-use crate::error::{Error, Result, Value};
+use crate::error::{Error, Refused, Result, Value};
 use crate::parameter::link_errors::{SELECTOR, VALUE};
 use std::fmt;
 
@@ -203,7 +203,7 @@ impl Board {
         let channel = self.channel(channel)?;
         let _serialized = lock(&channel.control);
         self.driver.ownership().usable()?;
-        let _stopped = self.keep_stopped(channel.camera.dma, 0..CHANNELS)?;
+        let _stopped = self.keep_stopped(Refused::LinkErrors, channel.camera.dma, 0..CHANNELS)?;
         let result = self.read_link_errors(channel);
         // Another channel can have made the board unusable meanwhile, whatever was read.
         let Err(unusable) = self.driver.ownership().usable() else {
@@ -447,7 +447,12 @@ mod tests {
     }
 
     fn running(channel: u32, generator: u32) -> Result<LinkErrors> {
-        Err(Error::TriggersRunning { channel, generator })
+        let refused = Refused::LinkErrors;
+        Err(Error::TriggersRunning {
+            refused,
+            channel,
+            generator,
+        })
     }
 
     #[test]
@@ -463,8 +468,10 @@ mod tests {
             let refused = board.link_errors(channel);
             assert_eq!(refused, running(channel, generator));
             let text = refused.unwrap_err().to_string();
-            let stop = format!("stop the triggers of channel {generator} with SyncStop first");
-            assert!(text.contains(&stop), "{text}");
+            let stop = format!(
+                "DMA channel {channel}: link errors cannot be read, stop the triggers of channel {generator} with SyncStop first"
+            );
+            assert_eq!(text, stop);
             assert_eq!(sim.take_steps(), []);
             switch(generator, TriggerState::SyncStop);
             board.link_errors(channel).unwrap();
@@ -516,8 +523,10 @@ mod tests {
                 let reading = scope.spawn(|| board.link_errors(1));
                 hold.reached();
                 for channel in [0, 1] {
-                    let refused = Err(Error::TriggersKeptStopped { channel });
-                    assert_eq!(switch(channel, TriggerState::Active), refused);
+                    let refused = Error::TriggersKeptStopped { channel };
+                    let text = refused.to_string();
+                    assert_eq!(switch(channel, TriggerState::Active), Err(refused));
+                    assert!(text.ends_with("try again afterwards"), "{text}");
                     assert_eq!(switch(channel, TriggerState::SyncStop), Ok(()));
                 }
                 drop(hold);
