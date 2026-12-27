@@ -1,6 +1,7 @@
 //! Prints the settings and counters of an idle board. The only thing it writes is which
 //! error counter of a camera is read, and it sets that back. But opening the board stops its
-//! generators and sets both front outputs to ground.
+//! generators, sets both front outputs to ground and turns off the second trigger packet for
+//! each camera, so the value shown for its source is not the one from before.
 #[path = "shared/link_errors.rs"]
 mod link_errors;
 
