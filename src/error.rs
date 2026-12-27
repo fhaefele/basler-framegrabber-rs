@@ -114,7 +114,8 @@ pub enum Error {
         generator: u32,
     },
     /// The generator of this channel cannot run while a channel that listens to it starts, or
-    /// while link errors are read. Try again after [`Board::start`](crate::Board::start) or
+    /// while link errors are read, until the last command to the camera has ended. Try again
+    /// after [`Board::start`](crate::Board::start) or
     /// [`Board::link_errors`](crate::Board::link_errors) has returned.
     TriggersKeptStopped {
         channel: u32,
