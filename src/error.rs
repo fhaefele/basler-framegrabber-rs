@@ -105,6 +105,9 @@ pub enum Error {
     /// first. For a start this means those of the channel itself and of the ones whose
     /// generators its camera listens to, and for [`Board::link_errors`](crate::Board::link_errors)
     /// those of all channels. `generator` is the one that is not stopped.
+    ///
+    /// The library cannot stop the generator of a channel without a camera. Only opening the
+    /// board again does that, in a new process.
     TriggersRunning {
         refused: Refused,
         channel: u32,

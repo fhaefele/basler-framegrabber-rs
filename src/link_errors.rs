@@ -171,16 +171,20 @@ impl Board {
     /// selected in the camera first, so this sends several commands over the link that also
     /// carries the triggers, and it is not known whether that can disturb triggers or images.
     ///
-    /// So this call is refused with [`Error::TriggersRunning`] while the generator of any
-    /// channel of the board runs, whether this camera listens to it or not. The board is asked
-    /// for this, so it does not matter how the generator was started. Until the call ends, this
-    /// library starts no generator, on any thread, see [`Error::TriggersKeptStopped`]. Stopping
-    /// one is still possible.
+    /// So this call is refused with [`Error::TriggersRunning`] unless the generators of all four
+    /// channels of the board are stopped with
+    /// [`SyncStop`](crate::parameter::TriggerState::SyncStop), whether this camera listens to
+    /// them or not. After [`AsyncStop`](crate::parameter::TriggerState::AsyncStop) it is refused
+    /// too. The board is asked for this, so it does not matter how a generator was started.
     ///
-    /// Two things are not noticed. After a stop with
-    /// [`SyncStop`](crate::parameter::TriggerState::SyncStop) pending pulses may still be sent,
-    /// and the last image arrives later than its pulse. Wait for that image before this call.
-    /// And a camera can send images without a trigger from the board, if it is set to do so.
+    /// Until the call ends, this library starts no generator, on any thread, see
+    /// [`Error::TriggersKeptStopped`]. A call sends about 12 commands to the camera. The
+    /// generators of channels with a camera can still be stopped meanwhile.
+    ///
+    /// Two things are not noticed. After a stop with `SyncStop` pending pulses may still be
+    /// sent, and the last image arrives later than its pulse. Wait for that image before this
+    /// call. And a camera can send images without a trigger from the board, if it is set to do
+    /// so.
     ///
     /// Settings of this camera, and a start or stop of its channel, wait until this call ends.
     ///
@@ -190,15 +194,20 @@ impl Board {
     /// others are still read. A counter that the camera does not have gives such an error too,
     /// because the vendor does not document how to tell the two cases apart.
     ///
-    /// This call itself fails if the camera's selection could not be read first, for example
+    /// This call itself fails if the state of a generator could not be read. The
+    /// [`Error::Unreadable`] then names the channel of that generator, not this one, and
+    /// nothing was changed.
+    ///
+    /// It also fails if the camera's selection could not be read first, for example
     /// with [`Error::Unreadable`]. Then nothing was changed. If the selection could not be set
     /// back to what it was, that is [`Error::Cleanup`], and the errors of single counters are not
     /// given. The camera may then keep another selection, which has no effect on images.
     ///
-    /// If the board becomes unusable meanwhile, this call fails too. It begins no other
-    /// reading, but one that has begun can still end. Setting the selection back is still
-    /// tried. If that fails, the result is [`Error::Cleanup`] with both errors. If the first
-    /// reading had failed, it is [`Error::Several`] with both.
+    /// If the board becomes unusable meanwhile, this call fails too, and the errors of single
+    /// counters are not given. It begins no other reading, but one that has begun can still
+    /// end. Setting the selection back is still tried. If that fails, the result is
+    /// [`Error::Cleanup`] with both errors. If the first reading had failed, it is
+    /// [`Error::Several`] with both.
     pub fn link_errors(&self, channel: u32) -> Result<LinkErrors> {
         let channel = self.channel(channel)?;
         let _serialized = lock(&channel.control);
@@ -486,6 +495,9 @@ mod tests {
         let register = (3, Applet::TriggerState);
         let stopped = sim.state().words.insert(register, active).unwrap();
         assert_eq!(board.link_errors(1), running(1, 3));
+        // Only a new process can stop that one.
+        let stop = board.write(3, TRIGGER_STATE, TriggerState::SyncStop);
+        assert_eq!(stop, Err(Error::UnknownChannel { channel: 3 }));
         sim.state().words.insert(register, stopped);
         board.link_errors(1).unwrap();
 
