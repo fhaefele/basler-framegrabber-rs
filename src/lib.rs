@@ -131,7 +131,7 @@ pub use error::{
 };
 pub use link_errors::{LinkErrorCount, LinkErrorDifference, LinkErrorRise, LinkErrors};
 pub use parameter::{Limits, Parameter};
-pub use stream::{Frame, Image, Wait};
+pub use stream::{Frame, Image, ImageLayout, Wait};
 
 /// The applet that must be installed on the board.
 pub const APPLET: &str = "Acq_QuadCXP12Area";
