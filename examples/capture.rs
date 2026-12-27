@@ -314,18 +314,24 @@ impl<'a> Rig<'a> {
         });
         let elapsed = begin.elapsed();
         let ended = self.end_pulses();
-        let link_errors = match &ended {
-            Ok(()) => {
-                let readings = link_errors.into_iter().zip(self.link_errors());
-                readings.map(|(b, a)| link_error_rise(b, a)).collect()
-            }
-            Err(error) => vec![format!(
-                "errors of the link not read, because the generator may still run: {error}"
-            )],
+        // Not while the generator may still run.
+        let after = match ended.is_ok() {
+            true => self.link_errors().map(Some),
+            false => [None, None],
         };
-        // A bad link is a likely reason for a missing image.
-        captured.map_err(|error| format!("{error}. {}", link_errors.join(". ")))?;
-        ended?;
+        let link_errors: Vec<_> = self
+            .channels
+            .into_iter()
+            .zip(link_errors)
+            .zip(after)
+            .map(|((channel, before), after)| link_error_rise(channel, before, after))
+            .collect();
+        let failures = [captured.err(), ended.err()].into_iter().flatten();
+        let failures: Vec<_> = failures.map(|error| error.to_string()).collect();
+        if !failures.is_empty() {
+            // A bad link is a likely reason for a missing image.
+            return Err([failures, link_errors].concat().join(". ").into());
+        }
         println!("captured {images} images of each camera");
         for line in link_errors {
             println!("measurement: {line}");
@@ -669,30 +675,34 @@ impl<'a> Rig<'a> {
     }
 }
 
+/// With every error of both readings, because one of them can say that the camera was left with
+/// a changed setting. The second reading can be missing.
 pub fn link_error_rise(
+    channel: u32,
     before: Result<LinkErrors, Error>,
-    after: Result<LinkErrors, Error>,
+    after: Option<Result<LinkErrors, Error>>,
 ) -> String {
-    let (before, after) = match (before, after) {
-        (Ok(before), Ok(after)) => (before, after),
-        // The second one can say that the camera was left with a changed setting.
-        (before, after) => {
-            let errors = [before.err(), after.err()].into_iter().flatten();
-            let errors: Vec<_> = errors.map(|error| error.to_string()).collect();
-            return format!(
-                "errors of the link that a camera counted: {}",
-                errors.join("; ")
-            );
-        }
+    let rise = match (&before, &after) {
+        (Ok(before), Some(Ok(after))) => after.since(before).to_string(),
+        (_, None) => "unknown, because they were not read again".into(),
+        _ => "unknown, because a reading failed".into(),
     };
-    let mut line = format!(
-        "DMA {}: errors of the link that the camera counted meanwhile: {}",
-        after.channel(),
-        after.since(&before)
-    );
-    let counts = before.counts().iter().chain(after.counts());
-    for error in counts.filter_map(|counter| counter.count.as_ref().err()) {
-        line += &format!("; {error}");
+    let mut line =
+        format!("DMA {channel}: errors of the link that the camera counted meanwhile: {rise}");
+    for (name, reading) in [("first", Some(before)), ("second", after)] {
+        let errors = match reading {
+            Some(Ok(reading)) => {
+                let counts = reading.counts().iter();
+                counts
+                    .filter_map(|count| count.count.clone().err())
+                    .collect()
+            }
+            Some(Err(error)) => vec![error],
+            None => vec![],
+        };
+        for error in errors {
+            line += &format!("; {name} reading: {error}");
+        }
     }
     line
 }
