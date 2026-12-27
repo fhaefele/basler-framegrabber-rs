@@ -165,7 +165,7 @@ pub enum Error {
     /// [`Board::link_errors`](crate::Board::link_errors).
     LinkErrorCount {
         channel: u32,
-        name: String,
+        name: &'static str,
         cause: Box<Error>,
     },
     /// Stopping or releasing failed in these places. `cause` is the error that made

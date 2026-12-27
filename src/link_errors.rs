@@ -24,8 +24,8 @@ pub struct LinkErrors {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct LinkErrorCount {
-    /// The camera's own name for it.
-    pub name: String,
+    /// The vendor's name for it.
+    pub name: &'static str,
     /// The value alone says little, see [`LinkErrors::since`]. If it could not be read, the
     /// error is [`Error::LinkErrorCount`].
     pub count: Result<u64>,
@@ -45,7 +45,7 @@ pub enum LinkErrorDifference {
     /// The counter `fell` is lower than before. The counters of a camera seem to begin anew
     /// together, so nothing is known about the others either, not even about one that has the
     /// same value as before.
-    Restarted { fell: String },
+    Restarted { fell: &'static str },
     /// The readings are of two cameras.
     OtherCamera,
 }
@@ -54,8 +54,8 @@ pub enum LinkErrorDifference {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LinkErrorRise {
-    /// The camera's own name for the counter.
-    pub name: String,
+    /// The vendor's name for the counter.
+    pub name: &'static str,
     /// `None` if one of the two values could not be read.
     pub errors: Option<u64>,
 }
@@ -126,7 +126,7 @@ impl LinkErrors {
         let mut rises = vec![];
         for now in &self.counts {
             let before = earlier.counts.iter().find(|before| before.name == now.name);
-            let name = now.name.clone();
+            let name = now.name;
             let errors = match (before.map(|before| &before.count), &now.count) {
                 (Some(Ok(before)), Ok(now)) if now < before => {
                     return LinkErrorDifference::Restarted { fell: name };
@@ -198,12 +198,12 @@ impl Board {
             selected => selected?,
         };
         let counts = COUNTERS.map(|name| LinkErrorCount {
-            name: name.into(),
+            name,
             count: self
                 .link_error_count(channel, name)
                 .map_err(|cause| Error::LinkErrorCount {
                     channel: dma,
-                    name: name.into(),
+                    name,
                     cause: Box::new(cause),
                 }),
         });
@@ -275,16 +275,13 @@ mod tests {
     /// The readable values, in the order of [`COUNTERS`].
     fn values(errors: &LinkErrors) -> [Option<u64>; 3] {
         let counts: [_; 3] = errors.counts().to_vec().try_into().unwrap();
-        assert_eq!(counts.each_ref().map(|count| &*count.name), COUNTERS);
+        assert_eq!(counts.each_ref().map(|count| count.name), COUNTERS);
         counts.map(|count| count.count.ok())
     }
 
     fn rises(errors: [Option<u64>; 3]) -> LinkErrorDifference {
         let rises = COUNTERS.into_iter().zip(errors);
-        let rises = rises.map(|(name, errors)| LinkErrorRise {
-            name: name.into(),
-            errors,
-        });
+        let rises = rises.map(|(name, errors)| LinkErrorRise { name, errors });
         LinkErrorDifference::Rises(rises.collect())
     }
 
@@ -391,7 +388,7 @@ mod tests {
         assert_eq!(after.since(&before), rises([Some(26), Some(0), Some(0)]));
         // They began anew. The first one was 0 before and is again, or has risen since.
         for first in [0, 26] {
-            let fell = COUNTERS[2].into();
+            let fell = COUNTERS[2];
             assert_eq!(
                 read([first, 0, 3_000]).since(&before),
                 LinkErrorDifference::Restarted { fell }
