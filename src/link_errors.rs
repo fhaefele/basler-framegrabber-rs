@@ -1,5 +1,5 @@
-use crate::board::{Board, Channel, lock};
-use crate::error::{Error, Result, Value};
+use crate::board::{Board, CHANNELS, Channel, lock};
+use crate::error::{Error, Refused, Result, Value};
 use crate::parameter::link_errors::{SELECTOR, VALUE};
 use std::fmt;
 
@@ -170,7 +170,25 @@ impl Board {
     /// about a call while pulses are sent or images are transferred. Each counter has to be
     /// selected in the camera first, so this sends several commands over the link that also
     /// carries the triggers, and it is not known whether that can disturb triggers or images.
-    /// This call does not check whether a generator runs, nor does it keep one from starting.
+    ///
+    /// So no pulse may be sent, and none can be started, while the camera is asked. First the
+    /// states of the generators of all four channels are read from the board, one after
+    /// another, whether this camera listens to them or not. It does not matter how one was
+    /// started. If one is not in [`SyncStop`](crate::parameter::TriggerState::SyncStop), this call is
+    /// refused with [`Error::TriggersRunning`], also after
+    /// [`AsyncStop`](crate::parameter::TriggerState::AsyncStop).
+    ///
+    /// From the moment a generator was found in `SyncStop`, this library does not set it to
+    /// `Active`, on any thread, see [`Error::TriggersKeptStopped`]. That lasts until the last
+    /// command to the camera has ended, which is the one that sets the selection back and
+    /// verifies it. So a generator can start a moment before this call returns. Meanwhile
+    /// those of channels with a camera can still be set to `AsyncStop`, which sends nothing. A
+    /// call sends about 12 commands to the camera.
+    ///
+    /// Two things are not noticed. After a stop with `SyncStop` pending pulses may still be
+    /// sent, and the last image arrives later than its pulse. Wait for that image before this
+    /// call. And a camera can send images without a trigger from the board, if it is set to do
+    /// so.
     ///
     /// Settings of this camera, and a start or stop of its channel, wait until this call ends.
     ///
@@ -180,25 +198,45 @@ impl Board {
     /// others are still read. A counter that the camera does not have gives such an error too,
     /// because the vendor does not document how to tell the two cases apart.
     ///
-    /// This call itself fails if the camera's selection could not be read, or not be set back
-    /// to what it was. Then the errors of single counters are not given. The selection has no
-    /// effect on images. If the board becomes unusable meanwhile, this call fails too. It
-    /// begins no other reading, but one that has begun can still end, and the selection is
-    /// still set back.
+    /// This call itself fails if the state of a generator could not be read. The
+    /// [`Error::Unreadable`] then names the channel of that generator, not this one, and
+    /// nothing was changed.
+    ///
+    /// It also fails if the camera's selection could not be read first, for example
+    /// with [`Error::Unreadable`]. Then nothing was changed. If the selection could not be set
+    /// back to what it was, that is [`Error::Cleanup`], and the errors of single counters are not
+    /// given. The camera may then keep another selection, which has no effect on images.
+    ///
+    /// If the board becomes unusable meanwhile, this call fails too, and the errors of single
+    /// counters are not given. It begins no other reading, but one that has begun can still
+    /// end. Setting the selection back is still tried. If that fails, the result is
+    /// [`Error::Cleanup`] with both errors. If a check of a generator or the first reading had
+    /// failed, it is [`Error::Several`] with both.
     pub fn link_errors(&self, channel: u32) -> Result<LinkErrors> {
         let channel = self.channel(channel)?;
         let _serialized = lock(&channel.control);
         self.driver.ownership().usable()?;
         let result = self.read_link_errors(channel);
         // Another channel can have made the board unusable meanwhile, whatever was read.
-        match self.driver.ownership().usable() {
-            Ok(()) => result,
-            Err(error) => Err(error.with_failures(Vec::from_iter(result.err()))),
-        }
+        let Err(unusable) = self.driver.ownership().usable() else {
+            return result;
+        };
+        Err(match result {
+            Ok(_) | Err(Error::BoardUnusable { .. }) => unusable,
+            Err(Error::Cleanup { failures, .. }) => unusable.with_failures(failures),
+            // A generator runs or could not be checked, or the first reading failed. In each
+            // case nothing was selected.
+            Err(error) => Error::Several {
+                errors: vec![unusable, error],
+            },
+        })
     }
 
     fn read_link_errors(&self, channel: &Channel) -> Result<LinkErrors> {
         let dma = channel.camera.dma;
+        let _stopped = self.keep_stopped(Refused::LinkErrors, dma, 0..CHANNELS)?;
+        // Another channel can have made the board unusable during these checks.
+        self.driver.ownership().usable()?;
         let selected = match self.load(channel, SELECTOR) {
             Err(Error::Unreadable { fault, .. }) if fault.code == INVALID_FEATURE => {
                 return Ok(LinkErrors {
@@ -219,7 +257,8 @@ impl Board {
                 }),
         });
         // On an unusable board too, because the camera outlives this process.
-        self.store(channel, SELECTOR, selected)?;
+        let restored = self.store(channel, SELECTOR, selected);
+        Error::from_failures(Vec::from_iter(restored.err()))?;
         Ok(LinkErrors {
             channel: dma,
             counts: counts.into(),
@@ -245,7 +284,9 @@ impl Board {
 mod tests {
     use super::*;
     use crate::driver::simulated::{Simulated, camera, fault};
-    use crate::parameter::Raw;
+    use crate::driver::{Applet, Driver, Symbol};
+    use crate::parameter::{Generator, LinkTriggerSource, Raw};
+    use crate::parameter::{LINK_TRIGGER_SOURCE, TRIGGER_STATE, TriggerState};
     use crate::{Library, Operation};
     use std::sync::Arc;
     use std::time::Duration;
@@ -369,19 +410,34 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_that_does_not_come_back_is_an_error() {
+    fn a_selection_that_does_not_come_back_is_told_from_one_that_cannot_be_read() {
         let (sim, board) = board();
-        // After the selection was read, and each counter was selected, checked and read.
-        sim.fail_call(10, -1015);
-        assert_eq!(
-            board.link_errors(1),
-            Err(Error::Rejected {
-                channel: 1,
-                parameter: SELECTOR.name(),
-                requested: Value::Text(COUNTERS[0].into()),
-                fault: fault(Operation::WriteParameter, Library::SisoGenicam, -1015),
-            })
-        );
+        let unreadable = Error::Unreadable {
+            channel: 1,
+            parameter: SELECTOR.name(),
+            fault: fault(Operation::ReadParameter, Library::SisoGenicam, -1015),
+        };
+        // After the states of the generators.
+        sim.fail_call(4, -1015);
+        assert_eq!(board.link_errors(1), Err(unreadable.clone()));
+
+        // After each counter was selected, checked and read.
+        let rejected = Error::Rejected {
+            channel: 1,
+            parameter: SELECTOR.name(),
+            requested: Value::Text(COUNTERS[0].into()),
+            fault: fault(Operation::WriteParameter, Library::SisoGenicam, -1015),
+        };
+        for (call, failure) in [(14, rejected), (15, unreadable)] {
+            sim.fail_call(call, -1015);
+            assert_eq!(
+                board.link_errors(1),
+                Err(Error::Cleanup {
+                    cause: None,
+                    failures: vec![failure],
+                })
+            );
+        }
     }
 
     #[test]
@@ -404,6 +460,106 @@ mod tests {
         }
         let other = board.link_errors(0).unwrap();
         assert_eq!(other.since(&before), LinkErrorDifference::OtherCamera);
+    }
+
+    fn running(channel: u32, generator: u32) -> Result<LinkErrors> {
+        let refused = Refused::LinkErrors;
+        Err(Error::TriggersRunning {
+            refused,
+            channel,
+            generator,
+        })
+    }
+
+    #[test]
+    fn nothing_is_selected_while_a_generator_runs() {
+        let (sim, board) = board();
+        let source = LinkTriggerSource(Generator::A);
+        board.write(1, LINK_TRIGGER_SOURCE, source).unwrap();
+        let switch = |channel, state| board.write(channel, TRIGGER_STATE, state).unwrap();
+        // The generator of the camera, that of another one, and the one it listens to.
+        for (channel, generator) in [(0, 0), (0, 1), (1, 0)] {
+            switch(generator, TriggerState::Active);
+            sim.take_steps();
+            let refused = board.link_errors(channel);
+            assert_eq!(refused, running(channel, generator));
+            let text = refused.unwrap_err().to_string();
+            let stop = format!(
+                "DMA channel {channel}: link errors cannot be read, stop the triggers of channel {generator} with SyncStop first"
+            );
+            assert_eq!(text, stop);
+            assert_eq!(sim.take_steps(), []);
+            // Only the other way to stop it counts.
+            switch(generator, TriggerState::AsyncStop);
+            assert_eq!(board.link_errors(channel), running(channel, generator));
+            switch(generator, TriggerState::SyncStop);
+            board.link_errors(channel).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_generator_runs_if_the_board_says_so() {
+        let (sim, board) = board();
+        // Not started by this library, and on a channel without a camera.
+        let active = sim.code(Symbol::TriggerState(TriggerState::Active));
+        let register = (3, Applet::TriggerState);
+        let stopped = sim.state().words.insert(register, active).unwrap();
+        assert_eq!(board.link_errors(1), running(1, 3));
+        // Only a new process can stop that one.
+        let stop = board.write(3, TRIGGER_STATE, TriggerState::SyncStop);
+        assert_eq!(stop, Err(Error::UnknownChannel { channel: 3 }));
+        sim.state().words.insert(register, stopped);
+        board.link_errors(1).unwrap();
+
+        // A stop that failed.
+        board.write(0, TRIGGER_STATE, TriggerState::Active).unwrap();
+        let name = TRIGGER_STATE.name();
+        sim.fail_parameter(Operation::WriteParameter, 0, name, -2042);
+        let stop = || board.write(0, TRIGGER_STATE, TriggerState::SyncStop);
+        stop().unwrap_err();
+        assert_eq!(board.link_errors(1), running(1, 0));
+        sim.heal();
+        stop().unwrap();
+
+        sim.fail_parameter(Operation::ReadParameter, 2, name, -2042);
+        sim.take_steps();
+        let unknown = board.link_errors(1);
+        assert!(
+            matches!(unknown, Err(Error::Unreadable { channel: 2, .. })),
+            "{unknown:?}"
+        );
+        assert_eq!(sim.take_steps(), []);
+    }
+
+    #[test]
+    fn no_generator_starts_while_counters_are_read() {
+        let (sim, board) = board();
+        let switch = |channel, state| board.write(channel, TRIGGER_STATE, state).map(drop);
+        for fails in [false, true] {
+            if fails {
+                sim.fail_parameter(Operation::ReadParameter, 1, SELECTOR.name(), -1015);
+            }
+            std::thread::scope(|scope| {
+                // Where the camera is asked for its selection.
+                let hold = sim.hold(Operation::ReadParameter);
+                let reading = scope.spawn(|| board.link_errors(1));
+                hold.reached();
+                for channel in [0, 1] {
+                    let refused = Error::TriggersKeptStopped { channel };
+                    let text = refused.to_string();
+                    assert_eq!(switch(channel, TriggerState::Active), Err(refused));
+                    assert!(text.ends_with("try again afterwards"), "{text}");
+                    assert_eq!(switch(channel, TriggerState::SyncStop), Ok(()));
+                }
+                drop(hold);
+                let result = reading.join().unwrap();
+                assert_eq!(result.is_err(), fails, "{result:?}");
+            });
+            for channel in [0, 1] {
+                switch(channel, TriggerState::Active).unwrap();
+                switch(channel, TriggerState::SyncStop).unwrap();
+            }
+        }
     }
 
     /// Another channel fails to stop while a counter is selected.
@@ -454,6 +610,8 @@ mod tests {
                     ) => {
                         assert!(matches!(**cause, Error::BoardUnusable { .. }), "{error}");
                         assert!(matches!(failures[..], [Error::Rejected { .. }]), "{error}");
+                        // It was only tried.
+                        assert_ne!(selected(&sim), Raw::Text(COUNTERS[0].into()));
                     }
                     _ => panic!("{error}"),
                 }
@@ -463,24 +621,82 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_selector_does_not_hide_an_unusable_board() {
-        let (sim, board) = board();
-        board.start(0, 3).unwrap();
-        sim.state().cameras[0].features.remove(SELECTOR.name());
-        sim.fail(Operation::StopDma, 0, -2042);
-        std::thread::scope(|scope| {
-            let hold = sim.hold(Operation::ReadParameter);
-            let reading = scope.spawn(|| board.link_errors(1));
-            hold.reached();
-            board.stop(0).unwrap_err();
-            drop(hold);
-            let result = reading.join().unwrap();
-            assert!(
-                matches!(result, Err(Error::BoardUnusable { .. })),
-                "{result:?}"
-            );
-        });
-        board.close().unwrap_err();
+    fn no_camera_is_asked_if_the_board_became_unusable_during_the_checks() {
+        for unreadable in [false, true] {
+            let (sim, board) = board();
+            board.start(0, 3).unwrap();
+            sim.fail(Operation::StopDma, 0, -2042);
+            if unreadable {
+                let name = TRIGGER_STATE.name();
+                sim.fail_parameter(Operation::ReadParameter, 3, name, -2070);
+            }
+            sim.take_all_steps();
+            let error = std::thread::scope(|scope| {
+                let last_generator = lock(board.generator(3));
+                let reading = scope.spawn(|| board.link_errors(1));
+                sim.await_steps(Operation::ReadParameter, 3);
+                board.stop(0).unwrap_err();
+                drop(last_generator);
+                reading.join().unwrap().unwrap_err()
+            });
+            match (unreadable, &error) {
+                (false, Error::BoardUnusable { .. }) => {}
+                (true, Error::Several { errors }) => assert!(
+                    matches!(
+                        errors[..],
+                        [
+                            Error::BoardUnusable { .. },
+                            Error::Unreadable { channel: 3, .. }
+                        ]
+                    ),
+                    "{error}"
+                ),
+                _ => panic!("{error}"),
+            }
+            let steps = sim.take_all_steps();
+            let asked =
+                |step: &crate::driver::simulated::Step| step.detail.starts_with(SELECTOR.name());
+            assert!(!steps.iter().any(asked), "{steps:?}");
+            board.close().unwrap_err();
+        }
+    }
+
+    #[test]
+    fn a_failed_first_reading_does_not_hide_an_unusable_board() {
+        for missing in [true, false] {
+            let (sim, board) = board();
+            board.start(0, 3).unwrap();
+            if missing {
+                sim.state().cameras[0].features.remove(SELECTOR.name());
+            } else {
+                sim.fail_parameter(Operation::ReadParameter, 1, SELECTOR.name(), -1015);
+            }
+            sim.fail(Operation::StopDma, 0, -2042);
+            let error = std::thread::scope(|scope| {
+                let hold = sim.hold(Operation::ReadParameter);
+                let reading = scope.spawn(|| board.link_errors(1));
+                hold.reached();
+                board.stop(0).unwrap_err();
+                drop(hold);
+                reading.join().unwrap().unwrap_err()
+            });
+            match (missing, &error) {
+                (true, Error::BoardUnusable { .. }) => {}
+                (false, Error::Several { errors }) => assert!(
+                    matches!(
+                        errors[..],
+                        [Error::BoardUnusable { .. }, Error::Unreadable { .. }]
+                    ),
+                    "{error}"
+                ),
+                _ => panic!("{error}"),
+            }
+            // Nothing had been changed.
+            let text = error.to_string();
+            assert!(!text.contains("cleanup failed"), "{text}");
+            assert_eq!(text.contains(SELECTOR.name()), !missing, "{text}");
+            board.close().unwrap_err();
+        }
     }
 
     #[test]

@@ -79,10 +79,10 @@
 //! # Examples
 //!
 //! All need the board to themselves. `inspect` prints settings, their ranges and all
-//! counters. The only thing it writes is which error counter of a camera is read, and it
-//! sets that back. But opening the board stops the generators,
-//! resets the applet, sets both front outputs to ground and turns off the second trigger
-//! packet for each camera, see [`parameter::LINK_TRIGGER_1_SOURCE`].
+//! counters. The only thing it writes is which error counter of a camera is read. It tries to
+//! set that back, and prints an error if this fails. But opening the board stops the
+//! generators, resets the applet, sets both front outputs to ground and turns off the second
+//! trigger packet for each camera, see [`parameter::LINK_TRIGGER_1_SOURCE`].
 //!
 //! ```sh
 //! cargo run --features sdk --example inspect
@@ -125,7 +125,9 @@ mod stream;
 
 pub use board::{Board, Camera};
 pub use counter::{Count, Counter, CounterWidth};
-pub use error::{Error, Fault, Library, OpenFailure, Operation, OutputState, Result, Value};
+pub use error::{
+    Error, Fault, Library, OpenFailure, Operation, OutputState, Refused, Result, Value,
+};
 pub use link_errors::{LinkErrorCount, LinkErrorDifference, LinkErrorRise, LinkErrors};
 pub use parameter::{Limits, Parameter};
 pub use stream::{Frame, Image, Wait};

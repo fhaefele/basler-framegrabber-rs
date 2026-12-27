@@ -2,8 +2,8 @@
 //! they are for.
 
 use crate::board::Board;
-use crate::driver::Applet;
 use crate::driver::simulated::{Metadata, Simulated, camera};
+use crate::driver::{Applet, Driver, Symbol};
 use crate::error::Error;
 use crate::parameter::{PixelFormat, Raw, TriggerState};
 use crate::{Counter, Operation};
@@ -40,6 +40,14 @@ enum Wrong {
     Counter,
     /// The same, and the generator cannot be stopped.
     StaysOn,
+    /// The board reports that this generator runs, until the first pulse of the first camera.
+    RunsBefore(u32),
+    /// The same, but from that pulse on.
+    RunsAfter(u32),
+    /// The same, and the generator of the first camera cannot be stopped.
+    StuckAfter(u32),
+    /// This cannot be read on this channel.
+    Unreadable(u32, &'static str),
 }
 
 /// Runs a test with two cameras that send a moving gradient. Each start of the generator
@@ -87,8 +95,15 @@ fn with_cameras(
     sim.state().on_trigger = Some(Box::new(move |sim: &Simulated| {
         let missing = if sent == 0 { 1 } else { 9 };
         sim.state().fields.insert(missing_acks, missing);
-        if wrong == Wrong::StaysOn {
+        if matches!(wrong, Wrong::StaysOn | Wrong::StuckAfter(_)) {
             sim.fail_parameter(Operation::WriteParameter, 1, "TriggerState", -2042);
+        }
+        match wrong {
+            Wrong::RunsBefore(generator) => report(sim, generator, TriggerState::SyncStop),
+            Wrong::RunsAfter(generator) | Wrong::StuckAfter(generator) => {
+                report(sim, generator, TriggerState::Active);
+            }
+            _ => {}
         }
         for _ in 0..pulses.pop().unwrap_or(5) {
             sent += 1;
@@ -125,7 +140,16 @@ fn with_cameras(
         exposure: 1000.,
         rate: RATE,
     };
-    let result = Rig::start(&board, &setup).and_then(|rig| test(&rig));
+    let result = Rig::start(&board, &setup).and_then(|rig| {
+        match wrong {
+            Wrong::RunsBefore(generator) => report(&sim, generator, TriggerState::Active),
+            Wrong::Unreadable(channel, name) => {
+                sim.fail_parameter(Operation::ReadParameter, channel, name, -2070);
+            }
+            _ => {}
+        }
+        test(&rig)
+    });
     sim.heal();
     board.close().unwrap();
     sim.assert_released();
@@ -138,6 +162,13 @@ fn with_cameras(
         assert!(!(sending && selects), "link errors read between pulses");
     }
     result
+}
+
+/// Lets the board report this state, whatever was written.
+fn report(sim: &Simulated, generator: u32, state: TriggerState) {
+    let code = sim.code(Symbol::TriggerState(state));
+    let register = (generator, Applet::TriggerState);
+    sim.state().words.insert(register, code);
 }
 
 /// Transfers the image of the pulse with the number `sent`.
@@ -295,6 +326,69 @@ fn every_failed_reading_of_link_errors_is_reported() {
 }
 
 #[test]
+fn reading_link_errors_between_pulses_is_refused() {
+    // This also checks that no counter was selected between them.
+    with_cameras(Wrong::Nothing, vec![], |rig| {
+        rig.capture(5)?;
+        rig.refused_link_errors()?;
+        for channel in [0, 1] {
+            // All images were taken, and the counters can be read again.
+            rig.since_start(channel)?;
+            rig.board.link_errors(channel)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn only_the_refusal_because_of_the_running_generator_counts() {
+    // Both readings are refused because of another generator than the one that sends.
+    for (wrong, stuck) in [(Wrong::RunsAfter(0), false), (Wrong::StuckAfter(0), true)] {
+        let error = with_cameras(wrong, vec![], |rig| rig.refused_link_errors());
+        let error = error.unwrap_err().to_string();
+        for channel in [1, 0] {
+            let part =
+                format!("DMA {channel}: reading link errors between pulses must be refused: Err(");
+            assert!(error.contains(&part), "{part}: {error}");
+        }
+        let failed = error.contains("TriggerState rejected SyncStop");
+        assert_eq!(failed, stuck, "{error}");
+    }
+}
+
+#[test]
+fn link_errors_must_be_readable_before_and_after_the_pulses() {
+    // Generator 3 belongs to a channel without a camera.
+    for (wrong, reading) in [
+        (Wrong::RunsBefore(3), "first"),
+        (Wrong::RunsAfter(3), "second"),
+    ] {
+        let error = with_cameras(wrong, vec![], |rig| rig.capture(5));
+        let error = error.unwrap_err().to_string();
+        for part in [
+            "link errors could not be read although no pulses were sent",
+            &format!("; {reading} reading: DMA channel 1: "),
+            &format!("; {reading} reading: DMA channel 0: "),
+            "stop the triggers of channel 3",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_reading_has_to_reach_the_camera_but_can_fail_there() {
+    let capture = |wrong| with_cameras(wrong, vec![], |rig| rig.capture(5));
+    let error = capture(Wrong::Unreadable(3, "TriggerState")).unwrap_err();
+    let error = error.to_string();
+    let expected = "link errors could not be read although no pulses were sent";
+    assert!(error.contains(expected), "{error}");
+    capture(Wrong::Unreadable(1, "CxpErrorCounterSelector")).unwrap();
+    capture(Wrong::Unreadable(1, "CxpErrorCounterValue")).unwrap();
+}
+
+#[test]
 fn a_generator_that_does_not_stop_hides_no_failed_reading() {
     let error = with_cameras(Wrong::StaysOn, vec![1], |rig| rig.capture(2));
     let error = error.unwrap_err().to_string();
@@ -357,6 +451,8 @@ fn a_restart_test_with_a_lost_image_is_refused() {
         error.contains("10 images and 2 lost for 12 pulses"),
         "{error}"
     );
+    // The counter began anew before this interval, but not in it.
+    assert!(error.contains("missing acknowledgements 0"), "{error}");
 }
 
 #[test]

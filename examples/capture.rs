@@ -20,7 +20,7 @@ pub mod link_errors;
 pub mod shared;
 
 use basler_framegrabber::parameter::*;
-use basler_framegrabber::{Board, Count, Counter, Error, Frame, Image, LinkErrors, Wait};
+use basler_framegrabber::{Board, Count, Counter, Error, Frame, Image, LinkErrors, Refused, Wait};
 use link_errors::link_error_rise;
 use shared::{Outcome, Pair, Pixels, Setup, moving_pattern, test_board};
 use std::cell::Cell;
@@ -118,11 +118,23 @@ fn run(board: &Board, settings: &Settings) -> Outcome<()> {
     let rig = Rig::start(board, &settings.setup)?;
     rig.wait_without_images()?;
     rig.capture(settings.images)?;
+    rig.refused_link_errors()?;
     rig.overflow()?;
     rig.stop_while_waiting()?;
     let restarted = rig.restart_under_load();
     rig.end_patterns(restarted)?;
     rig.restart()
+}
+
+/// Whether a failed reading of link errors got as far as the camera. Then the link can be the
+/// reason, which is only a measurement here.
+fn reached_camera(error: &Error) -> bool {
+    match error {
+        Error::Unreadable { parameter, .. } => *parameter == "CxpErrorCounterSelector",
+        // The selection could not be set back.
+        Error::Cleanup { .. } => true,
+        _ => false,
+    }
 }
 
 impl<'a> Deref for Rig<'a> {
@@ -277,9 +289,43 @@ impl<'a> Rig<'a> {
         Ok(())
     }
 
-    /// What the cameras counted themselves. Only while no pulses are sent.
+    /// What the cameras counted themselves. Refused while pulses are sent.
     fn link_errors(&self) -> [Result<LinkErrors, Error>; 2] {
         self.channels.map(|channel| self.board.link_errors(channel))
+    }
+
+    /// The library must not ask a camera for these counts while pulses are sent, not even the
+    /// second one, which listens to the generator of the first.
+    pub fn refused_link_errors(&self) -> Outcome<()> {
+        self.send_pulses(1)?;
+        let results = self.link_errors();
+        let ended = self.end_pulses();
+        let (mut refusals, mut failures) = (vec![], vec![]);
+        for (channel, result) in self.channels.into_iter().zip(results) {
+            let expected = Error::TriggersRunning {
+                refused: Refused::LinkErrors,
+                channel,
+                generator: self.channels[0],
+            };
+            match result {
+                Err(error) if error == expected => refusals.push(error.to_string()),
+                other => failures.push(format!(
+                    "DMA {channel}: reading link errors between pulses must be refused: {other:?}"
+                )),
+            }
+        }
+        failures.extend(ended.err().map(|error| error.to_string()));
+        if !failures.is_empty() {
+            return Err(failures.join(". ").into());
+        }
+        for channel in self.channels {
+            self.drain(channel)?;
+        }
+        println!(
+            "link errors are not read between pulses: {}",
+            refusals.join("; ")
+        );
+        Ok(())
     }
 
     /// Holds one image of each camera at a time and copies both at once.
@@ -345,6 +391,9 @@ impl<'a> Rig<'a> {
             true => self.link_errors().map(Some),
             false => [None, None],
         };
+        let readings = link_errors.iter().chain(after.iter().flatten());
+        let mut errors = readings.filter_map(|reading| reading.as_ref().err());
+        let not_asked = errors.any(|error| !reached_camera(error));
         let link_errors: Vec<_> = self
             .channels
             .into_iter()
@@ -353,7 +402,10 @@ impl<'a> Rig<'a> {
             .map(|((channel, before), after)| link_error_rise(channel, before, after))
             .collect();
         let failures = [captured.err(), ended.err()].into_iter().flatten();
-        let failures: Vec<_> = failures.map(|error| error.to_string()).collect();
+        let mut failures: Vec<_> = failures.map(|error| error.to_string()).collect();
+        if not_asked {
+            failures.push("link errors could not be read although no pulses were sent".into());
+        }
         if !failures.is_empty() {
             // A bad link is a likely reason for a missing image.
             return Err([failures, link_errors].concat().join(". ").into());

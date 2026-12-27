@@ -67,8 +67,8 @@ pub(crate) enum Sending {
 pub(crate) struct GeneratorState {
     /// Has to be stopped at the release.
     pub may_run: bool,
-    /// How many starts of channels are in progress that need it stopped.
-    pub starts: u32,
+    /// How many calls are in progress that need it stopped.
+    pub kept_stopped: u32,
 }
 
 /// Tells which channels started without a pulse in between, see [`Frame::session`].
@@ -136,9 +136,9 @@ pub struct Board {
     /// written and read back. It is never held together with a lock of a channel.
     pub(crate) not_grounded: Mutex<[bool; 2]>,
     /// By DMA channel, because a camera can listen to the generator of any channel. The
-    /// trigger state of a channel is written, and read before a start, only under its lock.
-    /// It can be taken while the locks of a channel are held, and no camera is called and no
-    /// other lock is taken under it.
+    /// trigger state of a channel is written, and read to see whether it runs, only under its
+    /// lock. It can be taken while the locks of a channel are held, and no camera is called
+    /// and no other lock is taken under it.
     generators: [Mutex<GeneratorState>; CHANNELS as usize],
     /// Locked only for a moment. Any other lock can be held meanwhile.
     pub(crate) session: Mutex<Session>,

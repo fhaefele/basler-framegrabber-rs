@@ -93,8 +93,8 @@ impl Board {
     ///
     /// While a channel acquires, only its trigger state and the front outputs can be
     /// written. These writes wait neither for a camera nor for a start or stop of a channel.
-    /// A generator does not start while [`Board::start`] needs it stopped, see
-    /// [`Error::StartInProgress`].
+    /// A generator does not start while [`Board::start`] or [`Board::link_errors`] needs it
+    /// stopped, see [`Error::TriggersKeptStopped`].
     ///
     /// After [`Error::BoardUnusable`] the generators can still be stopped and the outputs set
     /// to ground. Every other write is refused.
@@ -154,8 +154,8 @@ impl Board {
             false => None,
         };
         if activates {
-            if generator.starts > 0 {
-                return Err(Error::StartInProgress {
+            if generator.kept_stopped > 0 {
+                return Err(Error::TriggersKeptStopped {
                     channel: channel.camera.dma,
                 });
             }

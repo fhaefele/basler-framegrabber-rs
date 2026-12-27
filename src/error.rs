@@ -101,15 +101,23 @@ pub enum Error {
     NotAcquiring {
         channel: u32,
     },
-    /// Triggers must be stopped before a channel starts, on the channel itself and on
-    /// the one whose generator its camera listens to. `generator` is the one that runs.
+    /// Triggers must be stopped with [`SyncStop`](crate::parameter::TriggerState::SyncStop)
+    /// first. For a start this means those of the channel itself and of the ones whose
+    /// generators its camera listens to, and for [`Board::link_errors`](crate::Board::link_errors)
+    /// those of all channels. `generator` is the one that is not stopped.
+    ///
+    /// The library cannot stop the generator of a channel without a camera. Only opening the
+    /// board again does that, in a new process.
     TriggersRunning {
+        refused: Refused,
         channel: u32,
         generator: u32,
     },
-    /// The generator of this channel cannot run while a channel that listens to it starts.
-    /// Try again after [`Board::start`](crate::Board::start) has returned.
-    StartInProgress {
+    /// The generator of this channel cannot run while a channel that listens to it starts, or
+    /// while link errors are read, until the last command to the camera has ended. Try again
+    /// after [`Board::start`](crate::Board::start) or
+    /// [`Board::link_errors`](crate::Board::link_errors) has returned.
+    TriggersKeptStopped {
         channel: u32,
     },
     /// The image size and buffer count cannot be allocated.
@@ -168,12 +176,36 @@ pub enum Error {
         name: &'static str,
         cause: Box<Error>,
     },
-    /// Stopping or releasing failed in these places. `cause` is the error that made
-    /// the cleanup necessary, if there was one.
+    /// These failed in the same call, none because of another, and nothing had to be undone.
+    Several {
+        errors: Vec<Error>,
+    },
+    /// Stopping or releasing failed in these places, or a camera's selection of an error
+    /// counter could not be set back. `cause` is the error that made the cleanup necessary or
+    /// came before it, if there was one.
     Cleanup {
         cause: Option<Box<Error>>,
         failures: Vec<Error>,
     },
+}
+
+/// What needs stopped triggers, see [`Error::TriggersRunning`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Refused {
+    /// [`Board::start`](crate::Board::start)
+    Start,
+    /// [`Board::link_errors`](crate::Board::link_errors)
+    LinkErrors,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Start => "acquisition cannot start",
+            Self::LinkErrors => "link errors cannot be read",
+        })
+    }
 }
 
 /// Why [`Board::open`](crate::Board::open) failed, and what it did to the outputs.
@@ -381,6 +413,14 @@ impl fmt::Display for Value {
     }
 }
 
+fn write_list(f: &mut fmt::Formatter<'_>, errors: &[Error]) -> fmt::Result {
+    for (index, error) in errors.iter().enumerate() {
+        let separator = if index == 0 { "" } else { "; " };
+        write!(f, "{separator}{error}")?;
+    }
+    Ok(())
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -465,13 +505,17 @@ impl fmt::Display for Error {
             Self::NotAcquiring { channel } => {
                 write!(f, "DMA channel {channel}: acquisition is stopped")
             }
-            Self::TriggersRunning { channel, generator } => write!(
+            Self::TriggersRunning {
+                refused,
+                channel,
+                generator,
+            } => write!(
                 f,
-                "DMA channel {channel}: stop the triggers of channel {generator} before starting"
+                "DMA channel {channel}: {refused}, stop the triggers of channel {generator} with SyncStop first"
             ),
-            Self::StartInProgress { channel } => write!(
+            Self::TriggersKeptStopped { channel } => write!(
                 f,
-                "DMA channel {channel}: the triggers cannot run while acquisition starts"
+                "DMA channel {channel}: the triggers cannot run while acquisition starts or link errors are read, try again afterwards"
             ),
             Self::InvalidLayout {
                 channel,
@@ -534,12 +578,9 @@ impl fmt::Display for Error {
                     write!(f, "{cause}; ")?;
                 }
                 f.write_str("cleanup failed: ")?;
-                for (index, failure) in failures.iter().enumerate() {
-                    let separator = if index == 0 { "" } else { "; " };
-                    write!(f, "{separator}{failure}")?;
-                }
-                Ok(())
+                write_list(f, failures)
             }
+            Self::Several { errors } => write_list(f, errors),
         }
     }
 }
