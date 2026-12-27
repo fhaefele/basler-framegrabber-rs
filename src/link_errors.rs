@@ -482,6 +482,9 @@ mod tests {
             );
             assert_eq!(text, stop);
             assert_eq!(sim.take_steps(), []);
+            // Only the other way to stop it counts.
+            switch(generator, TriggerState::AsyncStop);
+            assert_eq!(board.link_errors(channel), running(channel, generator));
             switch(generator, TriggerState::SyncStop);
             board.link_errors(channel).unwrap();
         }
