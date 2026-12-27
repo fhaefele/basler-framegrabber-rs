@@ -374,6 +374,8 @@ impl<'a> Rig<'a> {
             true => self.link_errors().map(Some),
             false => [None, None],
         };
+        let mut readings = link_errors.iter().chain(after.iter().flatten());
+        let refused = readings.any(|reading| matches!(reading, Err(Error::TriggersRunning { .. })));
         let link_errors: Vec<_> = self
             .channels
             .into_iter()
@@ -382,7 +384,10 @@ impl<'a> Rig<'a> {
             .map(|((channel, before), after)| link_error_rise(channel, before, after))
             .collect();
         let failures = [captured.err(), ended.err()].into_iter().flatten();
-        let failures: Vec<_> = failures.map(|error| error.to_string()).collect();
+        let mut failures: Vec<_> = failures.map(|error| error.to_string()).collect();
+        if refused {
+            failures.push("link errors were refused although no pulses were sent".into());
+        }
         if !failures.is_empty() {
             // A bad link is a likely reason for a missing image.
             return Err([failures, link_errors].concat().join(". ").into());
