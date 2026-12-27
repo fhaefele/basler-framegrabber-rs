@@ -111,15 +111,15 @@ impl Board {
             let value = value.into();
             let ground = Symbol::FrontOutput(FrontOutput::Ground);
             let grounds = value.encode(&*self.driver) == Raw::Word(self.driver.code(ground));
-            let mut not_grounded = lock(&self.not_grounded);
-            // Until this write is over, a failed stop on another channel does not return.
+            let mut not_grounded = lock(&self.not_grounded[output]);
+            // A failed stop on another channel waits for a write that can raise an output.
             let _permit = match grounds {
                 true => None,
                 false => Some(self.driver.ownership().permit()?),
             };
-            not_grounded[output] = true;
+            *not_grounded = true;
             let applied = self.store(place, parameter, value)?;
-            not_grounded[output] = !grounds;
+            *not_grounded = !grounds;
             return Ok(applied);
         }
         let channel = self.channel(channel)?;
@@ -293,10 +293,10 @@ impl Board {
     /// Writes ground to every front output that may be at another level, and reads it
     /// back.
     pub(crate) fn ground_outputs(&self) -> Vec<Error> {
-        let mut not_grounded = lock(&self.not_grounded);
         let outputs = [parameter::FRONT_OUTPUT_0, parameter::FRONT_OUTPUT_1];
         let mut failures = vec![];
-        for (not_grounded, output) in not_grounded.iter_mut().zip(outputs) {
+        for (state, output) in self.not_grounded.iter().zip(outputs) {
+            let mut not_grounded = lock(state);
             if *not_grounded {
                 match self.store(Place::BOARD, output, FrontOutput::Ground) {
                     Ok(_) => *not_grounded = false,
