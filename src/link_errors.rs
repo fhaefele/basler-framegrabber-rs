@@ -206,22 +206,22 @@ impl Board {
     /// If the board becomes unusable meanwhile, this call fails too, and the errors of single
     /// counters are not given. It begins no other reading, but one that has begun can still
     /// end. Setting the selection back is still tried. If that fails, the result is
-    /// [`Error::Cleanup`] with both errors. If the first reading had failed, it is
-    /// [`Error::Several`] with both.
+    /// [`Error::Cleanup`] with both errors. If a check of a generator or the first reading had
+    /// failed, it is [`Error::Several`] with both.
     pub fn link_errors(&self, channel: u32) -> Result<LinkErrors> {
         let channel = self.channel(channel)?;
         let _serialized = lock(&channel.control);
         self.driver.ownership().usable()?;
-        let _stopped = self.keep_stopped(Refused::LinkErrors, channel.camera.dma, 0..CHANNELS)?;
         let result = self.read_link_errors(channel);
         // Another channel can have made the board unusable meanwhile, whatever was read.
         let Err(unusable) = self.driver.ownership().usable() else {
             return result;
         };
         Err(match result {
-            Ok(_) => unusable,
+            Ok(_) | Err(Error::BoardUnusable { .. }) => unusable,
             Err(Error::Cleanup { failures, .. }) => unusable.with_failures(failures),
-            // The first reading failed, before anything was selected.
+            // A generator runs or could not be checked, or the first reading failed. In each
+            // case nothing was selected.
             Err(error) => Error::Several {
                 errors: vec![unusable, error],
             },
@@ -230,6 +230,9 @@ impl Board {
 
     fn read_link_errors(&self, channel: &Channel) -> Result<LinkErrors> {
         let dma = channel.camera.dma;
+        let _stopped = self.keep_stopped(Refused::LinkErrors, dma, 0..CHANNELS)?;
+        // Another channel can have made the board unusable during these checks.
+        self.driver.ownership().usable()?;
         let selected = match self.load(channel, SELECTOR) {
             Err(Error::Unreadable { fault, .. }) if fault.code == INVALID_FEATURE => {
                 return Ok(LinkErrors {
@@ -609,6 +612,47 @@ mod tests {
                     _ => panic!("{error}"),
                 }
             });
+            board.close().unwrap_err();
+        }
+    }
+
+    #[test]
+    fn no_camera_is_asked_if_the_board_became_unusable_during_the_checks() {
+        for unreadable in [false, true] {
+            let (sim, board) = board();
+            board.start(0, 3).unwrap();
+            sim.fail(Operation::StopDma, 0, -2042);
+            if unreadable {
+                let name = TRIGGER_STATE.name();
+                sim.fail_parameter(Operation::ReadParameter, 3, name, -2070);
+            }
+            sim.take_all_steps();
+            let error = std::thread::scope(|scope| {
+                let last_generator = lock(board.generator(3));
+                let reading = scope.spawn(|| board.link_errors(1));
+                sim.await_steps(Operation::ReadParameter, 3);
+                board.stop(0).unwrap_err();
+                drop(last_generator);
+                reading.join().unwrap().unwrap_err()
+            });
+            match (unreadable, &error) {
+                (false, Error::BoardUnusable { .. }) => {}
+                (true, Error::Several { errors }) => assert!(
+                    matches!(
+                        errors[..],
+                        [
+                            Error::BoardUnusable { .. },
+                            Error::Unreadable { channel: 3, .. }
+                        ]
+                    ),
+                    "{error}"
+                ),
+                _ => panic!("{error}"),
+            }
+            let steps = sim.take_all_steps();
+            let asked =
+                |step: &crate::driver::simulated::Step| step.detail.starts_with(SELECTOR.name());
+            assert!(!steps.iter().any(asked), "{steps:?}");
             board.close().unwrap_err();
         }
     }
