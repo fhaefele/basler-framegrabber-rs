@@ -190,11 +190,15 @@ impl Board {
     /// others are still read. A counter that the camera does not have gives such an error too,
     /// because the vendor does not document how to tell the two cases apart.
     ///
-    /// This call itself fails if the camera's selection could not be read, or not be set back
-    /// to what it was. Then the errors of single counters are not given. The selection has no
-    /// effect on images. If the board becomes unusable meanwhile, this call fails too. It
-    /// begins no other reading, but one that has begun can still end, and the selection is
-    /// still set back.
+    /// This call itself fails if the camera's selection could not be read first, for example
+    /// with [`Error::Unreadable`]. Then nothing was changed. If the selection could not be set
+    /// back to what it was, that is [`Error::Cleanup`], and the errors of single counters are not
+    /// given. The camera may then keep another selection, which has no effect on images.
+    ///
+    /// If the board becomes unusable meanwhile, this call fails too. It begins no other
+    /// reading, but one that has begun can still end. Setting the selection back is still
+    /// tried. If that fails, the result is [`Error::Cleanup`] with both errors. If the first
+    /// reading had failed, it is [`Error::Several`] with both.
     pub fn link_errors(&self, channel: u32) -> Result<LinkErrors> {
         let channel = self.channel(channel)?;
         let _serialized = lock(&channel.control);
@@ -202,10 +206,17 @@ impl Board {
         let _stopped = self.keep_stopped(channel.camera.dma, 0..CHANNELS)?;
         let result = self.read_link_errors(channel);
         // Another channel can have made the board unusable meanwhile, whatever was read.
-        match self.driver.ownership().usable() {
-            Ok(()) => result,
-            Err(error) => Err(error.with_failures(Vec::from_iter(result.err()))),
-        }
+        let Err(unusable) = self.driver.ownership().usable() else {
+            return result;
+        };
+        Err(match result {
+            Ok(_) => unusable,
+            Err(Error::Cleanup { failures, .. }) => unusable.with_failures(failures),
+            // The first reading failed, before anything was selected.
+            Err(error) => Error::Several {
+                errors: vec![unusable, error],
+            },
+        })
     }
 
     fn read_link_errors(&self, channel: &Channel) -> Result<LinkErrors> {
@@ -230,7 +241,8 @@ impl Board {
                 }),
         });
         // On an unusable board too, because the camera outlives this process.
-        self.store(channel, SELECTOR, selected)?;
+        let restored = self.store(channel, SELECTOR, selected);
+        Error::from_failures(Vec::from_iter(restored.err()))?;
         Ok(LinkErrors {
             channel: dma,
             counts: counts.into(),
@@ -382,20 +394,34 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_that_does_not_come_back_is_an_error() {
+    fn a_selection_that_does_not_come_back_is_told_from_one_that_cannot_be_read() {
         let (sim, board) = board();
-        // After the states of the generators and the selection were read, and each counter
-        // was selected, checked and read.
-        sim.fail_call(14, -1015);
-        assert_eq!(
-            board.link_errors(1),
-            Err(Error::Rejected {
-                channel: 1,
-                parameter: SELECTOR.name(),
-                requested: Value::Text(COUNTERS[0].into()),
-                fault: fault(Operation::WriteParameter, Library::SisoGenicam, -1015),
-            })
-        );
+        let unreadable = Error::Unreadable {
+            channel: 1,
+            parameter: SELECTOR.name(),
+            fault: fault(Operation::ReadParameter, Library::SisoGenicam, -1015),
+        };
+        // After the states of the generators.
+        sim.fail_call(4, -1015);
+        assert_eq!(board.link_errors(1), Err(unreadable.clone()));
+
+        // After each counter was selected, checked and read.
+        let rejected = Error::Rejected {
+            channel: 1,
+            parameter: SELECTOR.name(),
+            requested: Value::Text(COUNTERS[0].into()),
+            fault: fault(Operation::WriteParameter, Library::SisoGenicam, -1015),
+        };
+        for (call, failure) in [(14, rejected), (15, unreadable)] {
+            sim.fail_call(call, -1015);
+            assert_eq!(
+                board.link_errors(1),
+                Err(Error::Cleanup {
+                    cause: None,
+                    failures: vec![failure],
+                })
+            );
+        }
     }
 
     #[test]
@@ -553,6 +579,8 @@ mod tests {
                     ) => {
                         assert!(matches!(**cause, Error::BoardUnusable { .. }), "{error}");
                         assert!(matches!(failures[..], [Error::Rejected { .. }]), "{error}");
+                        // It was only tried.
+                        assert_ne!(selected(&sim), Raw::Text(COUNTERS[0].into()));
                     }
                     _ => panic!("{error}"),
                 }
@@ -562,24 +590,41 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_selector_does_not_hide_an_unusable_board() {
-        let (sim, board) = board();
-        board.start(0, 3).unwrap();
-        sim.state().cameras[0].features.remove(SELECTOR.name());
-        sim.fail(Operation::StopDma, 0, -2042);
-        std::thread::scope(|scope| {
-            let hold = sim.hold(Operation::ReadParameter);
-            let reading = scope.spawn(|| board.link_errors(1));
-            hold.reached();
-            board.stop(0).unwrap_err();
-            drop(hold);
-            let result = reading.join().unwrap();
-            assert!(
-                matches!(result, Err(Error::BoardUnusable { .. })),
-                "{result:?}"
-            );
-        });
-        board.close().unwrap_err();
+    fn a_failed_first_reading_does_not_hide_an_unusable_board() {
+        for missing in [true, false] {
+            let (sim, board) = board();
+            board.start(0, 3).unwrap();
+            if missing {
+                sim.state().cameras[0].features.remove(SELECTOR.name());
+            } else {
+                sim.fail_parameter(Operation::ReadParameter, 1, SELECTOR.name(), -1015);
+            }
+            sim.fail(Operation::StopDma, 0, -2042);
+            let error = std::thread::scope(|scope| {
+                let hold = sim.hold(Operation::ReadParameter);
+                let reading = scope.spawn(|| board.link_errors(1));
+                hold.reached();
+                board.stop(0).unwrap_err();
+                drop(hold);
+                reading.join().unwrap().unwrap_err()
+            });
+            match (missing, &error) {
+                (true, Error::BoardUnusable { .. }) => {}
+                (false, Error::Several { errors }) => assert!(
+                    matches!(
+                        errors[..],
+                        [Error::BoardUnusable { .. }, Error::Unreadable { .. }]
+                    ),
+                    "{error}"
+                ),
+                _ => panic!("{error}"),
+            }
+            // Nothing had been changed.
+            let text = error.to_string();
+            assert!(!text.contains("cleanup failed"), "{text}");
+            assert_eq!(text.contains(SELECTOR.name()), !missing, "{text}");
+            board.close().unwrap_err();
+        }
     }
 
     #[test]

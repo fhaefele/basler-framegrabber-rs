@@ -171,8 +171,13 @@ pub enum Error {
         name: &'static str,
         cause: Box<Error>,
     },
-    /// Stopping or releasing failed in these places. `cause` is the error that made
-    /// the cleanup necessary, if there was one.
+    /// These failed in the same call, none because of another, and nothing had to be undone.
+    Several {
+        errors: Vec<Error>,
+    },
+    /// Stopping or releasing failed in these places, or a camera's selection of an error
+    /// counter could not be set back. `cause` is the error that made the cleanup necessary or
+    /// came before it, if there was one.
     Cleanup {
         cause: Option<Box<Error>>,
         failures: Vec<Error>,
@@ -384,6 +389,14 @@ impl fmt::Display for Value {
     }
 }
 
+fn write_list(f: &mut fmt::Formatter<'_>, errors: &[Error]) -> fmt::Result {
+    for (index, error) in errors.iter().enumerate() {
+        let separator = if index == 0 { "" } else { "; " };
+        write!(f, "{separator}{error}")?;
+    }
+    Ok(())
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -537,12 +550,9 @@ impl fmt::Display for Error {
                     write!(f, "{cause}; ")?;
                 }
                 f.write_str("cleanup failed: ")?;
-                for (index, failure) in failures.iter().enumerate() {
-                    let separator = if index == 0 { "" } else { "; " };
-                    write!(f, "{separator}{failure}")?;
-                }
-                Ok(())
+                write_list(f, failures)
             }
+            Self::Several { errors } => write_list(f, errors),
         }
     }
 }
