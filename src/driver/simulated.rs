@@ -831,6 +831,7 @@ impl Driver for Simulated {
         self.set_feature(camera, name, Raw::Bool(value))
     }
     fn enumeration(&self, camera: &CameraHandle, name: &str) -> Call<String> {
+        self.pause(Operation::ReadParameter);
         match self.feature(camera, name)? {
             Raw::Text(v) => Ok(v),
             _ => Err(camera_fault(Operation::ReadParameter, -1990)),

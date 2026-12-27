@@ -181,13 +181,24 @@ impl Board {
     /// because the vendor does not document how to tell the two cases apart.
     ///
     /// This call itself fails if the camera's selection could not be read, or not be set back
-    /// to what it was. The selection has no effect on images. If the board becomes unusable
-    /// meanwhile, this call fails and reads no more counters, but still sets the selection back.
+    /// to what it was. Then the errors of single counters are not given. The selection has no
+    /// effect on images. If the board becomes unusable meanwhile, this call fails too. It
+    /// begins no other reading, but one that has begun can still end, and the selection is
+    /// still set back.
     pub fn link_errors(&self, channel: u32) -> Result<LinkErrors> {
         let channel = self.channel(channel)?;
-        let dma = channel.camera.dma;
         let _serialized = lock(&channel.control);
         self.driver.ownership().usable()?;
+        let result = self.read_link_errors(channel);
+        // Another channel can have made the board unusable meanwhile, whatever was read.
+        match self.driver.ownership().usable() {
+            Ok(()) => result,
+            Err(error) => Err(error.with_failures(Vec::from_iter(result.err()))),
+        }
+    }
+
+    fn read_link_errors(&self, channel: &Channel) -> Result<LinkErrors> {
+        let dma = channel.camera.dma;
         let selected = match self.load(channel, SELECTOR) {
             Err(Error::Unreadable { fault, .. }) if fault.code == INVALID_FEATURE => {
                 return Ok(LinkErrors {
@@ -208,11 +219,8 @@ impl Board {
                 }),
         });
         // On an unusable board too, because the camera outlives this process.
-        let restored = self.store(channel, SELECTOR, selected);
-        if let Err(error) = self.driver.ownership().usable() {
-            return Err(error.with_failures(Vec::from_iter(restored.err())));
-        }
-        restored.map(|_| LinkErrors {
+        self.store(channel, SELECTOR, selected)?;
+        Ok(LinkErrors {
             channel: dma,
             counts: counts.into(),
         })
@@ -455,13 +463,38 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_selector_does_not_hide_an_unusable_board() {
+        let (sim, board) = board();
+        board.start(0, 3).unwrap();
+        sim.state().cameras[0].features.remove(SELECTOR.name());
+        sim.fail(Operation::StopDma, 0, -2042);
+        std::thread::scope(|scope| {
+            let hold = sim.hold(Operation::ReadParameter);
+            let reading = scope.spawn(|| board.link_errors(1));
+            hold.reached();
+            board.stop(0).unwrap_err();
+            drop(hold);
+            let result = reading.join().unwrap();
+            assert!(
+                matches!(result, Err(Error::BoardUnusable { .. })),
+                "{result:?}"
+            );
+        });
+        board.close().unwrap_err();
+    }
+
+    #[test]
     fn a_second_reading_waits_for_the_first() {
         let (sim, board) = board();
         std::thread::scope(|scope| {
-            // Between the selection of a counter and its value.
-            let hold = sim.hold(Operation::ReadParameter);
+            let mut hold = sim.hold(Operation::ReadParameter);
             let first = scope.spawn(|| board.link_errors(1).unwrap());
             hold.reached();
+            // The old selection is read, then the new one, and then the value.
+            for _ in 0..2 {
+                hold = sim.hold(Operation::ReadParameter);
+                hold.reached();
+            }
             let second = scope.spawn(|| board.link_errors(1).unwrap());
             std::thread::sleep(Duration::from_millis(50));
             assert!(!second.is_finished(), "it can select another counter");
