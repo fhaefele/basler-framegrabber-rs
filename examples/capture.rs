@@ -15,10 +15,13 @@
 //! The program can be killed at any time if another process keeps the device open, see
 //! the documentation of the crate. The generator then runs until the board is opened
 //! again, with both outputs at ground.
+#[path = "shared/link_errors.rs"]
+pub mod link_errors;
 pub mod shared;
 
 use basler_framegrabber::parameter::*;
 use basler_framegrabber::{Board, Count, Counter, Error, Frame, Image, LinkErrors, Wait};
+use link_errors::link_error_rise;
 use shared::{Outcome, Pair, Pixels, Setup, moving_pattern, test_board};
 use std::cell::Cell;
 use std::ops::Deref;
@@ -673,38 +676,6 @@ impl<'a> Rig<'a> {
         }
         Ok(())
     }
-}
-
-/// With every error of both readings, because one of them can say that the camera was left with
-/// a changed setting. The second reading can be missing.
-pub fn link_error_rise(
-    channel: u32,
-    before: Result<LinkErrors, Error>,
-    after: Option<Result<LinkErrors, Error>>,
-) -> String {
-    let rise = match (&before, &after) {
-        (Ok(before), Some(Ok(after))) => after.since(before).to_string(),
-        (_, None) => "unknown, because they were not read again".into(),
-        _ => "unknown, because a reading failed".into(),
-    };
-    let mut line =
-        format!("DMA {channel}: errors of the link that the camera counted meanwhile: {rise}");
-    for (name, reading) in [("first", Some(before)), ("second", after)] {
-        let errors = match reading {
-            Some(Ok(reading)) => {
-                let counts = reading.counts().iter();
-                counts
-                    .filter_map(|count| count.count.clone().err())
-                    .collect()
-            }
-            Some(Err(error)) => vec![error],
-            None => vec![],
-        };
-        for error in errors {
-            line += &format!("; {name} reading: {error}");
-        }
-    }
-    line
 }
 
 struct Copied<'a> {

@@ -13,8 +13,9 @@ use std::time::Duration;
 #[path = "../examples/capture.rs"]
 mod capture;
 
+use capture::link_errors::link_error_rise;
 use capture::shared::{Outcome, Setup};
-use capture::{Rig, Times, even_move, link_error_rise, longest, outer_rows_match};
+use capture::{Rig, Times, even_move, longest, outer_rows_match};
 
 const WIDTH: usize = 64;
 const HEIGHT: usize = 4;
