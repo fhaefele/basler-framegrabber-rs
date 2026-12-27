@@ -151,9 +151,9 @@ impl Board {
     /// wrong. These counters of the camera may show more.
     ///
     /// They are `ConnectionLockLoss`, `ControlPacketCrc` and `DuplicatedCharactersUncorrected`.
-    /// The vendor's [reference] names these three for all its CoaXPress cameras, but does not
-    /// explain which event each one counts. If a camera has another counter, it is not seen
-    /// here. A camera without any gives an empty list.
+    /// The vendor's [reference] names these three for its ace 2, boost and racer 2 cameras with
+    /// CoaXPress, but does not explain which event each one counts. If a camera has another
+    /// counter, it is not seen here. A camera without any gives an empty list.
     ///
     /// [reference]: https://docs.baslerweb.com/pylonapi/net/T_Basler_Pylon_PLCamera_CxpErrorCounterSelectorEnum
     ///
