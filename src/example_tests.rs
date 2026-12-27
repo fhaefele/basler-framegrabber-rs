@@ -46,6 +46,8 @@ enum Wrong {
     RunsAfter(u32),
     /// The same, and the generator of the first camera cannot be stopped.
     StuckAfter(u32),
+    /// This cannot be read on this channel.
+    Unreadable(u32, &'static str),
 }
 
 /// Runs a test with two cameras that send a moving gradient. Each start of the generator
@@ -139,8 +141,12 @@ fn with_cameras(
         rate: RATE,
     };
     let result = Rig::start(&board, &setup).and_then(|rig| {
-        if let Wrong::RunsBefore(generator) = wrong {
-            report(&sim, generator, TriggerState::Active);
+        match wrong {
+            Wrong::RunsBefore(generator) => report(&sim, generator, TriggerState::Active),
+            Wrong::Unreadable(channel, name) => {
+                sim.fail_parameter(Operation::ReadParameter, channel, name, -2070);
+            }
+            _ => {}
         }
         test(&rig)
     });
@@ -361,7 +367,7 @@ fn link_errors_must_be_readable_before_and_after_the_pulses() {
         let error = with_cameras(wrong, vec![], |rig| rig.capture(5));
         let error = error.unwrap_err().to_string();
         for part in [
-            "link errors were refused although no pulses were sent",
+            "link errors could not be read although no pulses were sent",
             &format!("; {reading} reading: DMA channel 1: "),
             &format!("; {reading} reading: DMA channel 0: "),
             "stop the triggers of channel 3",
@@ -369,6 +375,17 @@ fn link_errors_must_be_readable_before_and_after_the_pulses() {
             assert!(error.contains(part), "{part}: {error}");
         }
     }
+}
+
+#[test]
+fn a_reading_has_to_reach_the_camera_but_can_fail_there() {
+    let capture = |wrong| with_cameras(wrong, vec![], |rig| rig.capture(5));
+    let error = capture(Wrong::Unreadable(3, "TriggerState")).unwrap_err();
+    let error = error.to_string();
+    let expected = "link errors could not be read although no pulses were sent";
+    assert!(error.contains(expected), "{error}");
+    capture(Wrong::Unreadable(1, "CxpErrorCounterSelector")).unwrap();
+    capture(Wrong::Unreadable(1, "CxpErrorCounterValue")).unwrap();
 }
 
 #[test]

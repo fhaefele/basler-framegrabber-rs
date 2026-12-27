@@ -126,6 +126,17 @@ fn run(board: &Board, settings: &Settings) -> Outcome<()> {
     rig.restart()
 }
 
+/// Whether a failed reading of link errors got as far as the camera. Then the link can be the
+/// reason, which is only a measurement here.
+fn reached_camera(error: &Error) -> bool {
+    match error {
+        Error::Unreadable { parameter, .. } => *parameter == "CxpErrorCounterSelector",
+        // The selection could not be set back.
+        Error::Cleanup { .. } => true,
+        _ => false,
+    }
+}
+
 impl<'a> Deref for Rig<'a> {
     type Target = Pair<'a>;
 
@@ -380,8 +391,9 @@ impl<'a> Rig<'a> {
             true => self.link_errors().map(Some),
             false => [None, None],
         };
-        let mut readings = link_errors.iter().chain(after.iter().flatten());
-        let refused = readings.any(|reading| matches!(reading, Err(Error::TriggersRunning { .. })));
+        let readings = link_errors.iter().chain(after.iter().flatten());
+        let mut errors = readings.filter_map(|reading| reading.as_ref().err());
+        let not_asked = errors.any(|error| !reached_camera(error));
         let link_errors: Vec<_> = self
             .channels
             .into_iter()
@@ -391,8 +403,8 @@ impl<'a> Rig<'a> {
             .collect();
         let failures = [captured.err(), ended.err()].into_iter().flatten();
         let mut failures: Vec<_> = failures.map(|error| error.to_string()).collect();
-        if refused {
-            failures.push("link errors were refused although no pulses were sent".into());
+        if not_asked {
+            failures.push("link errors could not be read although no pulses were sent".into());
         }
         if !failures.is_empty() {
             // A bad link is a likely reason for a missing image.
