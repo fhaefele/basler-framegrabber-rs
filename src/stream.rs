@@ -248,7 +248,7 @@ impl fmt::Debug for Image<'_> {
 }
 
 /// Generators that do not start as long as this exists.
-struct StoppedGenerators<'a> {
+pub(crate) struct StoppedGenerators<'a> {
     board: &'a Board,
     channels: Vec<u32>,
 }
@@ -256,7 +256,7 @@ struct StoppedGenerators<'a> {
 impl Drop for StoppedGenerators<'_> {
     fn drop(&mut self) {
         for channel in &self.channels {
-            lock(self.board.generator(*channel)).starts -= 1;
+            lock(self.board.generator(*channel)).kept_stopped -= 1;
         }
     }
 }
@@ -352,8 +352,7 @@ impl Board {
         lock(&channel.stream).as_ref().is_some_and(Stream::may_run)
     }
 
-    /// Checks the channel's own generator and those that its camera listens to, and lets
-    /// none start until the result is dropped. They can still be stopped meanwhile.
+    /// Keeps the channel's own generator stopped, and those that its camera listens to.
     fn keep_triggers_stopped(&self, channel: &Channel) -> Result<StoppedGenerators<'_>> {
         let dma = channel.camera.dma;
         // An unknown source could be a generator that runs.
@@ -375,6 +374,17 @@ impl Board {
             Reading::Unlisted(value) => return Err(unknown(parameter.name(), value)),
         };
         let feeding = [start, end].into_iter().flatten();
+        let feeding = feeding.map(|generator| generator.channel());
+        self.keep_stopped(dma, [dma].into_iter().chain(feeding))
+    }
+
+    /// Checks that these generators are stopped, and lets none start until the result is
+    /// dropped. They can still be stopped meanwhile. `channel` is the one that needs it.
+    pub(crate) fn keep_stopped(
+        &self,
+        channel: u32,
+        generators: impl IntoIterator<Item = u32>,
+    ) -> Result<StoppedGenerators<'_>> {
         let stopped = self
             .driver
             .code(Symbol::TriggerState(TriggerState::SyncStop));
@@ -382,10 +392,7 @@ impl Board {
             board: self,
             channels: vec![],
         };
-        for generator in [dma]
-            .into_iter()
-            .chain(feeding.map(|generator| generator.channel()))
-        {
+        for generator in generators {
             let mut locked = lock(self.generator(generator));
             let state = self
                 .driver
@@ -396,12 +403,9 @@ impl Board {
                     fault,
                 })?;
             if state != stopped {
-                return Err(Error::TriggersRunning {
-                    channel: dma,
-                    generator,
-                });
+                return Err(Error::TriggersRunning { channel, generator });
             }
-            locked.starts += 1;
+            locked.kept_stopped += 1;
             kept.channels.push(generator);
         }
         Ok(kept)
@@ -1433,7 +1437,7 @@ mod tests {
         // The start has to stop the camera first.
         let meanwhile = || {
             for channel in [0, 1] {
-                let refused = Err(Error::StartInProgress { channel });
+                let refused = Err(Error::TriggersKeptStopped { channel });
                 assert_eq!(switch(channel, TriggerState::Active), refused);
                 assert_eq!(switch(channel, TriggerState::SyncStop), Ok(()));
             }
