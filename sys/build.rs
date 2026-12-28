@@ -32,12 +32,15 @@ mod generate {
         // A custom installation need not name its version. Board::open checks
         // the loaded library even when the build directory looks supported.
         fn named(path: &Path) -> Option<&str> {
-            path.file_name()?.to_str()?.strip_prefix("FramegrabberSDK")
+            path.file_name()?
+                .to_str()?
+                .strip_prefix("FramegrabberSDK")
+                .filter(|v| !v.is_empty())
         }
         let real = sdk.canonicalize().ok();
         if let Some(version) = real.as_deref().and_then(named).or_else(|| named(&sdk)) {
             assert!(
-                super::version::supports_sdk(&version),
+                super::version::supports_sdk(version),
                 "unsupported Framegrabber SDK {version}. Set BASLER_FG_SDK_DIR to SDK 5.11.10 or later"
             );
         }
