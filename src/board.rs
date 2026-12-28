@@ -174,6 +174,31 @@ impl Board {
         Self::open_with(driver::installed()?, expected, required)
     }
 
+    /// Opens the board and lists camera identities without connecting the cameras.
+    ///
+    /// The returned vector holds the cameras found by one port scan. A camera may
+    /// identify itself even if connecting to its GenICam features would fail.
+    /// [`Board::cameras`] is empty on this board. It has no connected channels, so
+    /// channel settings and acquisition return [`Error::UnknownChannel`]. Board-wide
+    /// front connector settings remain available.
+    ///
+    /// The same ownership, board serial check and output reset as [`Board::open`]
+    /// apply. This consumes the process's one opening. Release the board with
+    /// [`Board::close`] and check the result even when the vector is empty.
+    pub fn scan(expected: Option<&str>) -> std::result::Result<(Self, Vec<Camera>), OpenFailure> {
+        Self::scan_with(driver::installed()?, expected)
+    }
+
+    fn scan_with(
+        driver: Arc<dyn Driver>,
+        expected: Option<&str>,
+    ) -> std::result::Result<(Self, Vec<Camera>), OpenFailure> {
+        Self::initialize(driver, |board| {
+            let found = board.discover(expected, &[])?;
+            Ok(found.into_iter().map(|(camera, _)| camera).collect())
+        })
+    }
+
     pub(crate) fn open_with(
         driver: Arc<dyn Driver>,
         expected: Option<&str>,
@@ -186,6 +211,15 @@ impl Board {
         {
             return Err(Error::InvalidSelection.into());
         }
+        Self::initialize(driver, |board| board.connect(expected, required)).map(|(board, ())| board)
+    }
+
+    /// Both ways of opening consume the same ownership and report any failure
+    /// together with the result of releasing the partially initialized board.
+    fn initialize<T>(
+        driver: Arc<dyn Driver>,
+        setup: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> std::result::Result<(Self, T), OpenFailure> {
         driver.ownership().take()?;
         let mut board = Self {
             driver,
@@ -202,8 +236,8 @@ impl Board {
             model: String::new(),
             version: String::new(),
         };
-        match board.connect(expected, required) {
-            Ok(()) => Ok(board),
+        match setup(&mut board) {
+            Ok(result) => Ok((board, result)),
             Err(cause) => {
                 let error = cause.with_failures(board.release());
                 let outputs = if !board.touched {
@@ -218,7 +252,11 @@ impl Board {
         }
     }
 
-    fn connect(&mut self, expected: Option<&str>, required: &[String]) -> Result<()> {
+    fn discover(
+        &mut self,
+        expected: Option<&str>,
+        required: &[String],
+    ) -> Result<Vec<(Camera, CameraHandle)>> {
         let driver = self.driver.clone();
         driver.initialize_libraries()?;
         self.libraries = true;
@@ -272,9 +310,13 @@ impl Board {
         }
         let control = driver.open_camera_control(grabber)?;
         let control = self.camera_control.insert(control);
-        for (camera, handle) in find_cameras(&*driver, control, required)? {
+        find_cameras(&*driver, control, required)
+    }
+
+    fn connect(&mut self, expected: Option<&str>, required: &[String]) -> Result<()> {
+        for (camera, handle) in self.discover(expected, required)? {
             if required.is_empty() || required.contains(&camera.serial) {
-                driver
+                self.driver
                     .connect_camera(&handle)
                     .map_err(|fault| fault.on(camera.dma))?;
                 self.channels.push(Channel {
@@ -532,6 +574,12 @@ mod tests {
             .expect("the board must not open")
     }
 
+    fn scan_failure(sim: &Arc<Simulated>, expected: Option<&str>) -> OpenFailure {
+        Board::scan_with(sim.clone(), expected)
+            .err()
+            .expect("the scan must fail")
+    }
+
     fn open_error(sim: &Arc<Simulated>, required: &[&str]) -> Error {
         open_failure(sim, required).error
     }
@@ -553,6 +601,93 @@ mod tests {
         assert_eq!(found, [("cam-x", 1, 0), ("cam-y", 0, 3)]);
         assert_eq!(board.serial, "ab12");
         board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn scan_reports_identities_without_connecting_or_configuring_channels() {
+        let sim = Simulated::new(pair());
+        let (board, found) = Board::scan_with(sim.clone(), Some("ab12")).unwrap();
+        assert_eq!(board.serial, "ab12");
+        let ids: Vec<_> = found
+            .iter()
+            .map(|c| (c.serial.as_str(), c.dma, c.port))
+            .collect();
+        assert_eq!(ids, [("cam-x", 1, 0), ("cam-y", 0, 3)]);
+        assert!(found.iter().all(|c| c.model == "simulated camera"));
+        assert_eq!(board.cameras().count(), 0);
+        assert_eq!(board.start(1, 2), Err(Error::UnknownChannel { channel: 1 }));
+        assert!(outputs_are_grounded(&sim));
+        assert_eq!(open_error(&sim, &[]), Error::BoardInUse);
+        board.close().unwrap();
+        assert_eq!(open_error(&sim, &[]), Error::BoardClosed);
+        sim.assert_released();
+
+        // The entire discovery sequence must match an ordinary open through
+        // identification. The only step that follows is release.
+        let steps = sim.take_all_steps();
+        let full = Simulated::new(pair());
+        Board::open_with(full.clone(), Some("ab12"), &[])
+            .unwrap()
+            .close()
+            .unwrap();
+        let calls = full.take_all_steps();
+        let connected = calls
+            .iter()
+            .position(|s| s.operation == Operation::ConnectCamera)
+            .unwrap();
+        assert_eq!(steps[..connected], calls[..connected]);
+        assert_eq!(summary(&steps[connected..]), ["free the grabber"]);
+        full.assert_released();
+    }
+
+    #[test]
+    fn scan_refuses_the_wrong_board_before_opening_and_after_reset() {
+        for (expected, outputs) in [
+            ("cd34", OutputState::Untouched),
+            ("ab12", OutputState::Grounded),
+        ] {
+            let sim = Simulated::new(pair());
+            sim.state().grabber_serial = 0xab13;
+            let failure = scan_failure(&sim, Some(expected));
+            assert!(matches!(failure.error, Error::UnexpectedBoard { .. }));
+            assert_eq!(failure.outputs, outputs);
+            assert!(
+                !sim.take_steps()
+                    .iter()
+                    .any(|s| s.operation == Operation::ScanPorts)
+            );
+            sim.assert_released();
+        }
+    }
+
+    #[test]
+    fn scan_stops_before_search_if_output_readback_fails() {
+        let sim = Simulated::new(pair());
+        sim.state()
+            .stuck
+            .insert((0, "FrontOutput1".to_owned()), Raw::Word(60));
+        let failure = scan_failure(&sim, None);
+        assert_eq!(failure.outputs, OutputState::Unknown);
+        assert!(
+            !sim.take_steps()
+                .iter()
+                .any(|s| s.operation == Operation::ScanPorts)
+        );
+        sim.assert_released();
+    }
+
+    #[test]
+    fn empty_scan_still_reports_a_failed_release() {
+        let sim = Simulated::new(vec![]);
+        let (board, cameras) = Board::scan_with(sim.clone(), None).unwrap();
+        assert!(cameras.is_empty());
+        sim.fail(Operation::FreeGrabber, None, -28);
+        assert!(matches!(
+            board.close(),
+            Err(Error::Cleanup { cause: None, .. })
+        ));
+        assert!(matches!(open_error(&sim, &[]), Error::BoardUnusable { .. }));
         sim.assert_released();
     }
 
@@ -675,16 +810,23 @@ mod tests {
 
     #[test]
     fn contradictory_camera_mappings_are_refused() {
-        for second in [
-            camera("cam-x", 0, 3),
-            camera("cam-y", 1, 3),
-            camera("cam-y", 0, 0),
-            camera("cam-y", 4, 3),
-            camera("cam-y", 0, 4),
-            camera("", 0, 3),
+        for (serial, dma, port) in [
+            ("cam-x", 0, 3),
+            ("cam-y", 1, 3),
+            ("cam-y", 0, 0),
+            ("cam-y", 4, 3),
+            ("cam-y", 0, 4),
+            ("", 0, 3),
         ] {
-            let sim = Simulated::new(vec![camera("cam-x", 1, 0), second]);
+            let pair = || Simulated::new(vec![camera("cam-x", 1, 0), camera(serial, dma, port)]);
+            let sim = pair();
             assert_eq!(open_error(&sim, &[]), Error::AmbiguousCameras);
+            sim.assert_released();
+
+            let sim = pair();
+            let failure = scan_failure(&sim, None);
+            assert_eq!(failure.error, Error::AmbiguousCameras);
+            assert_eq!(failure.outputs, OutputState::Grounded);
             sim.assert_released();
         }
     }
@@ -989,24 +1131,32 @@ mod tests {
 
     #[test]
     fn a_failed_release_after_a_failed_open_keeps_both_errors() {
-        let sim = Simulated::new(pair());
-        sim.fail(Operation::ScanPorts, None, -1015);
-        sim.fail(Operation::FreeGrabber, None, -28);
+        let failing = || {
+            let sim = Simulated::new(pair());
+            sim.fail(Operation::ScanPorts, None, -1015);
+            sim.fail(Operation::FreeGrabber, None, -28);
+            sim
+        };
         let on_board = |operation, library, code| Error::Driver {
             channel: None,
             fault: fault(operation, library, code),
         };
-        assert_eq!(
-            open_error(&sim, &[]),
-            Error::Cleanup {
-                cause: Some(Box::new(on_board(
-                    Operation::ScanPorts,
-                    Library::SisoGenicam,
-                    -1015
-                ))),
-                failures: vec![on_board(Operation::FreeGrabber, Library::Fglib5, -28)],
-            }
-        );
+        let expected = Error::Cleanup {
+            cause: Some(Box::new(on_board(
+                Operation::ScanPorts,
+                Library::SisoGenicam,
+                -1015,
+            ))),
+            failures: vec![on_board(Operation::FreeGrabber, Library::Fglib5, -28)],
+        };
+        let sim = failing();
+        assert_eq!(open_error(&sim, &[]), expected);
+        sim.assert_released();
+        let sim = failing();
+        let failure = scan_failure(&sim, None);
+        assert_eq!(failure.error, expected);
+        assert_eq!(failure.outputs, OutputState::Grounded);
+        sim.assert_released();
     }
 
     #[test]
