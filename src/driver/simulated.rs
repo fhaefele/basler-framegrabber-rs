@@ -225,7 +225,7 @@ impl Simulated {
             ownership: Ownership::new(),
             events: EventCounts::new(),
             state: Mutex::new(State {
-                version: "5.11.0.0".into(),
+                version: "5.11.10.0".into(),
                 board_count: "1".into(),
                 board_serial: "0xAB12".into(),
                 model: "imaWorx CXP-12 Quad".into(),

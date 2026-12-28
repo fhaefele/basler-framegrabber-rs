@@ -7,8 +7,16 @@ fn main() {
 }
 
 #[cfg(feature = "sdk")]
+#[path = "src/version.rs"]
+mod version;
+
+#[cfg(feature = "sdk")]
 mod generate {
-    use std::{env, path::PathBuf, process::Command};
+    use std::{
+        env,
+        path::{Path, PathBuf},
+        process::Command,
+    };
 
     pub fn run() {
         println!("cargo:rerun-if-env-changed=BASLER_FG_SDK_DIR");
@@ -21,6 +29,21 @@ mod generate {
             Ok("x86_64-unknown-linux-gnu"),
             "the SDK driver supports Linux on x86-64 only"
         );
+        // A custom installation need not name its version. Board::open checks
+        // the loaded library even when the build directory looks supported.
+        fn named(path: &Path) -> Option<&str> {
+            path.file_name()?
+                .to_str()?
+                .strip_prefix("FramegrabberSDK")
+                .filter(|v| !v.is_empty())
+        }
+        let real = sdk.canonicalize().ok();
+        if let Some(version) = real.as_deref().and_then(named).or_else(|| named(&sdk)) {
+            assert!(
+                super::version::supports_sdk(version),
+                "unsupported Framegrabber SDK {version}. Set BASLER_FG_SDK_DIR to SDK 5.11.10 or later"
+            );
+        }
         let include = sdk.join("include");
         println!(
             "cargo:rustc-link-search=native={}",
