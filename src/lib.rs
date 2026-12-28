@@ -53,7 +53,7 @@
 //!
 //! - One imaWorx CXP-12 Quad per computer with the applet [`APPLET`]
 //! - Up to four CoaXPress cameras in Mono8, Mono10 or Mono12
-//! - Linux on x86-64 with Framegrabber SDK 5.11 and its driver
+//! - Linux on x86-64 with Framegrabber SDK 5.11.10 or later and its driver
 //!
 //! [`Board::open`] refuses other boards, applets and SDK versions.
 //!
@@ -67,7 +67,7 @@
 //! headers.
 //!
 //! ```sh
-//! export BASLER_FG_SDK_DIR=/opt/Basler/FramegrabberSDK5.11.5.78961
+//! export BASLER_FG_SDK_DIR=/opt/Basler/FramegrabberSDK5.11.10.81396
 //! export LD_LIBRARY_PATH=$BASLER_FG_SDK_DIR/lib64:$BASLER_FG_SDK_DIR/bin/impl
 //! cargo build --features sdk
 //! ```
@@ -123,6 +123,10 @@ pub mod parameter;
 #[cfg(test)]
 mod steps;
 mod stream;
+#[path = "../sys/src/version.rs"]
+mod version;
+
+pub use version::supports_sdk;
 
 pub use board::{Board, Camera};
 pub use counter::{Count, Counter, CounterWidth};
