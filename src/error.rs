@@ -444,7 +444,10 @@ impl fmt::Display for Error {
                 "the frame grabber is unusable until this process ends: {cause}"
             ),
             Self::UnsupportedSdk { version } => {
-                write!(f, "unsupported Framegrabber SDK {version}, need 5.11")
+                write!(
+                    f,
+                    "unsupported Framegrabber SDK {version}, need 5.11.10 or later"
+                )
             }
             Self::BoardCount { found } => write!(f, "expected one frame grabber, found {found}"),
             Self::UnsupportedBoard { model } => write!(f, "unsupported frame grabber {model}"),

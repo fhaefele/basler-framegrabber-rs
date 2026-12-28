@@ -261,7 +261,7 @@ impl Board {
         driver.initialize_libraries()?;
         self.libraries = true;
         self.version = driver.version()?;
-        if !self.version.starts_with("5.11.") {
+        if !crate::supports_sdk(&self.version) {
             return Err(Error::UnsupportedSdk {
                 version: self.version.clone(),
             });
@@ -832,13 +832,32 @@ mod tests {
     }
 
     #[test]
+    fn the_loaded_sdk_is_checked_before_the_board_is_touched() {
+        let sim = Simulated::new(pair());
+        sim.state().version = "5.11.5.78961".into();
+        let failure = open_failure(&sim, &[]);
+        assert_eq!(failure.outputs, OutputState::Untouched);
+        assert!(failure.error.to_string().contains("5.11.10 or later"));
+        sim.assert_released();
+
+        for version in ["5.11.10.81396-b816d1532", "5.12.0.0"] {
+            let sim = Simulated::new(pair());
+            sim.state().version = version.into();
+            let board = Board::open_with(sim.clone(), None, &[]).unwrap();
+            assert_eq!(board.version, version);
+            drop(board);
+            sim.assert_released();
+        }
+    }
+
+    #[test]
     fn unsupported_installations_are_told_apart() {
         type Change = fn(&mut State);
         let cases: [(Change, Error); 5] = [
             (
-                |s| s.version = "5.12.0.0".into(),
+                |s| s.version = "5.11.9.99999".into(),
                 Error::UnsupportedSdk {
-                    version: "5.12.0.0".into(),
+                    version: "5.11.9.99999".into(),
                 },
             ),
             (
