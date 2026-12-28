@@ -33,7 +33,8 @@ maximum sustained rate nor a speed advantage over pylon.
 
 With Rust 1.100 or later, run `cargo test --locked --workspace` in this checkout without
 a board or SDK. Run `cargo doc --no-deps --open` for the API reference.
-By default, opening a board returns `Error::BuiltWithoutSdk`.
+Without the `sdk` feature, `Board::open` returns an `OpenFailure` whose `error` field
+is `Error::BuiltWithoutSdk`.
 
 For hardware access, install **Basler Framegrabber SDK 5.11.10 or later** with its
 headers and the menable driver. The build uses libclang and a C compiler to generate
