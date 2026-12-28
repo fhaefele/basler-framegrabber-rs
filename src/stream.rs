@@ -17,6 +17,8 @@ pub(crate) struct Stream {
     memory: Memory,
     /// Number of the last delivered image, 0 before the first.
     last: u64,
+    /// Local time of the last delivery if that call asked for cadence polling.
+    last_receipt: Option<Instant>,
     phase: Phase,
     /// Tells this acquisition from later ones on the same channel.
     start: u64,
@@ -52,6 +54,7 @@ impl Stream {
         Self {
             memory,
             last: 0,
+            last_receipt: None,
             phase: Phase::Starting,
             start,
             session,
@@ -83,6 +86,25 @@ const SETTLING_TIME: Duration = Duration::from_millis(100);
 /// How often a waiting call looks for an image. The vendor's own wait uses a whole
 /// processor core and cannot tell a stop from its time limit.
 const POLL_INTERVAL: Duration = Duration::from_micros(250);
+
+/// Poll more often just around the expected arrival. Fall back to the usual
+/// interval if the image stays away.
+fn poll_interval(previous: Option<Instant>, period: Option<Duration>, now: Instant) -> Duration {
+    let (Some(previous), Some(period)) = (previous, period) else {
+        return POLL_INTERVAL;
+    };
+    let elapsed = now.duration_since(previous);
+    let early = Duration::from_micros(350);
+    let late = Duration::from_micros(200);
+    let short = Duration::from_micros(10);
+    if elapsed > period.saturating_add(late) {
+        return POLL_INTERVAL;
+    }
+    period
+        .saturating_sub(elapsed)
+        .saturating_sub(early)
+        .clamp(short, POLL_INTERVAL)
+}
 
 /// The size in pixels and the pixel format of images from one camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,7 +148,7 @@ pub struct Frame {
     pub bytes: usize,
 }
 
-/// The result of [`Board::wait_image`].
+/// The result of [`Board::wait_image`] or [`Board::wait_image_with_cadence`].
 #[derive(Debug)]
 #[must_use]
 pub enum Wait<'a> {
@@ -696,7 +718,8 @@ impl Board {
     pub fn try_image(&self, channel: u32) -> Result<Option<Image<'_>>> {
         let channel = self.channel(channel)?;
         let mut stream = lock(&channel.stream);
-        self.take(channel, running(stream.as_mut(), channel.camera.dma)?)
+        let stream = running(stream.as_mut(), channel.camera.dma)?;
+        self.take(channel, stream, false)
     }
 
     /// Takes the oldest image, and waits for one until `deadline` if there is none.
@@ -740,6 +763,29 @@ impl Board {
     #[doc = include_str!("receive_pair.rs")]
     /// ```
     pub fn wait_image(&self, channel: u32, deadline: Instant) -> Result<Wait<'_>> {
+        self.wait(channel, deadline, None)
+    }
+
+    /// Like [`Board::wait_image`], but shorten the sleep between empty polls near
+    /// the expected arrival of the next image. This can cost more CPU time.
+    ///
+    /// The prediction is one `period` after the last image was received locally
+    /// on this channel, independent of the board clock. Until this method returns
+    /// an image, after a restart or after another method takes an image, the
+    /// interval is the usual 250 µs. It falls to 10 µs near the prediction and
+    /// returns to 250 µs if the image is over 200 µs late.
+    ///
+    /// This changes only the software sleep. The driver timeout stays disabled.
+    pub fn wait_image_with_cadence(
+        &self,
+        channel: u32,
+        deadline: Instant,
+        period: Duration,
+    ) -> Result<Wait<'_>> {
+        self.wait(channel, deadline, Some(period))
+    }
+
+    fn wait(&self, channel: u32, deadline: Instant, period: Option<Duration>) -> Result<Wait<'_>> {
         let channel = self.channel(channel)?;
         // Another thread may have stopped the channel since the last wait.
         let start = match lock(&channel.stream).as_mut() {
@@ -754,19 +800,26 @@ impl Board {
             let Some(stream) = slot.as_mut().filter(same) else {
                 return Ok(Wait::Stopped);
             };
-            if let Some(image) = self.take(channel, stream)? {
+            if let Some(image) = self.take(channel, stream, period.is_some())? {
                 return Ok(Wait::Image(image));
             }
+            let previous = stream.last_receipt;
             drop(slot);
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            let now = Instant::now();
+            if now >= deadline {
                 return Ok(Wait::TimedOut);
             }
-            std::thread::sleep(remaining.min(POLL_INTERVAL));
+            let interval = poll_interval(previous, period, now);
+            std::thread::sleep(interval.min(deadline - now));
         }
     }
 
-    fn take<'a>(&'a self, channel: &'a Channel, stream: &mut Stream) -> Result<Option<Image<'a>>> {
+    fn take<'a>(
+        &'a self,
+        channel: &'a Channel,
+        stream: &mut Stream,
+        track_receipt: bool,
+    ) -> Result<Option<Image<'a>>> {
         let dma = channel.camera.dma;
         self.driver.ownership().usable()?;
         if let Some(error) = stream.unreported.pop() {
@@ -783,6 +836,7 @@ impl Board {
         match self.inspect(channel, stream, index) {
             Ok((frame, pixels)) => {
                 stream.last = frame.number;
+                stream.last_receipt = track_receipt.then(Instant::now);
                 stream.borrowed += 1;
                 Ok(Some(Image {
                     board: self,
@@ -1180,6 +1234,73 @@ mod tests {
         }
         restart(0);
         assert_eq!([0, 1].map(session), [5, 4]);
+    }
+
+    #[test]
+    fn cadence_sleep_is_short_only_near_the_expected_image() {
+        let previous = Instant::now();
+        let period = Duration::from_millis(5);
+        let sleep = |us| {
+            poll_interval(
+                Some(previous),
+                Some(period),
+                previous + Duration::from_micros(us),
+            )
+        };
+        assert_eq!(sleep(0), POLL_INTERVAL);
+        assert_eq!(sleep(4500), Duration::from_micros(150));
+        for us in [4650, 5000, 5200] {
+            assert_eq!(sleep(us), Duration::from_micros(10));
+        }
+        assert_eq!(sleep(5201), POLL_INTERVAL);
+        assert_eq!(sleep(u64::MAX), POLL_INTERVAL);
+        assert_eq!(
+            poll_interval(Some(previous), Some(Duration::MAX), previous),
+            POLL_INTERVAL
+        );
+    }
+
+    #[test]
+    fn cadence_uses_only_deliveries_of_this_channel_and_start() {
+        let (sim, board) = running_board();
+        let receipt = |channel| {
+            lock(&board.channel(channel).unwrap().stream)
+                .as_ref()
+                .unwrap()
+                .last_receipt
+        };
+        let period = Duration::from_millis(5);
+        let wait = || board.wait_image_with_cadence(1, Instant::now(), period);
+        board.start(0, BUFFERS).unwrap();
+        sim.deliver(1, &IMAGE);
+        let before = Instant::now();
+        assert!(matches!(wait(), Ok(Wait::Image(_))));
+        let previous = receipt(1).unwrap();
+        assert!((before..=Instant::now()).contains(&previous));
+        assert_eq!(receipt(0), None);
+        assert!(matches!(wait(), Ok(Wait::TimedOut)));
+        assert_eq!(receipt(1), Some(previous));
+
+        // At the predicted arrival after an empty poll, only this channel
+        // and only the cadence wait should shorten the sleep.
+        let now = previous + period;
+        assert_eq!(
+            poll_interval(receipt(1), Some(period), now),
+            Duration::from_micros(10)
+        );
+        assert_eq!(poll_interval(receipt(0), Some(period), now), POLL_INTERVAL);
+        assert_eq!(poll_interval(receipt(1), None, now), POLL_INTERVAL);
+
+        board.stop(1).unwrap();
+        assert!(matches!(wait(), Ok(Wait::Stopped)));
+        board.start(1, BUFFERS).unwrap();
+        assert_eq!(receipt(1), None);
+
+        sim.deliver(1, &IMAGE);
+        assert!(matches!(wait(), Ok(Wait::Image(_))));
+        sim.deliver(1, &IMAGE);
+        drop(image(&board, 1));
+        assert_eq!(receipt(1), None);
     }
 
     #[test]
