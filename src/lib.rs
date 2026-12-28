@@ -47,9 +47,9 @@
 //!
 //! An expiring `FG_TIMEOUT` can hang the whole machine with driver 5.6.0. This crate turns
 //! it off before every start and refuses to start if it stays on. No other value can be
-//! set, and applet configuration files, which could contain one, cannot be loaded. The
-//! only limit for a wait is the deadline of [`Board::wait_image`], and a start or stop of
-//! the same channel can delay its end.
+//! set, and applet configuration files, which could contain one, cannot be loaded.
+//! [`Board::wait_image`] and [`Board::wait_image_with_cadence`] check their deadlines in
+//! software. A start or stop of the same channel can delay the end of either wait.
 //!
 //! # Supported hardware
 //!

@@ -89,7 +89,11 @@ const POLL_INTERVAL: Duration = Duration::from_micros(250);
 
 /// Poll more often just around the expected arrival. Fall back to the usual
 /// interval if the image stays away.
-fn cadence_sleep(elapsed: Duration, period: Duration) -> Duration {
+fn poll_interval(previous: Option<Instant>, period: Option<Duration>, now: Instant) -> Duration {
+    let (Some(previous), Some(period)) = (previous, period) else {
+        return POLL_INTERVAL;
+    };
+    let elapsed = now.duration_since(previous);
     let early = Duration::from_micros(350);
     let late = Duration::from_micros(200);
     let short = Duration::from_micros(10);
@@ -805,12 +809,7 @@ impl Board {
             if now >= deadline {
                 return Ok(Wait::TimedOut);
             }
-            let interval = match (period, previous) {
-                (Some(period), Some(previous)) => {
-                    cadence_sleep(now.duration_since(previous), period)
-                }
-                _ => POLL_INTERVAL,
-            };
+            let interval = poll_interval(previous, period, now);
             std::thread::sleep(interval.min(deadline - now));
         }
     }
@@ -1239,7 +1238,15 @@ mod tests {
 
     #[test]
     fn cadence_sleep_is_short_only_near_the_expected_image() {
-        let sleep = |us| cadence_sleep(Duration::from_micros(us), Duration::from_millis(5));
+        let previous = Instant::now();
+        let period = Duration::from_millis(5);
+        let sleep = |us| {
+            poll_interval(
+                Some(previous),
+                Some(period),
+                previous + Duration::from_micros(us),
+            )
+        };
         assert_eq!(sleep(0), POLL_INTERVAL);
         assert_eq!(sleep(4500), Duration::from_micros(150));
         for us in [4650, 5000, 5200] {
@@ -1247,7 +1254,10 @@ mod tests {
         }
         assert_eq!(sleep(5201), POLL_INTERVAL);
         assert_eq!(sleep(u64::MAX), POLL_INTERVAL);
-        assert_eq!(cadence_sleep(Duration::ZERO, Duration::MAX), POLL_INTERVAL);
+        assert_eq!(
+            poll_interval(Some(previous), Some(Duration::MAX), previous),
+            POLL_INTERVAL
+        );
     }
 
     #[test]
@@ -1270,6 +1280,16 @@ mod tests {
         assert_eq!(receipt(0), None);
         assert!(matches!(wait(), Ok(Wait::TimedOut)));
         assert_eq!(receipt(1), Some(previous));
+
+        // At the predicted arrival after an empty poll, only this channel
+        // and only the cadence wait should shorten the sleep.
+        let now = previous + period;
+        assert_eq!(
+            poll_interval(receipt(1), Some(period), now),
+            Duration::from_micros(10)
+        );
+        assert_eq!(poll_interval(receipt(0), Some(period), now), POLL_INTERVAL);
+        assert_eq!(poll_interval(receipt(1), None, now), POLL_INTERVAL);
 
         board.stop(1).unwrap();
         assert!(matches!(wait(), Ok(Wait::Stopped)));
