@@ -7,28 +7,6 @@ configure exposure and triggers, acquire images and check for frame loss without
 Supported hardware is one board with the `Acq_QuadCXP12Area` applet and up to four cameras
 using Mono8, Mono10 or Mono12 on x86-64 Linux (GNU).
 
-## Two cameras at 150 Hz each
-
-[cam-recorder](https://github.com/fhaefele/cam-recorder) used this crate to acquire
-**48,358 frames** with no reported frame loss across eight short runs with live preview.
-
-| Acquisition | Result |
-| --- | ---: |
-| Image per camera | 2448 × 2048 Mono8 |
-| Combined input at the configured rate | 1.50 GB/s |
-| Frames observed per camera | 24,179 |
-| Recording requests saved / refused at capacity | 32 / 16 |
-
-The input rate counts pixels only (2 × 2448 × 2048 × 150 bytes/s). The recorder saved
-selected clips, each with 8 frames before and 24 after the request per camera.
-The [test report](https://github.com/fhaefele/cam-recorder/pull/138#issuecomment-8161191342)
-compares four writer configurations. The table above covers the two runs per configuration
-using [this library revision](https://github.com/fhaefele/basler-framegrabber-rs/commit/3265e74dbf3b7e67259f789d2abf34bdc7617c0a).
-
-One link registered errors. [Separate 200 Hz trials](https://github.com/fhaefele/cam-recorder/issues/14#issuecomment-8161020995)
-missed triggers. These results describe the recorder workload. They establish neither a
-maximum sustained rate nor a speed advantage over pylon.
-
 ## Build
 
 With Rust 1.100 or later, run `cargo test --locked --workspace` in this checkout without
