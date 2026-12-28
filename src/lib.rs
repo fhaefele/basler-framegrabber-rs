@@ -1,6 +1,7 @@
 //! Exclusive access to an imaWorx CXP-12 Quad board with the area scan applet.
 //!
-//! [`Board::open`] finds the board and its cameras. [`Board::write`] and
+//! [`Board::open`] finds the board and connects its cameras. For just their identities,
+//! use [`Board::scan`] in a separate process. [`Board::write`] and
 //! [`Board::read`] reach the settings listed in [`parameter`], [`Board::start`] begins
 //! acquisition on one DMA channel and [`Board::wait_image`] lends the next image from the
 //! memory that the board wrote it to. Receive the images of all cameras before copying
@@ -24,7 +25,8 @@
 //! The vendor's library and driver set limits that this crate cannot remove:
 //!
 //! - A process can open the board once. A second opening crashed inside the vendor's
-//!   library, so [`Board::open`] refuses it. Every recovery needs a new process.
+//!   library, so [`Board::open`] and [`Board::scan`] share this limit. Every recovery
+//!   needs a new process.
 //! - If DMA cannot be stopped, its buffers and the board stay allocated until the process
 //!   ends, so end it then. Until that, only what makes the outputs safe is possible:
 //!   stopping generators, setting the front outputs to ground, and readings. All else is
