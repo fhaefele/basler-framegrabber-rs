@@ -79,8 +79,9 @@ macro_rules! handles {
         // - Applet registers, counters and the clock are read without a lock. A read
         //   controls nothing, and returns the value from before or after a write that
         //   happens at the same time.
-        // - Opening, scanning, connecting and freeing need `&mut Board` or happen before
-        //   the board is shared.
+        // - Opening, scanning and freeing have exclusive access to the board. Only
+        //   logical connections may overlap, on distinct camera handles, serials,
+        //   ports and DMA channels, without other calls on the board.
         // The vendor's event thread touches only the static `EventCounts`, no handle.
         unsafe impl Sync for $name {}
         #[cfg(any(feature = "sdk", test))]
@@ -100,6 +101,12 @@ handles! {
     CameraHandle,
     /// A ring of DMA buffers. The driver writes into it while DMA runs.
     Buffers,
+}
+
+impl CameraHandle {
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
 }
 
 /// Applet parameters.

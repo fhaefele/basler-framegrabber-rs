@@ -1,9 +1,12 @@
+mod connect;
+
 use crate::driver::{
     self, BoardInfo, CameraControl, CameraHandle, CameraIndex, CameraText, Driver, Grabber,
 };
 use crate::error::{Error, OpenFailure, OutputState, Result};
-use crate::parameter::{self, LINK_TRIGGER_1_SOURCE, LinkTrigger1Source, TriggerState};
+use crate::parameter::{self, TriggerState};
 use crate::stream::Stream;
+use connect::Connections;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
@@ -129,6 +132,8 @@ pub struct Board {
     channels: Vec<Channel>,
     /// Opening the grabber was tried, which resets its outputs.
     touched: bool,
+    /// Opening normally stops the generators. Did their readback cast doubt on that?
+    stop_unconfirmed: bool,
     /// The release was tried, whether it succeeded or not.
     released: bool,
     /// Whether each front output may be at another level than ground. All channels reach
@@ -174,6 +179,29 @@ impl Board {
         Self::open_with(driver::installed()?, expected, required)
     }
 
+    /// Like [`Board::open`], but when exactly two cameras are selected, tries to
+    /// connect them concurrently. Use [`Board::open`] for a serial opening.
+    ///
+    /// Both cameras must have distinct handles, serials, ports and DMA channels.
+    /// All four generators must read back as stopped before either connection,
+    /// otherwise [`OpenFailure::outputs`] is [`OutputState::Unknown`]. If the
+    /// worker cannot start, the caller connects the cameras in order.
+    ///
+    /// Both calls finish before any link trigger is configured or a camera is
+    /// disconnected. [`Board::cameras`] keeps discovery order. If both calls fail,
+    /// [`Error::CameraConnections`] identifies both DMA channels and faults.
+    pub fn open_parallel(
+        expected: Option<&str>,
+        required: &[String],
+    ) -> std::result::Result<Self, OpenFailure> {
+        Self::open_cameras(
+            driver::installed()?,
+            expected,
+            required,
+            Connections::Parallel,
+        )
+    }
+
     /// Opens the board and lists camera identities without connecting the cameras.
     ///
     /// The returned vector holds the cameras found by one port scan. A camera may
@@ -204,6 +232,15 @@ impl Board {
         expected: Option<&str>,
         required: &[String],
     ) -> std::result::Result<Self, OpenFailure> {
+        Self::open_cameras(driver, expected, required, Connections::Serial)
+    }
+
+    fn open_cameras(
+        driver: Arc<dyn Driver>,
+        expected: Option<&str>,
+        required: &[String],
+        mode: Connections,
+    ) -> std::result::Result<Self, OpenFailure> {
         let repeated = |(i, serial): (usize, &String)| required[..i].contains(serial);
         if required.len() > CHANNELS as usize
             || required.iter().any(String::is_empty)
@@ -211,7 +248,8 @@ impl Board {
         {
             return Err(Error::InvalidSelection.into());
         }
-        Self::initialize(driver, |board| board.connect(expected, required)).map(|(board, ())| board)
+        Self::initialize(driver, |board| board.connect(expected, required, mode))
+            .map(|(board, ())| board)
     }
 
     /// Both ways of opening consume the same ownership and report any failure
@@ -228,6 +266,7 @@ impl Board {
             camera_control: None,
             channels: vec![],
             touched: false,
+            stop_unconfirmed: false,
             released: false,
             not_grounded: [const { Mutex::new(true) }; 2],
             generators: Default::default(),
@@ -242,7 +281,9 @@ impl Board {
                 let error = cause.with_failures(board.release());
                 let outputs = if !board.touched {
                     OutputState::Untouched
-                } else if board.not_grounded.iter().any(|output| *lock(output)) {
+                } else if board.stop_unconfirmed
+                    || board.not_grounded.iter().any(|output| *lock(output))
+                {
                     OutputState::Unknown
                 } else {
                     OutputState::Grounded
@@ -311,28 +352,6 @@ impl Board {
         let control = driver.open_camera_control(grabber)?;
         let control = self.camera_control.insert(control);
         find_cameras(&*driver, control, required)
-    }
-
-    fn connect(&mut self, expected: Option<&str>, required: &[String]) -> Result<()> {
-        for (camera, handle) in self.discover(expected, required)? {
-            if required.is_empty() || required.contains(&camera.serial) {
-                self.driver
-                    .connect_camera(&handle)
-                    .map_err(|fault| fault.on(camera.dma))?;
-                self.channels.push(Channel {
-                    camera,
-                    handle,
-                    control: Mutex::default(),
-                    stream: Mutex::default(),
-                    counted_event: AtomicU64::new(0),
-                });
-                let channel = self.channels.last().expect("it was just added");
-                // Otherwise a camera on its own generator gets a second packet per pulse.
-                let source = LinkTrigger1Source::Ground;
-                self.store(channel, LINK_TRIGGER_1_SOURCE, source)?;
-            }
-        }
-        Ok(())
     }
 
     /// The connected cameras.
@@ -550,6 +569,8 @@ fn identify_cameras(
 
 #[cfg(test)]
 mod tests {
+    mod parallel;
+
     use super::*;
     use crate::driver::simulated::{Simulated, SimulatedCamera, State, camera, fault, summary};
     use crate::driver::{Applet, Symbol};

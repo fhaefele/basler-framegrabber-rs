@@ -64,6 +64,8 @@ pub struct State {
     pub grabber_serial: u32,
     /// Scans that find no camera before the first one that does.
     pub blind_scans: u32,
+    /// Unwind after connecting the camera on this DMA channel.
+    pub panic_after_connect: Option<u32>,
     pub cameras: Vec<SimulatedCamera>,
     pub words: HashMap<(u32, Applet), u32>,
     /// By channel. A missing entry stands for the default.
@@ -232,6 +234,7 @@ impl Simulated {
                 applet: "/applets/libAcq_QuadCXP12Area.so".into(),
                 grabber_serial: 0xab12,
                 blind_scans: 0,
+                panic_after_connect: None,
                 cameras,
                 words: HashMap::new(),
                 timeouts: HashMap::new(),
@@ -758,8 +761,13 @@ impl Driver for Simulated {
         })
     }
     fn connect_camera(&self, camera: &CameraHandle) -> Call<()> {
+        self.pause(Operation::ConnectCamera);
         let (mut state, position) = self.camera_call(Operation::ConnectCamera, camera, "")?;
         state.cameras[position].connected = true;
+        if state.panic_after_connect == Some(state.cameras[position].channel) {
+            drop(state);
+            panic!("simulated panic after connect");
+        }
         Ok(())
     }
     fn disconnect_camera(&self, camera: &CameraHandle) -> Call<()> {
