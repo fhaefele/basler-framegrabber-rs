@@ -58,6 +58,11 @@ pub enum Error {
         channel: Option<u32>,
         fault: Fault,
     },
+    /// Both logical connections failed in [parallel](crate::Board::open_parallel).
+    /// Each pair identifies a DMA channel and its failure, in discovery order.
+    CameraConnections {
+        failures: [(u32, Fault); 2],
+    },
     /// A parameter could not be read.
     Unreadable {
         channel: u32,
@@ -104,7 +109,8 @@ pub enum Error {
     },
     /// Triggers must be stopped with [`SyncStop`](crate::parameter::TriggerState::SyncStop)
     /// first. For a start this means those of the channel itself and of the ones whose
-    /// generators its camera listens to, and for [`Board::link_errors`](crate::Board::link_errors)
+    /// generators its camera listens to, and for [`Board::open_parallel`](crate::Board::open_parallel)
+    /// and [`Board::link_errors`](crate::Board::link_errors)
     /// those of all channels. `generator` is the one that is not stopped.
     ///
     /// The library cannot stop the generator of a channel without a camera. Only opening the
@@ -200,6 +206,8 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Refused {
+    /// [`Board::open_parallel`](crate::Board::open_parallel)
+    Connect,
     /// [`Board::start`](crate::Board::start)
     Start,
     /// [`Board::link_errors`](crate::Board::link_errors)
@@ -209,13 +217,14 @@ pub enum Refused {
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Connect => "the cameras cannot be connected",
             Self::Start => "acquisition cannot start",
             Self::LinkErrors => "link errors cannot be read",
         })
     }
 }
 
-/// Why [`Board::open`](crate::Board::open) failed, and what it did to the outputs.
+/// Why opening or scanning the board failed, and what it did to the outputs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenFailure {
     pub error: Error,
@@ -231,7 +240,8 @@ pub enum OutputState {
     /// Both were set to ground, which was read back while the board was still open. Whether
     /// they keep this level after the board was given back is not known.
     Grounded,
-    /// Opening reset them, and at least one could not be set to ground.
+    /// At least one output could not be set to ground, or the check before
+    /// parallel connection could not confirm that all generators were stopped.
     Unknown,
 }
 
@@ -472,6 +482,12 @@ impl fmt::Display for Error {
                 channel: Some(channel),
                 fault,
             } => write!(f, "DMA channel {channel}: {fault}"),
+            Self::CameraConnections {
+                failures: [(first, left), (second, right)],
+            } => write!(
+                f,
+                "DMA channel {first}: {left}; DMA channel {second}: {right}"
+            ),
             Self::Unreadable {
                 channel,
                 parameter,
