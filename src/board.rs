@@ -187,9 +187,9 @@ impl Board {
     /// otherwise [`OpenFailure::outputs`] is [`OutputState::Unknown`]. If the
     /// worker cannot start, the caller connects the cameras in order.
     ///
-    /// Both calls finish before any link trigger is configured or a camera is
-    /// disconnected. [`Board::cameras`] keeps discovery order. If both calls fail,
-    /// [`Error::CameraConnections`] identifies both DMA channels and faults.
+    /// When the worker starts, both calls finish before link trigger setup or
+    /// disconnection. If both calls fail, [`Error::CameraConnections`] identifies
+    /// both DMA channels and faults. [`Board::cameras`] keeps discovery order.
     pub fn open_parallel(
         expected: Option<&str>,
         required: &[String],
