@@ -1,4 +1,5 @@
 use crate::board::{Board, CHANNELS, Channel, lock};
+use crate::controls::optional_read;
 use crate::error::{Error, Refused, Result, Value};
 use crate::parameter::link_errors::{SELECTOR, VALUE};
 use std::fmt;
@@ -9,8 +10,6 @@ const COUNTERS: [&str; 3] = [
     "ControlPacketCrc",
     "DuplicatedCharactersUncorrected",
 ];
-/// The vendor's code for a feature that the camera does not have.
-const INVALID_FEATURE: i32 = -1102;
 
 /// The errors that one camera has counted on its side of the link, see
 /// [`Board::link_errors`].
@@ -237,14 +236,11 @@ impl Board {
         let _stopped = self.keep_stopped(Refused::LinkErrors, dma, 0..CHANNELS)?;
         // Another channel can have made the board unusable during these checks.
         self.driver.ownership().usable()?;
-        let selected = match self.load(channel, SELECTOR) {
-            Err(Error::Unreadable { fault, .. }) if fault.code == INVALID_FEATURE => {
-                return Ok(LinkErrors {
-                    channel: dma,
-                    counts: vec![],
-                });
-            }
-            selected => selected?,
+        let Some(selected) = optional_read(self.load(channel, SELECTOR))? else {
+            return Ok(LinkErrors {
+                channel: dma,
+                counts: vec![],
+            });
         };
         let counts = COUNTERS.map(|name| LinkErrorCount {
             name,

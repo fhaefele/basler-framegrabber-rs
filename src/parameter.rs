@@ -113,6 +113,15 @@ impl<T, A> Copy for Parameter<T, A> {}
 
 use Source::*;
 
+/// The binning stage, such as `Sensor` or `Region1`. The available stages depend
+/// on the camera. Each stage can have its own horizontal and vertical factors.
+pub const BINNING_SELECTOR: Parameter<String> =
+    Parameter::new("BinningSelector", CameraEnumeration);
+/// Columns combined at the selected stage. A factor of one leaves them separate.
+pub const BINNING_HORIZONTAL: Parameter<i64> = Parameter::new("BinningHorizontal", CameraInteger);
+/// Rows combined at the selected stage. Binning can change the allowed image size.
+pub const BINNING_VERTICAL: Parameter<i64> = Parameter::new("BinningVertical", CameraInteger);
+
 pub const WIDTH: Parameter<i64> = Parameter::new("Width", CameraInteger);
 pub const HEIGHT: Parameter<i64> = Parameter::new("Height", CameraInteger);
 pub const OFFSET_X: Parameter<i64> = Parameter::new("OffsetX", CameraInteger);
@@ -123,6 +132,13 @@ pub const SENSOR_WIDTH: Parameter<i64, ReadOnly> = Parameter::new("SensorWidth",
 pub const SENSOR_HEIGHT: Parameter<i64, ReadOnly> = Parameter::new("SensorHeight", CameraInteger);
 /// Bytes per image on the link.
 pub const PAYLOAD_SIZE: Parameter<i64, ReadOnly> = Parameter::new("PayloadSize", CameraInteger);
+
+/// Left shift of the digital samples in bits.
+pub const DIGITAL_SHIFT: Parameter<i64> = Parameter::new("DigitalShift", CameraInteger);
+/// The camera's lookup table, such as `Luminance`.
+pub const LUT_SELECTOR: Parameter<String> = Parameter::new("LUTSelector", CameraEnumeration);
+/// Whether the camera applies the selected lookup table.
+pub const LUT_ENABLE: Parameter<bool> = Parameter::new("LUTEnable", CameraBoolean);
 
 /// Microseconds. The camera rounds to whole steps, 1 µs on the cameras measured, and a
 /// request between two steps is refused as [`Error::Readback`](crate::Error::Readback).
@@ -163,6 +179,9 @@ pub const PIXEL_FORMAT: Parameter<PixelFormat> = Parameter::new("PixelFormat", C
 // The camera model decides which names the following enumerations accept.
 pub const TRIGGER_SELECTOR: Parameter<String> =
     Parameter::new("TriggerSelector", CameraEnumeration);
+/// Delay in microseconds for the trigger selected with [`TRIGGER_SELECTOR`].
+/// The value read back must match exactly, including when removing a delay.
+pub const TRIGGER_DELAY: Parameter<f64> = Parameter::new("TriggerDelay", CameraFloat);
 pub const TRIGGER_MODE: Parameter<String> = Parameter::new("TriggerMode", CameraEnumeration);
 /// `CxpTrigger0` is the signal of [`LINK_TRIGGER_SOURCE`]. `CxpTrigger1` is that of
 /// [`LINK_TRIGGER_1_SOURCE`], which [`Board::open`](crate::Board::open) turns off. A camera that

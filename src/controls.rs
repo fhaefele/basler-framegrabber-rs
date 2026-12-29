@@ -66,6 +66,24 @@ impl<'a> From<&'a Channel> for Place<'a> {
     }
 }
 
+/// Only an initial read may report an optional camera feature as unavailable.
+/// Keep every failed write and its readback as an error.
+pub(crate) fn optional_read<T>(reading: Result<T>) -> Result<Option<T>> {
+    // ERR_SGC_INVALID_FEATURE in the camera library. The same number in
+    // the frame grabber library has no such meaning.
+    const INVALID_FEATURE: i32 = -1102;
+    match reading {
+        Err(Error::Unreadable { fault, .. })
+            if fault.library == crate::Library::SisoGenicam
+                && fault.operation == crate::Operation::ReadParameter
+                && fault.code == INVALID_FEATURE =>
+        {
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
+}
+
 impl Board {
     /// Reads a setting. An enumeration can have a value that this crate cannot write,
     /// see [`Reading`](parameter::Reading).
@@ -84,6 +102,21 @@ impl Board {
         let channel = self.channel(channel)?;
         let _serialized = source.is_camera().then(|| lock(&channel.control));
         self.load(channel, parameter)
+    }
+
+    /// Like [`Board::read`], but returns `Ok(None)` when the camera library reports
+    /// `ERR_SGC_INVALID_FEATURE` for the parameter. Other errors remain errors.
+    /// Use [`Board::read`] for a feature known to exist or needed for acquisition.
+    ///
+    /// Selectors vary between models. If a selector exists, choose its value before
+    /// reading the setting it controls. Keep other threads from changing the selector
+    /// between calls. [`Board::write`] always requires a successful readback.
+    pub fn read_optional<T: Setting, A>(
+        &self,
+        channel: u32,
+        parameter: Parameter<T, A>,
+    ) -> Result<Option<T::Reading>> {
+        optional_read(self.read(channel, parameter))
     }
 
     /// Writes a setting, reads it back and returns the value in effect.
@@ -864,6 +897,113 @@ mod tests {
                 value: Value::Int(2),
             })
         );
+    }
+
+    fn processing_controls() -> (Arc<Simulated>, Board) {
+        let (sim, board) = board();
+        let features = [
+            ("TriggerSelector", Raw::Text("AcquisitionStart".into())),
+            ("TriggerDelay", Raw::Float(5.5)),
+            ("BinningSelector", Raw::Text("Region1".into())),
+            ("BinningHorizontal", Raw::Int(2)),
+            ("BinningVertical", Raw::Int(4)),
+            ("DigitalShift", Raw::Int(3)),
+            ("LUTSelector", Raw::Text("Luminance".into())),
+            ("LUTEnable", Raw::Bool(true)),
+        ];
+        sim.state().cameras[0]
+            .features
+            .extend(features.map(|(name, value)| (name.to_owned(), value)));
+        (sim, board)
+    }
+
+    #[test]
+    fn delay_binning_shift_and_lookup_table_are_read_back() {
+        fn check<T: Setting<Reading = T> + Clone + PartialEq + std::fmt::Debug>(
+            board: &Board,
+            parameter: Parameter<T>,
+            previous: T,
+            value: T,
+        ) {
+            assert_eq!(board.read_optional(2, parameter), Ok(Some(previous)));
+            assert_eq!(board.write(2, parameter, value.clone()), Ok(value.clone()));
+            assert_eq!(board.read(2, parameter), Ok(value));
+        }
+        let (sim, board) = processing_controls();
+        check(
+            &board,
+            TRIGGER_SELECTOR,
+            "AcquisitionStart".into(),
+            "FrameStart".into(),
+        );
+        check(&board, TRIGGER_DELAY, 5.5, 0.);
+        check(&board, BINNING_SELECTOR, "Region1".into(), "Sensor".into());
+        check(&board, BINNING_HORIZONTAL, 2, 1);
+        check(&board, BINNING_VERTICAL, 4, 1);
+        check(&board, DIGITAL_SHIFT, 3, 0);
+        check(&board, LUT_SELECTOR, "Luminance".into(), "Luminance".into());
+        check(&board, LUT_ENABLE, true, false);
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn only_a_missing_camera_feature_is_optional() {
+        let (sim, board) = board();
+        assert_eq!(board.read_optional(2, TRIGGER_DELAY), Ok(None));
+        assert_eq!(board.read_optional(2, BINNING_SELECTOR), Ok(None));
+        assert_eq!(board.read_optional(2, BINNING_HORIZONTAL), Ok(None));
+        assert_eq!(board.read_optional(2, BINNING_VERTICAL), Ok(None));
+        assert_eq!(board.read_optional(2, DIGITAL_SHIFT), Ok(None));
+        assert_eq!(board.read_optional(2, LUT_SELECTOR), Ok(None));
+        assert_eq!(board.read_optional(2, LUT_ENABLE), Ok(None));
+        assert_eq!(
+            board.read_optional(0, TRIGGER_DELAY),
+            Err(Error::UnknownChannel { channel: 0 })
+        );
+        sim.fail_parameter(Operation::ReadParameter, 2, "TriggerDelay", -1999);
+        assert!(matches!(
+            board.read_optional(2, TRIGGER_DELAY),
+            Err(Error::Unreadable { .. })
+        ));
+        sim.heal();
+        sim.fail_parameter(Operation::ReadParameter, 2, "TriggerState", -1102);
+        assert!(matches!(
+            board.read_optional(2, TRIGGER_STATE),
+            Err(Error::Unreadable { .. })
+        ));
+        sim.heal();
+        board.close().unwrap();
+        sim.assert_released();
+    }
+
+    #[test]
+    fn optional_controls_still_require_successful_writes_and_exact_readback() {
+        let (sim, board) = processing_controls();
+        sim.fail_parameter(Operation::WriteParameter, 2, "DigitalShift", -1102);
+        assert!(matches!(
+            board.write(2, DIGITAL_SHIFT, 0),
+            Err(Error::Rejected { .. })
+        ));
+        sim.heal();
+        sim.fail_parameter(Operation::ReadParameter, 2, "LUTEnable", -1102);
+        assert!(matches!(
+            board.write(2, LUT_ENABLE, false),
+            Err(Error::Unreadable { .. })
+        ));
+        sim.heal();
+        stick(&sim, "TriggerDelay", Raw::Float(0.0001));
+        assert!(matches!(
+            board.write(2, TRIGGER_DELAY, 0.),
+            Err(Error::Readback { .. })
+        ));
+        stick(&sim, "BinningSelector", Raw::Text("Region1".into()));
+        assert!(matches!(
+            board.write(2, BINNING_SELECTOR, "Sensor"),
+            Err(Error::Readback { .. })
+        ));
+        board.close().unwrap();
+        sim.assert_released();
     }
 
     #[test]
