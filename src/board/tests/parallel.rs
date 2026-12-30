@@ -25,6 +25,14 @@ fn disconnected(sim: &Simulated) -> Vec<u32> {
         .collect()
 }
 
+fn connection_steps(sim: &Simulated) -> Vec<(Operation, Option<u32>)> {
+    sim.take_steps()
+        .into_iter()
+        .skip_while(|s| s.operation != ConnectCamera)
+        .map(|s| (s.operation, s.channel))
+        .collect()
+}
+
 #[test]
 fn both_calls_enter_before_any_link_write_and_preserve_discovery_order() {
     let mut cameras = pair();
@@ -97,6 +105,37 @@ fn worker_creation_failure_falls_back_to_serial_order() {
 }
 
 #[test]
+fn serial_fallback_keeps_the_second_connect_error_and_the_first_disconnect_error() {
+    let sim = Simulated::new(pair());
+    sim.fail(ConnectCamera, 0, -1010);
+    sim.fail(DisconnectCamera, 1, -1015);
+    let failure = open(&sim, &[], Connections::NoWorker)
+        .err()
+        .expect("opening must fail");
+    assert_eq!(failure.outputs, OutputState::Grounded);
+    assert_eq!(
+        failure.error,
+        Error::Cleanup {
+            cause: Some(Box::new(
+                fault(ConnectCamera, Library::SisoGenicam, -1010).on(0)
+            )),
+            failures: vec![fault(DisconnectCamera, Library::SisoGenicam, -1015).on(1)],
+        }
+    );
+    assert_eq!(
+        connection_steps(&sim),
+        [
+            (ConnectCamera, Some(1)),
+            (WriteParameter, Some(1)),
+            (ConnectCamera, Some(0)),
+            (DisconnectCamera, Some(1)),
+        ]
+    );
+    assert!(sim.state().violations.is_empty());
+    assert!(matches!(open_error(&sim, &[]), Error::BoardUnusable { .. }));
+}
+
+#[test]
 fn every_generator_must_confirm_sync_stop_before_connecting() {
     for generator in 0..CHANNELS {
         for state in [
@@ -152,6 +191,42 @@ fn either_failure_releases_only_the_successful_connection() {
         assert_eq!(disconnected(&sim), [1 - channel]);
         sim.assert_released();
     }
+}
+
+#[test]
+fn an_early_failure_waits_for_the_other_connection_before_release() {
+    let sim = Simulated::new(pair());
+    let failure = std::thread::scope(|scope| {
+        // Either DMA can arrive first. Only the call that runs past the hold
+        // sees the fault, since the simulator logs calls after the hold.
+        let held = sim.hold(ConnectCamera);
+        sim.fail(ConnectCamera, None, -1010);
+        let opening = scope.spawn(|| failed(&sim));
+        held.reached();
+        sim.await_steps(ConnectCamera, 1);
+        assert!(outputs_are_grounded(&sim));
+        assert_eq!(sim.count_steps(WriteParameter), 2);
+        assert_eq!(sim.count_steps(DisconnectCamera), 0);
+        assert_eq!(sim.count_steps(Operation::FreeGrabber), 0);
+        sim.heal();
+        drop(held);
+        opening.join().unwrap()
+    });
+    let calls = connection_steps(&sim);
+    let first = calls[0].1.unwrap();
+    assert_eq!(
+        calls,
+        [
+            (ConnectCamera, Some(first)),
+            (ConnectCamera, Some(1 - first)),
+            (DisconnectCamera, Some(1 - first)),
+            (Operation::FreeGrabber, None),
+        ]
+    );
+    assert_eq!(failure.outputs, OutputState::Grounded);
+    let cause = fault(ConnectCamera, Library::SisoGenicam, -1010);
+    assert_eq!(failure.error, cause.on(first));
+    sim.assert_released();
 }
 
 #[test]
