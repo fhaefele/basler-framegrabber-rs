@@ -1,15 +1,27 @@
 use super::*;
 use std::fmt::Write as _;
 
-const HEADER: &str = "rig 1 4 5 Acq_QuadCXP12Area 2.4 5.11 8.0 5.6
+const HEADER: &str = "rig 1 4 5 Acq_QuadCXP12Area 2.4 5.11.10.81396-b816d1532 8.0 5.6
 setup 2448x2048+0+0 Mono8 2500000 1 10000000 8 1 1 1 4
-policy optimized guarded clean-baseline timeout-disabled software-deadline borrowed-pair
-cold 2000000 3000000";
+policy optimized guarded clean-baseline timeout-disabled software-deadline borrowed-pair";
 
 fn series() -> String {
+    with_origins([1, 1], [11, 23])
+}
+
+fn with_origins(fg: [u64; 2], native: [u64; 2]) -> String {
     let mut s = String::new();
     for trial in plan(2) {
-        writeln!(s, "{}\n{HEADER}", trial.header).unwrap();
+        let (source, [a, b]) = match trial.api {
+            Api::Framegrabber => ("frame-number", fg),
+            Api::Pylon => ("block-id", native),
+        };
+        writeln!(
+            s,
+            "{}\n{HEADER} {source}\ncold 2000000 3000000",
+            trial.header
+        )
+        .unwrap();
         let bytes = trial.copied;
         // The large first interval crosses the warm-up boundary.
         for (i, jitter) in [0, 1000000, 1000008, 1000003, 1000004]
@@ -20,9 +32,9 @@ fn series() -> String {
             writeln!(
                 s,
                 "pair {} {} {bytes} {} {} {bytes} {}",
-                11 + i,
+                a + i as u64,
                 time + jitter,
-                23 + i,
+                b + i as u64,
                 time + 5,
                 time + 2000000
             )
@@ -30,7 +42,7 @@ fn series() -> String {
         }
         writeln!(
             s,
-            "end 20000000 5 5 0 0 0 0 0 0\nclosed triggers-stopped outputs-grounded released"
+            "end 20000000 5 0 0 0 0 0 0\nclosed triggers-stopped outputs-grounded released"
         )
         .unwrap();
     }
@@ -117,8 +129,8 @@ fn never_compare_mismatched_or_unproven_runs() {
         (" 24 20000005 ", " 25 20000005 "),
         ("pair 12 21000000 ", "pair 12 11999999 "),
         (" 5013504 ", " 0 "),
-        ("end 20000000 5 5", "end 20000000 5 6"),
-        ("5 5 0 0", "5 5 1 0"),
+        ("end 20000000 5", "end 20000000 6"),
+        ("end 20000000 5 0 0", "end 20000000 5 1 0"),
         ("0 0 0 0 0 0", "0 0 0 0 0 1"),
         ("outputs-grounded", "unknown"),
     ] {
@@ -135,4 +147,33 @@ fn jitter_nearest_ranks_use_all_intervals() {
         ..Channel::default()
     };
     assert_eq!(channel.percentiles(), [50, 95, 99, 100]);
+}
+
+#[test]
+fn consistent_but_invalid_evidence_cannot_qualify_a_series() {
+    let s = series();
+    for (from, to) in [
+        ("5.11.10.81396-b816d1532", "5.11.9.99999"),
+        ("10000000 8", "10000000 1"),
+        ("2500000 1 10000000", "10000000 1 10000000"),
+        ("block-id", "retrieval-count"),
+        ("frame-number", "block-id"),
+        ("end 20000000 5", "end 20000000 4"),
+        ("end 20000000 5", "end 20000000 5 5"),
+    ] {
+        let changed = s.replace(from, to);
+        assert_ne!(s, changed, "{from}");
+        assert!(!evaluate(&changed).0, "{from} -> {to}");
+    }
+}
+
+#[test]
+fn frame_numbers_start_at_one_and_native_block_ids_must_be_valid() {
+    for origins in [[0, 0], [1, 2], [2, 2]] {
+        assert!(!evaluate(&with_origins(origins, [11, 23])).0);
+    }
+    // Continuous right through the last block, but its ID is unavailable.
+    let sentinel = with_origins([1, 1], [11, u64::MAX - 4]);
+    let (ok, output) = evaluate(&sentinel);
+    assert!(!ok && output.contains("invalid block ID"), "{output}");
 }

@@ -17,37 +17,54 @@
 //! ```text
 //! rig BOARD LEFT RIGHT Acq_QuadCXP12Area APPLET_VERSION SDK_VERSION PYLON_VERSION DRIVER_VERSION
 //! setup 2448x2048+0+0 Mono8 EXPOSURE TRIGGER PERIOD BUFFERS AFFINITY SCHEDULER WARMUP MEASURED
-//! policy optimized guarded clean-baseline timeout-disabled software-deadline borrowed-pair
+//! policy optimized guarded clean-baseline timeout-disabled software-deadline borrowed-pair ID_SOURCE
 //! cold DISCOVERY STARTUP
 //! pair ID_A RECEIVED_A COPIED_A ID_B RECEIVED_B COPIED_B RELEASED
-//! end CPU PULSES_A PULSES_B MISSED_A MISSED_B LOSSES_A LOSSES_B LINK_A LINK_B
+//! end CPU PULSES MISSED_A MISSED_B LOSSES_A LOSSES_B LINK_A LINK_B
 //! closed triggers-stopped outputs-grounded released
 //! ```
 //!
 //! Use consistent positive integer aliases for board, cameras, trigger source,
 //! CPU placement and scheduling. Keep the mapping private. Versions are dotted
-//! numbers. Match actual readbacks, including verified period and per-camera
-//! buffers, across all attempts. Both cameras must have the stated settings.
-//! Keep the first two rows identical across the series. WARMUP and MEASURED
-//! count pairs, at least one and two respectively, at most 60,000 in total.
-//! The pylon adapter must acquire through the native API itself.
+//! numbers. SDK_VERSION accepts the optional build and hexadecimal revision
+//! reported by the Framegrabber SDK. Match actual readbacks, including verified
+//! period and at least two buffers per camera. Exposure must be shorter than
+//! the period. Both cameras must have the stated settings. Keep the first two
+//! rows identical across the series. WARMUP and MEASURED count pairs, at least
+//! one and two respectively, at most 60,000 in total.
 //!
-//! Measure cold discovery and subsequent startup separately in a fresh process.
-//! For every pulse, including warm-up, borrow both images, record independent
-//! continuous frame IDs and monotonic host receipt times. Release both before
-//! the next pair. COPIED is zero in borrow mode, or the number of bytes copied
-//! into each preallocated destination. Buffer the trace in memory. Keep disk,
-//! preview and compression outside the measurement.
+//! In a fresh process, time DISCOVERY from the first API initialization until
+//! both requested cameras have been identified. Time STARTUP from that point
+//! until both channels are configured and armed, before starting pulses.
+//! Include any connection work performed during discovery in DISCOVERY.
+//!
+//! For every pulse, including warm-up, borrow both images. Record RECEIVED on
+//! the monotonic host clock immediately upon borrowing each image. Release both
+//! before the next pair and record RELEASED after the last release. COPIED
+//! is zero in borrow mode, or the bytes copied into each preallocated destination.
+//! Buffer the trace in memory. Keep disk, preview and compression outside the
+//! measurement. ID_SOURCE identifies the actual evidence supplied by the adapter.
+//!
+//! - `frame-number` uses each Framegrabber SDK `Frame::number` from 1. Check
+//!   that both `Frame::session` values agree and stay unchanged.
+//! - `block-id` requires acquisition through the native pylon API itself.
+//!   Use valid block IDs. The two origins can differ. Reject unavailable
+//!   IDs and never substitute a retrieval counter.
 //!
 //! CPU is process CPU time across all threads between the final warm-up release
-//! and the final measured release. Pulse and fault deltas cover the whole run,
-//! including warm-up. Include trigger misses, transfer errors, lost frames and
-//! link counter increases. Missing or ambiguous counters require a failed row.
+//! and the final measured release. Read the counters after arming before pulses
+//! and again after stopping the generator and draining both channels. PULSES
+//! is the delta of the shared generator's pulse count, including warm-up. Check
+//! trigger misses, transfer errors, lost frames and link counter increases per
+//! camera. Fail the trial on extra frames, missing or ambiguous readings (including
+//! uncertain wraps), changed sessions or a failed release.
+//!
 //! The checker can only validate reported evidence. Independently audit the
 //! rig, adapter implementations, counter readings and guard logs.
 //! IDs and counts alone cannot prove simultaneous exposure. No delivery latency
 //! is inferred from unrelated clocks.
 
+use basler_framegrabber::{APPLET, supports_sdk};
 use std::{
     env,
     io::{self, BufRead, Read, Write},
@@ -61,19 +78,31 @@ mod tests;
 const IMAGE_BYTES: u64 = 2448 * 2048;
 const USAGE: &str = "usage: compare plan|check EVEN_PAIRS_PER_MODE (2 to 100)";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Api {
+    Framegrabber,
+    Pylon,
+}
+
 struct Trial {
+    api: Api,
     header: String,
     copied: u64,
 }
 
 fn plan(pairs: usize) -> Vec<Trial> {
     let mut trials = Vec::new();
-    let mut apis = ["framegrabber-sdk", "pylon-native"];
+    let mut apis = [Api::Framegrabber, Api::Pylon];
     for round in 1..=pairs {
         for (mode, copied) in [("borrow", 0), ("copy", IMAGE_BYTES)] {
             for api in apis {
+                let name = match api {
+                    Api::Framegrabber => "framegrabber-sdk",
+                    Api::Pylon => "pylon-native",
+                };
                 trials.push(Trial {
-                    header: format!("trial {round} {mode} {api}"),
+                    api,
+                    header: format!("trial {round} {mode} {name}"),
                     copied,
                 });
             }
@@ -154,18 +183,23 @@ impl Attempt {
                     board,
                     left,
                     right,
-                    "Acq_QuadCXP12Area",
-                    versions @ ..,
+                    APPLET,
+                    applet_version,
+                    sdk,
+                    pylon,
+                    driver,
                 ],
             ) => {
                 positive(board)?;
                 if positive(left)? == positive(right)? {
                     return Err("same camera twice");
                 }
-                if versions.len() != 4
-                    || versions
-                        .iter()
-                        .any(|v| !v.contains('.') || v.split('.').any(|n| number(n).is_err()))
+                if !supports_sdk(sdk) {
+                    return Err("unsupported Framegrabber SDK");
+                }
+                if [applet_version, pylon, driver]
+                    .iter()
+                    .any(|v| !v.contains('.') || v.split('.').any(|n| number(n).is_err()))
                 {
                     return Err("missing or invalid versions");
                 }
@@ -186,12 +220,15 @@ impl Attempt {
                     measured,
                 ],
             ) => {
-                for field in [trigger, buffers, affinity, scheduler] {
+                if !(2..=u64::from(u32::MAX)).contains(&number(buffers)?) {
+                    return Err("invalid buffer count");
+                }
+                for field in [trigger, affinity, scheduler] {
                     positive(field)?;
                 }
                 self.period = positive(period)?;
-                if positive(exposure)? > self.period {
-                    return Err("exposure exceeds period");
+                if positive(exposure)? >= self.period {
+                    return Err("exposure must be shorter than the period");
                 }
                 self.warmup = positive(warmup)?;
                 let measured = number(measured)?;
@@ -211,8 +248,12 @@ impl Attempt {
                     "timeout-disabled",
                     "software-deadline",
                     "borrowed-pair",
+                    source,
                 ],
-            ) => {}
+            ) => match (trial.api, *source) {
+                (Api::Framegrabber, "frame-number") | (Api::Pylon, "block-id") => {}
+                _ => return Err("wrong ID source"),
+            },
             (4, ["cold", discovery, startup]) => {
                 self.discovery = positive(discovery)?;
                 self.startup = positive(startup)?;
@@ -228,18 +269,28 @@ impl Attempt {
                     return Err("wrong copy size");
                 }
                 let index = n - 4;
+                let (a, b) = (number(a)?, number(b)?);
+                match trial.api {
+                    Api::Framegrabber if a != index || b != index => {
+                        return Err("unexpected frame number");
+                    }
+                    Api::Pylon if a == u64::MAX || b == u64::MAX => {
+                        return Err("invalid block ID");
+                    }
+                    _ => {}
+                }
                 // Jitter uses only intervals fully inside the measurement.
                 let measured = index > self.warmup + 1;
-                self.a.observe(number(a)?, ta, self.period, measured)?;
-                self.b.observe(number(b)?, tb, self.period, measured)?;
+                self.a.observe(a, ta, self.period, measured)?;
+                self.b.observe(b, tb, self.period, measured)?;
                 if index == self.warmup {
                     self.since = release;
                 }
                 self.released = release;
             }
-            (n, ["end", cpu, a, b, "0", "0", "0", "0", "0", "0"]) if n == self.total + 5 => {
-                if number(a)? != self.total || number(b)? != self.total {
-                    return Err("trigger counts disagree");
+            (n, ["end", cpu, pulses, "0", "0", "0", "0", "0", "0"]) if n == self.total + 5 => {
+                if number(pulses)? != self.total {
+                    return Err("shared pulse count differs from pair count");
                 }
                 self.cpu = positive(cpu)?;
             }
