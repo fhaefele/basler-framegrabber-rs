@@ -36,3 +36,7 @@ basler-framegrabber-sys = { path = "sys", features = ["sdk"], optional = true }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "compare"
+test = true

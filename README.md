@@ -139,13 +139,17 @@ even the inspection example.
 
 ## Examples
 
-All three examples require exclusive access to the board.
+The three hardware examples below require exclusive access to the board.
 
 | Source | What it does |
 | --- | --- |
 | [inspect](examples/inspect.rs) | Read camera settings, ranges and counters. Opening the board changes its state. |
 | [capture](examples/capture.rs) | Acquire from two cameras, deliberately overflow the buffers and restart acquisition. |
 | [patterns](examples/patterns.rs) | Check pixel values and verify that a borrowed image stays unchanged. |
+
+The [offline comparison](examples/compare.rs) plans paired attempts and checks
+recorded measurements without opening a board. Run
+`cargo run --locked --example compare -- plan 4` to see the order.
 
 For a complete recording application, see
 [cam-recorder](https://github.com/fhaefele/cam-recorder).
